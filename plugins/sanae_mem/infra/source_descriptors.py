@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol
 from urllib.parse import urlsplit
@@ -194,3 +195,83 @@ def legacy_playback_mode(origin: VideoOrigin, raw: str) -> str:
     if descriptor and descriptor.legacy_video_mode:
         return descriptor.legacy_video_mode(raw)
     return ""
+
+
+VIDEO_MODE_MIXED = "video_analysis+captions_only"
+
+_PLAYBACK_LABELS = {
+    "video_analysis": "收到该视频的抽样画面分析，音轨未核验",
+    "captions_only": "阅读了该视频的字幕，未观看画面",
+    VIDEO_MODE_MIXED: "收到该视频的抽样画面分析并阅读了字幕",
+}
+
+_AUDIO_VERIFIED_PLAYBACK_LABELS = {
+    "video_analysis": "观看了该视频",
+    VIDEO_MODE_MIXED: "观看了该视频并阅读了字幕",
+}
+
+
+def observation_audio_verified(raw_observation: object) -> bool | None:
+    """Read explicit audio_verified flag from a video observation dict or JSON string."""
+    parsed: object = raw_observation
+    if isinstance(raw_observation, str):
+        text = raw_observation.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("audio_verified"), bool):
+        return parsed["audio_verified"]
+    return None
+
+
+def video_playback_label(mode: str, *, audio_verified: bool | None = None) -> str:
+    if audio_verified is True and mode in _AUDIO_VERIFIED_PLAYBACK_LABELS:
+        return _AUDIO_VERIFIED_PLAYBACK_LABELS[mode]
+    return _PLAYBACK_LABELS.get(mode, "")
+
+
+def video_scope_value(value: object) -> str:
+    if isinstance(value, dict):
+        parsed = value
+    else:
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return text
+    if isinstance(parsed, dict):
+        return json.dumps(parsed, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"))
+    return str(value or "").strip()
+
+
+def video_caption_items(value: object) -> list[dict[str, object]]:
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value or "[]")
+        except (TypeError, ValueError):
+            return []
+    else:
+        parsed = value
+    if isinstance(parsed, dict):
+        parsed = parsed.get("lines") or []
+    if not isinstance(parsed, list):
+        return []
+    items: list[dict[str, object]] = []
+    for entry in parsed:
+        if isinstance(entry, str):
+            item: dict[str, object] = {"text": entry}
+        elif isinstance(entry, dict):
+            item = dict(entry)
+            if not str(item.get("text") or "").strip() and item.get("raw"):
+                item["text"] = str(item.get("raw") or "")
+        else:
+            continue
+        if str(item.get("text") or "").strip():
+            items.append(item)
+    return items

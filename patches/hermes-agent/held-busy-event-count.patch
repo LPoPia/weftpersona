@@ -1,0 +1,220 @@
+diff --git a/gateway/session_ingress_burst.py b/gateway/session_ingress_burst.py
+index 7488a78d0..66d1d0ffa 100644
+--- a/gateway/session_ingress_burst.py
++++ b/gateway/session_ingress_burst.py
+@@ -136,19 +136,8 @@ async def hold_inbound_policy_burst(adapter, event, session_key) -> bool:
+         return False
+ 
+     if candidate:
+-        from gateway.session_cron import owner_for_home
+-        from gateway.session_ingress_hold import preview_inbound_hold
+-        from hermes_constants import get_hermes_home
+-
+-        with adapter._media_delivery_scope(source):
+-            if owner_for_home(get_hermes_home()) is not None:
+-                try:
+-                    if preview_inbound_hold(source, now=time.time(), message_id=str(event.message_id or '')):
+-                        candidate = False
+-                except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
+-                    logger.warning("Could not preview inbound hold (%s); preserving the original input",
+-                                   type(exc).__name__)
+-                    candidate = False
++        if _preview_inbound_hold(adapter, event):
++            candidate = False
+ 
+     if held is not None and (cmd := event.get_command()) and is_interrupt_then_dispatch(cmd):
+         discard_busy_burst(adapter, session_key)
+@@ -265,10 +254,13 @@ async def burst_gate(adapter, event, session_key):
+ 
+ async def dispatch_busy_burst(adapter, event, session_key):
+     """``dispatch_shared_busy`` for one busy input, merging a same-sender PHOTO+PHOTO or
+-    queue-mode TEXT+TEXT burst first."""
++    queue-mode TEXT+TEXT burst first. An active inbound hold keeps every native input separate so
++    the hold policy can count and persist each original message before any later aggregation."""
+     from gateway.platforms.base import merge_pending_message_event
+     from gateway.session_ingress import dispatch_shared_busy
+     kind, bursts = _kind(adapter, event), _state(adapter, '_shared_bursts')
++    if kind is not None and _preview_inbound_hold(adapter, event):
++        kind = None
+     while (burst := bursts.get(session_key)) is not None:
+         if kind is not None and kind == _kind(adapter, burst.head) and adapter._can_merge_text_debounce_events(
+                 burst.head, event):
+@@ -294,6 +286,23 @@ async def dispatch_busy_burst(adapter, event, session_key):
+     return await _accepted(adapter, burst, event)
+ 
+ 
++def _preview_inbound_hold(adapter, event: MessageEvent) -> bool:
++    """Do not collapse a native event while the registered policy would defer its delivery."""
++    from gateway.session_cron import owner_for_home
++    from gateway.session_ingress_hold import preview_inbound_hold
++    from hermes_constants import get_hermes_home
++    try:
++        with adapter._media_delivery_scope(event.source):
++            if owner_for_home(get_hermes_home()) is None:
++                return False
++            return preview_inbound_hold(event.source, now=time.time(),
++                                        message_id=str(event.message_id or ''))
++    except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError) as exc:
++        logger.warning("Could not preview inbound hold (%s); preserving the original input",
++                       type(exc).__name__)
++        return True
++
++
+ async def _accepted(adapter, burst, event):
+     if _serial(adapter):
+         return  # waiting out the hold window here would keep the burst's next input unread
+diff --git a/tests/gateway/test_ingress_hold_resilience.py b/tests/gateway/test_ingress_hold_resilience.py
+index 95da60096..685b12e60 100644
+--- a/tests/gateway/test_ingress_hold_resilience.py
++++ b/tests/gateway/test_ingress_hold_resilience.py
+@@ -251,6 +251,10 @@ async def case_invalid_inbound_hold_decision(work_dir: Path) -> None:
+             route = runner.session_store.get_or_create_session(event.source).session_key
+             with capture_warnings() as records:
+                 await dispatch_busy_burst(adapter, event, route)
++            assert any(
++                record.levelno == logging.WARNING and "Could not preview inbound hold" in record.getMessage()
++                for record in records
++            )
+             assert any(
+                 record.levelno == logging.WARNING and "Inbound hold policy resolution failed" in record.getMessage()
+                 for record in records
+diff --git a/tests/gateway/test_multiplatform_dm_burst.py b/tests/gateway/test_multiplatform_dm_burst.py
+index c41ccc45b..d6ddaca71 100644
+--- a/tests/gateway/test_multiplatform_dm_burst.py
++++ b/tests/gateway/test_multiplatform_dm_burst.py
+@@ -8,12 +8,14 @@ history/preparation and the send path run for real; only ``_run_agent`` (the mod
+ stand-in, so the assertions are what the model was asked and where the single reply went, and how
+ many durable FIFO rows the burst left behind.
+ 
+-    PYTHONPATH=<host>:<vivemind>/plugins/sanae_mem pytest tests/gateway/test_multiplatform_dm_burst.py
++    PYTHONPATH=<host>:<vivemind>/plugins pytest tests/gateway/test_multiplatform_dm_burst.py
+ """
+ from __future__ import annotations
+ 
+ import asyncio
++from collections.abc import Sequence
+ from datetime import UTC, datetime
++from importlib import import_module
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock
+ 
+@@ -25,7 +27,7 @@ from gateway.platforms.base import SendResult
+ from gateway.run import GatewayRunner
+ from gateway.session_authority import initialize_session_authority
+ from hermes_host_contracts import (
+-    register_inbound_merge_policy, unregister_inbound_merge_policy,
++    InboundMergePolicy, register_inbound_merge_policy, unregister_inbound_merge_policy,
+ )
+ from hermes_state_runtime import list_session_admissions
+ from tests.waiting import async_wait_until
+@@ -34,14 +36,35 @@ WINDOW = 0.05  # the policy's configurable window; production keeps ViveMind's 5
+ TEXTS = ("第一句", "第二句", "第三句")
+ MERGED = "\n".join(TEXTS)
+ 
+-ViveMindInboundMergePolicy = pytest.importorskip(
+-    "cognitive_context", reason="ViveMind plugin root belongs on PYTHONPATH"
+-).ViveMindInboundMergePolicy
++pytest.importorskip("sanae_mem", reason="ViveMind plugins directory belongs on PYTHONPATH")
++ViveMindInboundMergePolicy = import_module("sanae_mem.governance.cognitive_context").ViveMindInboundMergePolicy
++
++
++class _ObservedMergePolicy(InboundMergePolicy):
++    def __init__(self, inner: InboundMergePolicy) -> None:
++        self._inner = inner
++        self.held_count = 0
++
++    def debounce_window_seconds(self, platform: str, chat_type: str, *, busy: bool) -> float | None:
++        return self._inner.debounce_window_seconds(platform, chat_type, busy=busy)
++
++    def should_debounce_event(self, event, platform: str, chat_type: str, *, busy: bool) -> bool | None:
++        decision = self._inner.should_debounce_event(event, platform, chat_type, busy=busy)
++        window = self.debounce_window_seconds(platform, chat_type, busy=busy)
++        if decision is True and isinstance(window, (int, float)) and window > 0:
++            self.held_count += 1
++        return decision
++
++    def can_merge_events(self, existing, incoming, platform: str, chat_type: str, *, busy: bool) -> bool | None:
++        return self._inner.can_merge_events(existing, incoming, platform, chat_type, busy=busy)
++
++    def merge_texts(self, texts: Sequence[str], platform: str, chat_type: str) -> str | None:
++        return self._inner.merge_texts(texts, platform, chat_type)
+ 
+ 
+ @pytest.fixture
+ def dm_policy():
+-    policy = ViveMindInboundMergePolicy(qq_dm_window_seconds=WINDOW)
++    policy = _ObservedMergePolicy(ViveMindInboundMergePolicy(qq_dm_window_seconds=WINDOW))
+     register_inbound_merge_policy(policy)
+     try:
+         yield policy
+@@ -83,22 +106,15 @@ async def _harness(monkeypatch, tmp_path, adapter, platform, instance):
+     return _Harness(runner, adapter, authority, requests, sent)
+ 
+ 
+-def _held(adapter) -> int:
+-    """Inputs the burst holds or absorbed so far (adapter state the burst module owns)."""
+-    return sum(
+-        1 + len(burst.absorbed)
+-        for burst in adapter.__dict__.get("_shared_bursts", {}).values())
+-
+-
+-async def _burst(adapter, sends, count=None):
++async def _burst(policy, sends, count=None):
+     """Arrive in order, each input only once the earlier one is held."""
+     count = len(sends) if count is None else count
+     tasks = []
+     for index, call in enumerate(sends, 1):
+         tasks.append(asyncio.create_task(call()))
+-        await async_wait_until(lambda: _held(adapter) >= index, timeout=5,
++        await async_wait_until(lambda expected=index: policy.held_count >= expected, timeout=5,
+                                what=f"input {index} held for the merge window")
+-    assert _held(adapter) == count, f"burst holds {_held(adapter)} of {count} inputs"
++    assert policy.held_count == count, f"burst holds {policy.held_count} of {count} inputs"
+     await asyncio.wait_for(asyncio.gather(*tasks), 10)
+ 
+ 
+@@ -158,7 +174,7 @@ async def test_slack_one_to_one_burst_is_one_durable_turn(dm_policy, monkeypatch
+             _slack_event("D_CHAN", "im", ts, TEXTS[index]))
+ 
+     try:
+-        await _burst(adapter, [lambda i=i: say(i) for i in range(3)])
++        await _burst(dm_policy, [lambda i=i: say(i) for i in range(3)])
+         source = await _one_turn(harness, "D_CHAN")
+     finally:
+         await harness.close()
+@@ -204,7 +220,7 @@ async def test_slack_command_is_not_absorbed_into_the_burst(dm_policy, monkeypat
+         pair = []
+         for index in range(2):
+             pair.append(asyncio.create_task(say(index)))
+-            await async_wait_until(lambda: _held(adapter) >= index + 1, timeout=5,
++            await async_wait_until(lambda expected=index + 1: dm_policy.held_count >= expected, timeout=5,
+                                    what=f"text {index} held")
+         command = asyncio.create_task(adapter._handle_slack_message(
+             _slack_event("D_CHAN", "im", "1700000000.000399", "/status")))
+@@ -263,7 +279,7 @@ async def test_discord_dm_burst_is_one_durable_turn(dm_policy, monkeypatch, tmp_
+             _discord_message(channel, 201 + index, TEXTS[index]))
+ 
+     try:
+-        await _burst(adapter, [lambda i=i: say(i) for i in range(3)])
++        await _burst(dm_policy, [lambda i=i: say(i) for i in range(3)])
+         source = await _one_turn(harness, "55")
+     finally:
+         await harness.close()
+@@ -303,7 +319,7 @@ async def test_qq_c2c_burst_is_one_durable_turn(dm_policy, monkeypatch, tmp_path
+     harness = await _harness(monkeypatch, tmp_path, adapter, Platform.QQBOT, "qq")
+ 
+     try:
+-        await _burst(adapter, [
++        await _burst(dm_policy, [
+             lambda i=i: _qq_say(adapter, f"m{i}", TEXTS[i]) for i in range(3)])
+         source = await _one_turn(harness, "U_OPENID")
+     finally:
+@@ -319,7 +335,7 @@ async def test_qq_distinct_quote_targets_stay_two_turns(dm_policy, monkeypatch,
+ 
+     try:
+         first = asyncio.create_task(_qq_say(adapter, "q1", TEXTS[0], quote="REF_A"))
+-        await async_wait_until(lambda: _held(adapter) == 1, timeout=5, what="the first quote held")
++        await async_wait_until(lambda: dm_policy.held_count == 1, timeout=5, what="the first quote held")
+         second = asyncio.create_task(_qq_say(adapter, "q2", TEXTS[1], quote="REF_B"))
+         await asyncio.wait_for(asyncio.gather(first, second), 10)
+         await async_wait_until(lambda: len(harness.requests) >= 2, timeout=10,

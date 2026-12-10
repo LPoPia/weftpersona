@@ -1,0 +1,323 @@
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index 2966ae9ca..5f8fe5ad7 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -1403,6 +1403,7 @@ class MutationGateVerdict:
+     message: str = ""
+     summary: str = ""
+     payload_annotations: Mapping[str, Any] = field(default_factory=dict)
++    handled: bool = False
+ 
+ 
+ class MemoryMutationGate:
+@@ -1459,6 +1460,7 @@ def coerce_mutation_gate_verdict(raw: Any) -> MutationGateVerdict | None:
+             message=str(raw.get("message") or ""),
+             summary=str(raw.get("summary") or ""),
+             payload_annotations=dict(raw.get("payload_annotations") or {}),
++            handled=bool(raw.get("handled", False)),
+         )
+     return None
+ 
+diff --git a/tools/memory_tool.py b/tools/memory_tool.py
+index 5e9fdb1d7..1f7686281 100644
+--- a/tools/memory_tool.py
++++ b/tools/memory_tool.py
+@@ -10,7 +10,7 @@ import logging
+ from contextvars import ContextVar
+ from pathlib import Path
+ from hermes_constants import get_hermes_home
+-from typing import Dict, Any, List, Optional, Tuple
++from typing import Dict, Any, List, Literal, Mapping, NamedTuple, Optional, Tuple
+ 
+ from utils import is_truthy_value
+ from tools.registry import no_cache_check_fn
+@@ -41,7 +41,9 @@ def get_memory_dir() -> Path:
+ 
+ 
+ from tools.memory_tool_store import (
+-    ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, MemoryStore, _scan_memory_content)
++    ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, MemoryStore,
++    _scan_memory_content, batch_operation_error,
++)
+ 
+ 
+ def load_on_disk_store() -> MemoryStore:
+@@ -81,21 +83,24 @@ def _pin_matched_entries(store: MemoryStore, payload: dict[str, Any]) -> Optiona
+     return None if result.get("success") else json.dumps(result, ensure_ascii=False)
+ 
+ 
+-def _gate_or_stage(store: MemoryStore, summary: str, detail: str, payload: dict[str, Any]) -> Optional[str]:
+-    """JSON tool-result string when the write must NOT proceed (blocked or staged
+-    for approval), None to proceed. Fails open if the gate module can't load."""
++class _MemoryGateReceipt(NamedTuple):
++    outcome: Literal["success", "rejected"]
++    result: str
++
++
++def _gate_or_stage(store: MemoryStore, summary: str, detail: str, payload: dict[str, Any]
++                   ) -> Optional[_MemoryGateReceipt]:
++    """Typed result when a gate denies, handles, or stages the write; None to proceed."""
+     try:
+-        from hermes_host_contracts import (
+-            coerce_mutation_gate_verdict,
+-            current_turn_envelope,
+-            get_memory_mutation_gate,
+-        )
+-    except Exception:
+-        get_memory_mutation_gate = None
++        import hermes_host_contracts as memory_contracts
++    except ModuleNotFoundError as exc:
++        if exc.name != "hermes_host_contracts":
++            raise
++        memory_contracts = None
+ 
+     gate_verdict = None
+-    if callable(get_memory_mutation_gate):
+-        gate = get_memory_mutation_gate()
++    if memory_contracts is not None:
++        gate = memory_contracts.get_memory_mutation_gate()
+         if gate is not None:
+             raw_verdict = gate.evaluate_memory_mutation(
+                 action=str(payload.get("action") or ""),
+@@ -103,30 +108,40 @@ def _gate_or_stage(store: MemoryStore, summary: str, detail: str, payload: dict[
+                 content=payload.get("content"),
+                 old_text=payload.get("old_text"),
+                 operations=payload.get("operations"),
+-                envelope=current_turn_envelope(),
++                envelope=memory_contracts.current_turn_envelope(),
+             )
+-            gate_verdict = coerce_mutation_gate_verdict(raw_verdict)
++            gate_verdict = memory_contracts.coerce_mutation_gate_verdict(raw_verdict)
+             if gate_verdict is not None and gate_verdict.blocked:
+                 FAILURE_CLASS.set("gate_refused")
+-                return tool_error(
++                return _MemoryGateReceipt("rejected", tool_error(
+                     gate_verdict.message or "Memory write blocked by active mutation policy.",
+                     success=False,
+-                )
++                ))
++
++    requires_approval = gate_verdict is not None and gate_verdict.require_approval
++    if gate_verdict is not None and gate_verdict.handled and not requires_approval:
++        return _MemoryGateReceipt("success", json.dumps({
++            "success": True,
++            "handled": True,
++            "message": gate_verdict.message or "Memory mutation was handled by the active policy.",
++        }, ensure_ascii=False))
+ 
+     try:
+-        from tools import write_approval as wa
+-    except Exception:
+-        if gate_verdict is not None and gate_verdict.require_approval:
++        import tools.write_approval as wa
++    except ModuleNotFoundError as exc:
++        if exc.name != "tools.write_approval":
++            raise
++        if gate_verdict is not None and requires_approval:
+             FAILURE_CLASS.set("gate_refused")
+-            return tool_error(
++            return _MemoryGateReceipt("rejected", tool_error(
+                 gate_verdict.message or "Memory write requires approval, but write_approval is unavailable.",
+                 success=False,
+-            )
++            ))
+         return None
+ 
+-    if gate_verdict is not None and gate_verdict.require_approval:
++    if gate_verdict is not None and requires_approval:
+         if (unmatched := _pin_matched_entries(store, payload)) is not None:
+-            return unmatched
++            return _MemoryGateReceipt("rejected", unmatched)
+         staged_payload = {**payload, **dict(gate_verdict.payload_annotations or {})}
+         staged_summary = gate_verdict.summary or f"{summary}: {detail[:120]}"
+         FAILURE_CLASS.set("staged")
+@@ -135,21 +150,23 @@ def _gate_or_stage(store: MemoryStore, summary: str, detail: str, payload: dict[
+             "Memory write staged for approval. Review it with /memory pending "
+             "(approve to apply, reject to discard)."
+         )
+-        return json.dumps({"success": True, "staged": True, "pending_id": record["id"], "message": msg},
+-                          ensure_ascii=False)
++        return _MemoryGateReceipt("rejected", json.dumps(
++            {"success": True, "staged": True, "pending_id": record["id"], "message": msg},
++            ensure_ascii=False))
+ 
+     decision = wa.evaluate_gate(wa.MEMORY, inline_summary=summary, inline_detail=detail)
+     if decision.allow:
+         return None
+     if decision.blocked:
+         FAILURE_CLASS.set("gate_refused")
+-        return tool_error(decision.message, success=False)
++        return _MemoryGateReceipt("rejected", tool_error(decision.message, success=False))
+     if (unmatched := _pin_matched_entries(store, payload)) is not None:
+-        return unmatched
++        return _MemoryGateReceipt("rejected", unmatched)
+     FAILURE_CLASS.set("staged")
+     record = wa.stage_write(wa.MEMORY, payload, summary=f"{summary}: {detail[:120]}", origin=wa.current_origin())
+-    return json.dumps({"success": True, "staged": True, "pending_id": record["id"], "message": decision.message},
+-                      ensure_ascii=False)
++    return _MemoryGateReceipt("rejected", json.dumps(
++        {"success": True, "staged": True, "pending_id": record["id"], "message": decision.message},
++        ensure_ascii=False))
+ 
+ 
+ # action -> (store call, gate (summary, detail) text) for the live tool path and staged replay
+@@ -179,7 +196,8 @@ def _batch_op_line(op: dict[str, Any]) -> str:
+ 
+ 
+ def _apply_write_gate(store: MemoryStore, action: str, target: str, content: Optional[str],
+-                      old_text: Optional[str], operations: Optional[list[dict[str, Any]]] = None) -> Optional[str]:
++                      old_text: Optional[str], operations: Optional[list[dict[str, Any]]] = None
++                      ) -> Optional[_MemoryGateReceipt]:
+     """Gate one mutating op, or (``operations`` set) a whole batch as a single unit."""
+     label = "user profile" if target == "user" else "memory"
+     if operations is not None:
+@@ -194,10 +212,10 @@ def _validate_single_op(store, action, target, content, old_text) -> Optional[st
+     """Validate BEFORE the gate so an invalid write is rejected now, not at approve time.
+     Missing ``old_text`` is recoverable (it can't be schema-required — needs a combinator
+     the Codex backend rejects): return the inventory plus a retry instruction."""
+-    if action == "add" and not content:
++    if action == "add" and (not isinstance(content, str) or not content.strip()):
+         FAILURE_CLASS.set("missing_content")
+         return tool_error("Content is required for 'add' action.", success=False)
+-    if action in ("remove", "patch") and not old_text:
++    if action in ("remove", "patch") and (not isinstance(old_text, str) or not old_text.strip()):
+         FAILURE_CLASS.set("missing_old_text")
+         return json.dumps({
+             "success": False,
+@@ -205,13 +223,37 @@ def _validate_single_op(store, action, target, content, old_text) -> Optional[st
+                       f"to {action}. None was provided. Reissue the {action} with old_text "
+                       f"set to part of one of the current_entries below."),
+             "current_entries": store._entries_for(target), "usage": store._usage(target)}, ensure_ascii=False)
+-    if action == "patch" and not content:
++    if action == "patch" and (not isinstance(content, str) or not content.strip()):
+         FAILURE_CLASS.set("missing_content")
+         return tool_error(f"content (the new text for the old_text span) is required for 'patch' action. "
+                           f"{PATCH_DROP_HINT}", success=False)
+     return None
+ 
+ 
++def _validate_batch_operations(operations: list[dict[str, Any]]) -> Optional[tuple[str, str]]:
++    """Keep generic batch-shape validation ahead of a mutation-policy takeover."""
++    for index, operation in enumerate(operations, 1):
++        if not isinstance(operation, Mapping):
++            FAILURE_CLASS.set("invalid_args")
++            return "failed", json.dumps({
++                "success": False, "error": f"Operation {index}: expected an object with an action.",
++            }, ensure_ascii=False)
++        action = operation.get("action")
++        content = operation.get("content") or operation.get("new_text") or ""
++        old_text = operation.get("old_text") or ""
++        position = f"Operation {index} ({action or 'unknown'})"
++        if invalid := batch_operation_error(action, content, old_text, position):
++            message, failure_class = invalid
++            FAILURE_CLASS.set(failure_class)
++            return "failed", json.dumps({"success": False, "error": message}, ensure_ascii=False)
++        if action == "add" and (scan_error := _scan_memory_content(content)):
++            FAILURE_CLASS.set("scan_blocked")
++            return "failed", json.dumps({
++                "success": False, "error": f"Operation {index}: {scan_error}",
++            }, ensure_ascii=False)
++    return None
++
++
+ # 'replace' is no longer offered to the model; it stays here so writes staged before its
+ # removal still pin, display and replay.
+ _BG_DELETE_ACTIONS = ("replace", "remove", "patch")
+@@ -313,15 +355,17 @@ def _memory_tool(action, target, content, old_text, new_text, operations, store)
+     if operations:
+         if not isinstance(operations, list):
+             return _invalid("operations must be a list of {action, content?, old_text?} objects.")
+-        if any(isinstance(op, dict) and op.get("action") == "replace" for op in operations):
++        if any(isinstance(op, Mapping) and op.get("action") == "replace" for op in operations):
+             return _invalid(_REPLACE_REMOVED)
++        if invalid := _validate_batch_operations(operations):
++            return invalid
+         denied = _background_delete_gate(store, action, operations, target)
+         if denied is not None:
+             return "rejected", denied
+         # Approval gate: stages (background/gateway) or prompts inline (CLI); off by default.
+         gate_result = _apply_write_gate(store, "batch", target, None, None, operations)
+         if gate_result is not None:
+-            return "rejected", gate_result
++            return gate_result
+         return _applied(store.apply_batch(target, operations))
+     # Reject calls with neither operations[] nor the legacy top-level action.
+     # Without this guard the dispatch falls through to the generic
+@@ -336,11 +380,16 @@ def _memory_tool(action, target, content, old_text, new_text, operations, store)
+         return _invalid(_REPLACE_REMOVED)
+     if action not in _STORE_ACTIONS:
+         return _invalid(f"Unknown action '{action}'. Use: add, patch, remove")
+-    invalid = (_validate_single_op(store, action, target, content, old_text)
+-               or _background_delete_gate(store, action, None, target, content, old_text)
+-               or _apply_write_gate(store, action, target, content, old_text))
+-    if invalid is not None:
++    if invalid := _validate_single_op(store, action, target, content, old_text):
+         return "rejected", invalid
++    if action == "add" and isinstance(content, str) and (scan_error := _scan_memory_content(content.strip())):
++        FAILURE_CLASS.set("scan_blocked")
++        return "failed", tool_error(scan_error, success=False)
++    if denied := _background_delete_gate(store, action, None, target, content, old_text):
++        return "rejected", denied
++    gate_result = _apply_write_gate(store, action, target, content, old_text)
++    if gate_result is not None:
++        return gate_result
+     return _applied(_STORE_ACTIONS[action][0](store, target, content, old_text))
+ 
+ 
+diff --git a/tools/memory_tool_store.py b/tools/memory_tool_store.py
+index 03e84ff1b..4409cd7e5 100644
+--- a/tools/memory_tool_store.py
++++ b/tools/memory_tool_store.py
+@@ -134,6 +134,27 @@ def _over_limit(new_total: int, limit: int) -> str:
+ PATCH_DROP_HINT = "To drop text inside an entry, patch a longer span that contains it; 'remove' deletes the whole entry."
+ 
+ 
++def batch_operation_error(
++    action: object, content: object, old_text: object, position: str,
++) -> tuple[str, str] | None:
++    """Check the operation's fields before a policy or the store can consume it."""
++    if not isinstance(content, str) or not isinstance(old_text, str):
++        return f"{position}: content and old_text must be strings.", "invalid_args"
++    if action == "add":
++        return None if content.strip() else (f"{position}: content is required.", "missing_content")
++    if action not in ("replace", "remove", "patch"):
++        return f"{position}: unknown action. Use add, patch, or remove.", "invalid_args"
++    if not old_text.strip():
++        return f"{position}: old_text is required.", "missing_old_text"
++    if action == "replace" and not content.strip():
++        return (f"{position}: content is required — set this operation object's own 'content' to the COMPLETE "
++                "new entry (or use action='remove' to delete)."), "missing_content"
++    if action == "patch" and not content.strip():
++        return (f"{position}: content is required — set this operation object's own 'content' to the new "
++                f"text for the old_text span. {PATCH_DROP_HINT}"), "missing_content"
++    return None
++
++
+ def _repeated_span_message(old_text: str, count: int) -> str:
+     return (f"'{old_text}' appears {count} times in the matched entry, and patch edits one span. "
+             f"Include more surrounding text so old_text occurs once.")
+@@ -521,22 +542,12 @@ class MemoryStore:
+         It is published only after the entire batch has been validated and persisted.
+         A staged op's *matched_entry* selects exactly that entry, as in ``_locate``.
+         """
++        if invalid := batch_operation_error(act, content, old_text, pos):
++            return invalid[0], None, invalid[1], None
+         if act == "add":
+-            if not content:
+-                return f"{pos}: content is required.", None, "missing_content", None
+             if content not in working:  # idempotent -- skip duplicate, don't fail the batch
+                 working.append(content)
+             return None, None, "none", None
+-        if act not in ("replace", "remove", "patch"):
+-            return f"{pos}: unknown action. Use add, patch, or remove.", None, "invalid_args", None
+-        if not old_text.strip():
+-            return f"{pos}: old_text is required.", None, "missing_old_text", None
+-        if act == "replace" and not content:
+-            return (f"{pos}: content is required — set this operation object's own 'content' to the COMPLETE "
+-                    f"new entry (or use action='remove' to delete)."), None, "missing_content", None
+-        if act == "patch" and not content.strip():
+-            return (f"{pos}: content is required — set this operation object's own 'content' to the new "
+-                    f"text for the old_text span. {PATCH_DROP_HINT}"), None, "missing_content", None
+         if matched_entry is not None:
+             idx = _pinned_index(working, matched_entry)
+             if idx is None:

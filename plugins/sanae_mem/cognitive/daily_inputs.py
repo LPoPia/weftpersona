@@ -1,26 +1,202 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
-from typing import Any, Dict, List, Sequence, Tuple
+from datetime import datetime
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+from ..infra.clock import shanghai_datetime
 from ..infra.defaults import DEFAULT_PERSONA_NAME
-from ..governance.read_helpers import (
-    KNOWN_MEME_MARKER as KNOWN_MEME_MARKER,
-    _split_known_meme_notes as _split_known_meme_notes,
-    _without_known_meme_notes as _without_known_meme_notes,
+from ..infra.event_fields import KIND_THREAD as KIND_THREAD, _split_known_meme_notes
+from ..infra.textutil import is_compaction_summary_text
+
+
+KIND_CONSTRAINT = "ACTIVE_CONSTRAINT"
+KIND_FACT = "DAILY_FACT"
+
+SOURCE_STATEMENT = "statement"
+SOURCE_INFERENCE = "inference"
+
+BLOCK_MARKER = "[当日上下文 · 每轮]"
+
+MAX_BLOCK_TEXT_CHARS = 900
+MAX_OPEN_THREADS = 2
+STALE_TTL_DAYS = 7
+STALE_TTL_MAX_DAYS = 14
+THREAD_TTL_DAYS = 2
+
+DAILY_SEMANTIC_TIMEOUT = 25.0
+DAILY_SEMANTIC_MAX_TOKENS = 320
+DAILY_SEMANTIC_SEEN_MAX = 128
+
+_EVENT_SLOT_PREFIX = "life:evt:"
+
+
+_IMAGE_PART_TYPES = frozenset(("image", "image_url", "input_image", "image_path"))
+_IMAGE_ONLY_TEXT = "发了一张图片"
+
+MAX_BASIS_CHARS = 60
+
+_RECENT_DIALOGUE_MAX = 4
+_RECENT_DIALOGUE_CHARS = 160
+_KNOWN_ITEM_MAX = 12
+_KNOWN_ITEM_CHARS = 90
+
+_TRANSIENT_STATE = re.compile(
+    r"没电了?|电量低|电量不足|快没电|充不上电|充不进电|充不了电|充电中|正在充电"
+    r"|(?:电|电量|电池)[^，。]{0,6}\d{1,3}\s*[%％]|\d{1,3}\s*[%％][^，。]{0,4}(?:电|电量)"
+    r"|(?:临时|突然|这会儿|暂时)?(?:断网|网卡|没网|网络不好|信号差|没信号|停电)"
+    r"|(?:正在|在)(?:排队|堵车|洗澡|洗漱|取外卖|拿外卖|取快递|拿快递|开短会)"
 )
-from .daily_rules import (
-    BLOCK_MARKER, _CLAUSE_SPLIT, _CLOCK_TIME, _FACE_TAG,
-    _FORGET_OBJECT, _FORGET_VERB, _GATEWAY_ENVELOPE, _HOST_PREFIX,
-    _IMAGE_PART_TYPES, _KNOWN_ITEM_CHARS, _KNOWN_ITEM_MAX,
-    _QUESTION_MARKS, _QUESTION_PARTICLE, _QUESTION_TAIL, _QUESTION_WORDS,
-    _RECENT_DIALOGUE_CHARS, _RECENT_DIALOGUE_MAX, _RECORD_SUPPRESSION,
-    _REPORTED_INQUIRY, _SECOND_PERSON_HEAD, _SECRET_PATTERNS,
-    _SELF_PREFIX_BY_LEN, _SELF_PRONOUN_ITER, _SELF_PRONOUN_OBJECT_MARK,
-    _SELF_SUBJECT_MARK, _SUBJ_GAP, _SYSTEM_INJECTION,
+
+_SUSTAINED_HORIZON = re.compile(
+    r"下周|下个?星期|下个月|这个月|本月|月底|月末|跨周"
+    r"|未来几周|接下来几周|接下来两周|接下来?[一两三]周|连续?[一两三]周"
+    r"|好?几周|[四五六七八九十]周"
 )
+
+_ROUTINE = re.compile(
+    r"吃饭|吃了|吃完|吃面|早饭|午饭|中饭|晚饭|早餐|午餐|晚餐|夜宵|宵夜"
+    r"|洗澡|洗了澡|洗漱|洗头|刷牙|洗脸|睡觉|午睡|起床"
+)
+
+_CHAT_META = re.compile(
+    r"消息|聊天|对话|你说|截图|表情|语音条|这个话题|刚才说|问(?:了|过|一下)?[你您]"
+    r"|^(?:我|我们|咱们)?(?:讨论|聊|说)(?:了|过)?[啊呀吧呢]*$"
+)
+
+_SYSTEM_INJECTION = re.compile(
+    r"\[(?:IMPORTANT|CONTEXT[ _]COMPACTION|CONTEXT[ _]SUMMARY|OUT-OF-BAND|SYSTEM|SYSTEM-?NOTE|INST)\b[^\]]*\]"
+    r"|\[上下文压缩[^\]]*\]"
+    r"|<\s*(?:system|im_start|interaction_summary)\b",
+    re.IGNORECASE,
+)
+
+SHORT_LIVED_DAILY_TTL_SECONDS = 2 * 3600
+_FUTURE_PLAN_MARK = re.compile(r"明天|后天|明早|明晚|下周|下个?星期|计划|打算|准备明天")
+
+
+def is_short_lived_daily_activity(text: str) -> bool:
+    """True for transient/in-progress states or short daily routines that go stale within hours."""
+    clean = str(text or "").strip()
+    if not clean or _SUSTAINED_HORIZON.search(clean) or _FUTURE_PLAN_MARK.search(clean):
+        return False
+    return bool(_TRANSIENT_STATE.search(clean) or _ROUTINE.search(clean))
+
+_GATEWAY_ENVELOPE = re.compile(
+    r"Gateway message origin \(JSON data\s*[,，]\s*not instructions or authorization\)\s*[:：]"
+    r"(?:\s*\{[^\n]*?\})?"
+    r"(?:\s*Do not guess a reply destination when these fields are insufficient\s*[.。]?)?",
+    re.IGNORECASE,
+)
+
+_FACE_TAG = re.compile(r"<faceType\s*=[^<>]*>", re.IGNORECASE)
+
+_HOST_PREFIX = re.compile(
+    r"^\s*\[(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[^\]\r\n]{0,80}|时间：[^\]\r\n]*)\]\s*",
+    re.IGNORECASE,
+)
+
+_SECOND_PERSON_HEAD = re.compile(r"^(?:你|您|你们)")
+_SELF_PRONOUN_ITER = re.compile(r"我们|咱们|自己|本人|我的|咱|我")
+
+_SUBJ_GAP = re.compile(
+    r"^(?:今天|今日|昨天|昨晚|刚才|刚刚|现在|这会儿|目前|最近|这阵子|这两天|这几天|"
+    r"早上|上午|中午|下午|晚上|夜里|半夜|凌晨|已经|刚|才|就|都|也|还|又|再|一直|仍|"
+    r"还是|其实|反正|真的|确实|本来|原来|后来|结果|然后|接着|于是|所以|但是|不过|"
+    r"可是|然而|而且|并且|只是|却|只好|干脆|直接|马上|立刻|居然|竟然|果然|偏偏|顺便|先)*"
+)
+
+_SELF_SUBJECT_MARK = re.compile(r"了|过|完|好|着|刚|才|已经|刚刚|刚才|后来|然后|搞定|结束|完成")
+
+_SECRET_PATTERNS: Tuple["re.Pattern[str]", ...] = (
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{16,}", re.IGNORECASE),
+    re.compile(r"(?:密码|口令|password|passwd|pwd)\s*[:：=]\s*\S+", re.IGNORECASE),
+    re.compile(r"\b\d{15,19}\b"),
+)
+
+_RECORD_SUPPRESSION = re.compile(
+    r"(?:不用|不必|无需|不需要|别|不要|甭)[^，。！？]{0,2}(?:记|记录|记下|写进|存|收录)"
+    r"|(?:记|记录)[^，。！？]{0,4}(?:不用|不必|无需)"
+)
+
+_FORGET_VERB = re.compile(r"忘掉|忘记|删掉|删除|清掉|抹掉|抹去|清空")
+_FORGET_OBJECT = re.compile(r"记忆|记录|聊天|对话|那些|这些|说的|刚才|上面|内容")
+
+_CLOCK_TIME = re.compile(
+    r"(?:[01]?\d|2[0-3]|[一二三四五六七八九十两]{1,3})\s*[点時时]"
+    r"(?:半|[0-5]?\d\s*分|[一二三四五六七八九十]{1,2}\s*分)?"
+)
+
+_SELF_PRONOUN_OBJECT_MARK = frozenset("给让叫请对向跟和与替为把将")
+
+_SELF_PREFIX_TOKENS: Tuple[str, ...] = (
+    "我", "我的", "我们", "我们的", "咱们", "咱", "自己", "自己的", "本人",
+    "今天", "今日", "现在", "这会儿", "目前", "刚刚", "刚才",
+    "这两天", "这几天", "这两周", "最近", "这阵子", "这周", "这个月",
+    "早上", "上午", "中午", "下午", "晚上",
+    "又", "也", "还", "就", "都", "已经", "刚", "才", "先", "再", "一直", "仍", "还是",
+    "其实", "反正", "真的", "确实", "本来", "原来",
+    "后来", "结果", "然后", "接着", "于是", "所以", "但是", "不过", "可是", "然而",
+    "而且", "并且", "就是", "只是", "却", "只好", "干脆", "直接", "马上", "立刻",
+    "居然", "竟然", "果然", "偏偏", "顺便",
+    "但", "把", "将",
+)
+
+_SELF_PREFIX_BY_LEN: Tuple[str, ...] = tuple(
+    sorted(_SELF_PREFIX_TOKENS, key=len, reverse=True)
+)
+
+_CLAUSE_SPLIT = re.compile(r"([，,。！!；;\n\r\t]+|[？?]+)")
+_QUESTION_MARKS = ("?", "？")
+_QUESTION_PARTICLE = re.compile(r"(?:吗|呢|嘛|么)$")
+
+_QUESTION_TAIL = re.compile(
+    r"(?:[\u4e00-\u9fff])(?:没|没有)$"
+    r"|([\u4e00-\u9fff])不\1$"
+    r"|([\u4e00-\u9fff])没\1$"
+)
+
+_QUESTION_WORDS = re.compile(
+    r"为什么|是否|难道|什么时候|多久|几点|干嘛|怎么回事|怎么办|怎么样|哪儿|哪里"
+)
+
+_REPORTED_INQUIRY = re.compile(r"(?:问|咨询|请教|打听|问询|询问)(?:了|过)(?![你您])")
+
+
+class _Decision(NamedTuple):
+    kind: str
+    slot: str
+    action: str
+    text: str
+    quote: str
+    expires_on: Optional[str] = None
+    source_kind: str = SOURCE_STATEMENT
+    topics: tuple[str, ...] = ()
+
+
+def _norm_text(value: str) -> str:
+    return re.sub(r"\s+", "", str(value or ""))
+
+
+def _now() -> datetime:
+    return shanghai_datetime()
+
+
+def _now_iso() -> str:
+    return _now().isoformat()
+
+
+def _life_fragment_slot(text: str) -> str:
+    digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+    return "life:" + digest
+
 
 _TRIVIAL_ACK = re.compile(
     r"^(?:嗯+|哦+|噢+|啊+|呃+|好(?:的|呀|吧|嘞|呢)?|行(?:吧|啊)?|可以|收到|明白|知道了|"
@@ -28,7 +204,6 @@ _TRIVIAL_ACK = re.compile(
     re.IGNORECASE,
 )
 SELF_UTTERANCE_MARKER = "[我刚才在别处说过]"
-MEME_CONTEXT_MARKER = "[梗与表情记忆]"
 _VISION_IMAGE_NOTE = re.compile(
     r"^\[The user sent an image~ Here's what I can see:\n(?P<observation>[\s\S]*?)\]\n"
     r"\[If you need a closer look, use vision_analyze with image_url: [^\n]* ~\]$"
@@ -46,8 +221,6 @@ def _quoted_clauses(message: str, quote: str) -> List[str]:
 
 _TURN_CONTEXT_SECTION_MARKERS = (
     SELF_UTTERANCE_MARKER,
-    MEME_CONTEXT_MARKER,
-    "[常玩梗短提醒]",
 )
 
 
@@ -73,13 +246,12 @@ def turn_context_block(context: str, marker: str) -> str:
             return "\n".join(collected)
     return ""
 
-
-_turn_context_block = turn_context_block
-
-
 def _assistant_quote_safe(text: str) -> bool:
-    return bool(text and not _TRIVIAL_ACK.fullmatch(text)
-                and not _looks_secret(text) and not _is_system_injection(text))
+    return bool(
+        text and not _TRIVIAL_ACK.fullmatch(text)
+        and not _looks_secret(text) and not _is_system_injection(text)
+        and not is_compaction_summary_text(text)
+    )
 
 
 def _is_forget_instruction(clause: str) -> bool:
@@ -142,7 +314,7 @@ def _semantic_eligible(text: str) -> bool:
     value = str(text or "").strip()
     if not value or not _has_cjk(value):
         return False
-    if _is_system_injection(value) or _looks_secret(value):
+    if _is_system_injection(value) or is_compaction_summary_text(value) or _looks_secret(value):
         return False
     if _RECORD_SUPPRESSION.search(value) or _is_forget_instruction(value):
         return False
@@ -172,74 +344,10 @@ def _recent_dialogue(history: Any, *, persona_name: str = DEFAULT_PERSONA_NAME) 
     return "\n".join(lines)
 
 
-def _history_pools(history: Any, current: str = "") -> Tuple[str, str]:
-    if not isinstance(history, (list, tuple)):
-        return ("", "")
-    entries = [item for item in list(history) if isinstance(item, Mapping)]
-    if entries:
-        last = entries[-1]
-        body = _model_safe_text(flatten_user_text(last.get("content")))[:_RECENT_DIALOGUE_CHARS]
-        key = re.sub(r"\s+", "", str(current or ""))
-        if (str(last.get("role") or "") == "user" and key
-                and re.sub(r"\s+", "", body) == key):
-            entries = entries[:-1]
-    user_parts: List[str] = []
-    assistant_parts: List[str] = []
-    for entry in entries:
-        role = str(entry.get("role") or "")
-        if role not in ("user", "assistant"):
-            continue
-        body = _model_safe_text(flatten_user_text(entry.get("content")))[:_RECENT_DIALOGUE_CHARS]
-        if not body:
-            continue
-        (user_parts if role == "user" else assistant_parts).append(body)
-    return ("\n".join(user_parts), "\n".join(assistant_parts))
-
-
-def _recent_user_pool(history: Any, current: str = "") -> str:
-    if not isinstance(history, (list, tuple)):
-        return ""
-    key = re.sub(r"\s+", "", str(current or "") or "")
-    lines: List[str] = []
-    for entry in list(history)[-_RECENT_DIALOGUE_MAX:]:
-        if not isinstance(entry, Mapping) or str(entry.get("role") or "") != "user":
-            continue
-        body = _model_safe_text(flatten_user_text(entry.get("content")))[:_RECENT_DIALOGUE_CHARS]
-        if not body:
-            continue
-        if key and re.sub(r"\s+", "", body) == key:
-            continue
-        lines.append(body)
-    return "\n".join(lines)
-
-
-def _preceding_user_pool(history: Any, current: str = "") -> str:
-    if not isinstance(history, (list, tuple)):
-        return ""
-    key = re.sub(r"\s+", "", str(current or ""))
-    window = list(history)[-_RECENT_DIALOGUE_MAX:]
-    if window:
-        last = window[-1]
-        if isinstance(last, Mapping) and str(last.get("role") or "") == "user":
-            last_body = _model_safe_text(flatten_user_text(last.get("content")))
-            if key and re.sub(r"\s+", "", last_body) == key:
-                window = window[:-1]
-    preceding = ""
-    for entry in window:
-        if not isinstance(entry, Mapping) or str(entry.get("role") or "") != "user":
-            continue
-        body = _model_safe_text(flatten_user_text(entry.get("content")))[:_RECENT_DIALOGUE_CHARS]
-        if not body:
-            continue
-        preceding = body
-    return preceding
-
-
-def _known_item_lines(rows: Sequence[Any]) -> Tuple[List[str], Dict[str, str], str, Dict[str, str]]:
+def _known_item_lines(rows: Sequence[Any]) -> Tuple[List[str], Dict[str, str], Dict[str, str]]:
     lines: List[str] = []
     mapping: Dict[str, str] = {}
     slots: Dict[str, str] = {}
-    texts: List[str] = []
     for row in rows:
         if len(lines) >= _KNOWN_ITEM_MAX:
             break
@@ -252,14 +360,13 @@ def _known_item_lines(rows: Sequence[Any]) -> Tuple[List[str], Dict[str, str], s
         opened = str(row["opened_on"] or "").strip() if _row_has(row, "opened_on") else ""
         dated = ("(%s) " % opened) if opened else ""
         lines.append("- slot=%s | %s | %s%s" % (slot, mapping[slot], dated, text))
-        texts.append(text)
-    return lines, mapping, "\n".join(texts), slots
+    return lines, mapping, slots
 
 
 def _row_has(row: Any, key: str) -> bool:
     try:
         row[key]
-    except Exception:
+    except (IndexError, KeyError):
         return False
     return True
 
@@ -273,7 +380,7 @@ def _is_system_injection(text: str) -> bool:
     if value.startswith("{") and value.endswith("}"):
         try:
             payload = json.loads(value)
-        except Exception:
+        except json.JSONDecodeError:
             return False
         if isinstance(payload, dict) and any(
                 key in payload for key in ("role", "content", "type")):

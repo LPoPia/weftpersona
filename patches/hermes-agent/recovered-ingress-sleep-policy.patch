@@ -1,0 +1,18 @@
+diff --git a/gateway/session_cron.py b/gateway/session_cron.py
+index bb1cad22f..1fa6f65af 100644
+--- a/gateway/session_cron.py
++++ b/gateway/session_cron.py
+@@ -53,8 +53,11 @@ def _has_live_inbound_work_on_owner(authority) -> bool:
+         if (source is None or source.platform == Platform.LOCAL
+                 or getattr(source, 'test_ingress', False) or is_test_session(session_id)):
+             continue
+-        task = live.task
+-        if (task is not None and not task.done()) or bool(live.settling):
++        # A drain also runs while it is only claiming or recovering queued input. That
++        # task is not evidence of an active reply; a committed claim stamps execution,
++        # and settlement keeps its own stamp until the
++        # terminal result is published.
++        if session_id in authority.executing or bool(live.settling):
+             return True
+         if has_live_for_session(
+             session_key=str(live.route or ""), parent_session_id=str(session_id),

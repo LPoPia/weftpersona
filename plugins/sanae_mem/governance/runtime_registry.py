@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 import logging
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Callable, Generic, Mapping, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Generic, Iterator, Mapping, Protocol, TypeVar
 import weakref
 
-from ..infra.host_bridge import get_host_runtime_home
+from ..infra.host_bridge import (
+    get_host_runtime_home,
+    register_delivery_receipt_handler,
+    unregister_delivery_receipt_handler,
+    register_managed_wake,
+)
 from ..infra.textutil import _bool
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from .source_intake import SourceIntakeVerdict, SourceMaterial
+    from hermes_host_contracts import DeliveryReceiptHandler, ManagedCronResult, ManagedCronTurn
+    from .source_intake import SourceIntakeVerdict, SourceMaterialPacket
     from ..runtime.delivery import DeliveryHistory
     from ..runtime.provider import SanaeMemProvider
 
@@ -24,7 +32,7 @@ if TYPE_CHECKING:
 class SourceIntakeSink(Protocol):
     def __call__(
         self,
-        material: SourceMaterial | Mapping[str, Any],
+        material: SourceMaterialPacket | Mapping[str, Any],
         *,
         session_id: str,
         create_memory_event: bool,
@@ -36,7 +44,7 @@ class RegisteredIntake(Protocol):
     def __call__(
         self,
         provider: SanaeMemProvider,
-        material: SourceMaterial | Mapping[str, Any],
+        material: SourceMaterialPacket | Mapping[str, Any],
         /,
         *,
         session_id: str,
@@ -48,7 +56,7 @@ class RegisteredIntake(Protocol):
 class LegacySourceIntakeSink(Protocol):
     def __call__(
         self,
-        material: SourceMaterial | Mapping[str, Any],
+        material: SourceMaterialPacket | Mapping[str, Any],
         *,
         session_id: str,
         create_memory_event: bool,
@@ -104,11 +112,127 @@ class _ScopedRegistrations(Generic[Key, Value]):
 
 
 _providers = _ScopedRegistrations[tuple[Path, str], weakref.ReferenceType["SanaeMemProvider"]]()
+_discovered_plugin_homes = _ScopedRegistrations[Path, object]()
 _sinks = _ScopedRegistrations[Path, _IntakeRegistration]()
 _explicit_sinks: dict[Path, LegacySourceIntakeSink] = {}
 _explicit_sink_lock = RLock()
 _deliveries = _ScopedRegistrations[Path, _DeliveryRegistration]()
 _delivery_lock = RLock()
+_home_llms = _ScopedRegistrations[Path, Any]()
+_image_receipt_bindings: dict[Path, tuple[int, DeliveryReceiptHandler]] = {}
+_image_receipt_lock = RLock()
+
+
+@dataclass(frozen=True)
+class _WakeWatchWriter:
+    home: Path
+    session_id: str
+    provider: SanaeMemProvider
+
+
+_wake_watch_writer: ContextVar[_WakeWatchWriter | None] = ContextVar("vivemind_wake_watch_writer", default=None)
+
+
+@contextmanager
+def wake_watch_writer_scope(home: Path, session_id: str, provider: SanaeMemProvider) -> Iterator[None]:
+    token = _wake_watch_writer.set(_WakeWatchWriter(home.resolve(), session_id, provider))
+    try:
+        yield
+    finally:
+        _wake_watch_writer.reset(token)
+
+
+def resolve_wake_watch_writer(home: Path, session_id: str) -> SanaeMemProvider | None:
+    active = _wake_watch_writer.get()
+    if active is None or (active.home, active.session_id) != (home.resolve(), session_id):
+        return None
+    return active.provider if active.provider.is_active_session(session_id) else None
+
+ManagedWakeExecutor = Callable[["ManagedCronTurn"], "ManagedCronResult"]
+_managed_wakes = _ScopedRegistrations[tuple[Path, str], ManagedWakeExecutor]()
+_managed_host_releases: dict[tuple[Path, str], Callable[[], None]] = {}
+_managed_wake_lock = RLock()
+
+
+def register_managed_wake_binding(
+    home: Path, key: str, executor: ManagedWakeExecutor,
+) -> Callable[[], None]:
+    """Keep one host registration while this profile reloads its provider."""
+    scoped = home.resolve(), key
+
+    def run(occurrence: ManagedCronTurn) -> ManagedCronResult:
+        active = _managed_wakes.values(scoped)
+        if not active:
+            from ..infra.host_bridge import wake_cron_result
+            return wake_cron_result("deferred", "Private wake provider was unloaded")
+        return active[0](occurrence)
+
+    with _managed_wake_lock:
+        release_handler = _managed_wakes.add(scoped, executor)
+        if scoped not in _managed_host_releases:
+            try:
+                _managed_host_releases[scoped] = register_managed_wake(scoped[0], key, run)
+            except (OSError, RuntimeError, ValueError):
+                release_handler()
+                raise
+
+    def release() -> None:
+        with _managed_wake_lock:
+            release_handler()
+            if not _managed_wakes.values(scoped):
+                close = _managed_host_releases.pop(scoped, None)
+                if close is not None:
+                    close()
+
+    return release
+
+
+def register_image_receipt_binding(
+    home: Path, handler: DeliveryReceiptHandler,
+) -> Callable[[], None]:
+    """Share one image receipt subscription across registrations for a profile home."""
+    scoped = home.resolve()
+    with _image_receipt_lock:
+        current = _image_receipt_bindings.get(scoped)
+        if current is None:
+            if not register_delivery_receipt_handler(handler):
+                return lambda: None
+            _image_receipt_bindings[scoped] = (1, handler)
+        else:
+            _image_receipt_bindings[scoped] = (current[0] + 1, current[1])
+
+    released = False
+
+    def release() -> None:
+        nonlocal released
+        with _image_receipt_lock:
+            if released:
+                return
+            released = True
+            current = _image_receipt_bindings.get(scoped)
+            if current is None:
+                return
+            if current[0] > 1:
+                _image_receipt_bindings[scoped] = (current[0] - 1, current[1])
+            else:
+                del _image_receipt_bindings[scoped]
+                unregister_delivery_receipt_handler(current[1])
+
+    return release
+
+
+def register_home_runtime_llm(home: Path, llm: Any) -> Callable[[], None]:
+    if llm is None:
+        return lambda: None
+    return _home_llms.add(home.resolve(), llm)
+
+
+def resolve_home_runtime_llm(home: Path | str) -> Any:
+    raw = str(home or "").strip()
+    if not raw:
+        return None
+    values = _home_llms.values(Path(raw).resolve())
+    return values[0] if values else None
 
 
 def register_active_provider(
@@ -116,6 +240,15 @@ def register_active_provider(
 ) -> Callable[[], None]:
     release = _providers.add((home.resolve(), session_id), weakref.ref(provider))
     return weakref.finalize(provider, release)
+
+
+def register_discovered_plugin_home(home: Path, owner: object) -> Callable[[], None]:
+    """Track active plugin-discovery registrations per home so memory-provider fallback skips duplicates."""
+    return _discovered_plugin_homes.add(home.resolve(), owner)
+
+
+def has_discovered_plugin_home(home: Path) -> bool:
+    return bool(_discovered_plugin_homes.values(home.resolve()))
 
 
 def resolve_active_provider(home: Path | str, session_id: str) -> SanaeMemProvider | None:
@@ -162,7 +295,7 @@ def resolve_source_intake_sink(home: Path) -> SourceIntakeSink | None:
         sink = _explicit_sinks.get(home.resolve())
     if sink is not None:
         def submit(
-            material: SourceMaterial | Mapping[str, Any],
+            material: SourceMaterialPacket | Mapping[str, Any],
             *,
             session_id: str,
             create_memory_event: bool,

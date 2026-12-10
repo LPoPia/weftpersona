@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import closing
 import hashlib
 import re
 from pathlib import Path
 import sqlite3
 
-from .inner_state_store import _connect, owner_state, replace_state_text
+from ..storage.inner_state_store import (
+    _connect, consume_pending_spark_by_id, owner_state, replace_state_text,
+)
 from ..governance.source_context import SELF_SUBJECT, in_public_interaction, parse_source
 from ..infra.textutil import _tokens
-from .inner_state_types import InnerState, InnerStateTarget
-from ..infra.source_descriptors import legacy_event_origin, legacy_playback_mode, video_origin, watch_row_origin
-from ..infra.video_record_values import video_caption_items, video_playback_label
+from ..storage.inner_state_store import InnerState, InnerStateTarget
+from ..infra.source_descriptors import (
+    legacy_event_origin, legacy_playback_mode, public_video_origin, video_origin, watch_row_origin,
+    observation_audio_verified, video_caption_items, video_playback_label,
+)
 
 _HOUR = 3600
 _SPARK_COOLDOWN = 2 * _HOUR
@@ -22,6 +27,15 @@ _SPARK_NOTE_RE = re.compile(r"\s*（刚才脑子里闪过一个念头：「[^」
 
 _CN_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
+def _strip_spark_note(text: str) -> str:
+    value = text or ""
+    while True:
+        stripped = _SPARK_NOTE_RE.sub("", value)
+        if stripped == value:
+            return stripped
+        value = stripped
+
+
 def _strip_unspoken_note(text: str) -> str:
     value = text or ""
     while True:
@@ -29,6 +43,23 @@ def _strip_unspoken_note(text: str) -> str:
         if stripped == value:
             return stripped
         value = stripped
+
+
+def read_pending_spark(state: InnerState | None) -> tuple[str, str]:
+    """Return ``(spark_id, spark_text)`` from structured fields, or legacy ``text`` fallback."""
+    if state is None:
+        return "", ""
+    if state.pending_spark_id and state.pending_spark_text:
+        return state.pending_spark_id, state.pending_spark_text
+    match = _SPARK_NOTE_RE.search(state.text or "")
+    if not match:
+        return "", ""
+    inner_match = re.search(r"「([^」]+)」", match.group(0))
+    spark_text = inner_match.group(1).strip() if inner_match else ""
+    if not spark_text:
+        return "", ""
+    digest = hashlib.sha256(f"{state.revision}\n{spark_text}".encode("utf-8")).hexdigest()[:12]
+    return f"legacy:{state.revision}:{digest}", spark_text
 
 def _clean_unspoken_link(link: str) -> str:
     return re.sub(r"^把他的.*?(?:连到了|连到)[：:]\s*", "", (link or "").strip()).strip("「」\"'。！？ ")
@@ -48,15 +79,6 @@ def _clean_spark(spark: str) -> str:
     if len(cleaned) > 75 or len(cleaned) < 4:
         return ""
     return cleaned
-
-def _format_spark_note(spark: str, assistant_text: str = "") -> str:
-    cleaned = _clean_spark(spark)
-    if not cleaned or (assistant_text and cleaned in assistant_text):
-        return ""
-    return (
-        f"（刚才脑子里闪过一个念头：「{cleaned}」，"
-        f"只是过去的一点联想，不是这轮的事实，可以不用管。）"
-    )
 
 def _distant_memory_attribution(row: sqlite3.Row | dict) -> str:
     def _get(key: str) -> str:
@@ -109,12 +131,26 @@ def _compact_distant_memory_text(row: sqlite3.Row | dict) -> str:
     base = raw if ("抽样画面分析" in raw or "video_analysis" in raw or len(raw) > len(summary)) else (summary or raw)
     if not base:
         return ""
-    if "抽样画面分析" in base or "video_analysis" in base:
+    is_video_analysis = (
+        (
+            isinstance(row, Mapping)
+            and str(row.get("source_table") or "") == "video"
+            and "video_analysis" in str(row.get("mode") or "")
+        )
+        or "抽样画面分析" in base
+        or "video_analysis" in base
+    )
+    if is_video_analysis:
         title_match = re.search(r"《[^》]+》", base)
         title = title_match.group(0) if title_match else ""
-        body = re.sub(
-            r"^.*?内容理解未经独立核实[：:]\s*", "", base, count=1, flags=re.S
-        )
+        body = base
+        if title:
+            title_prefix_re = re.compile(rf"^{re.escape(title)}[：:]?\s*")
+            while True:
+                stripped_body = title_prefix_re.sub("", body, count=1)
+                if stripped_body == body:
+                    break
+                body = stripped_body
         body = re.sub(
             r"(?:^|\n)(?:##+|###+|\*\*[^*\n]+\*\*)[^\n]*\n?", "\n", body
         )
@@ -165,18 +201,40 @@ def _sample_distant_memories(
         rows = conn.execute(
             "SELECT id, summary, raw, topic, experience_subject, fact_subject, source_context "
             "FROM events "
-            "WHERE owner_key=? AND blacklist=0 AND expired_at IS NULL "
+            "WHERE ("
+            "  owner_key=? "
+            "  OR ("
+            "    owner_key='' AND experience_subject='self' "
+            "    AND json_valid(source_context) "
+            "    AND json_extract(source_context, '$.certainty')='observed' "
+            "    AND json_extract(source_context, '$.visibility')='public'"
+            "  )"
+            ") "
+            "AND blacklist=0 AND expired_at IS NULL "
             "AND COALESCE(a_conflict, 0) = 0 AND COALESCE(topic, '') <> '情绪' "
             "AND raw NOT LIKE '我说过：%' "
             "AND (tier IN ('important', 'long', 'distilled') OR (json_valid(source_context) "
             "     AND json_extract(source_context, '$.certainty')='observed' "
             "     AND json_extract(source_context, '$.visibility')='public')) "
-            "ORDER BY id DESC LIMIT 60",
+            "ORDER BY id DESC",
             (owner_key,),
         ).fetchall()
         video_rows = conn.execute(
-            "SELECT platform, source_object_id, bvid, title, summary, analysis, captions, source_context, mode "
-            "FROM video_watches WHERE owner_key=? ORDER BY watched_at DESC LIMIT 60",
+            "SELECT owner_key, platform, source_object_id, bvid, title, summary, analysis, captions, "
+            "source_context, mode, raw_observation "
+            "FROM video_watches "
+            "WHERE ("
+            "  owner_key=? "
+            "  OR ("
+            "    owner_key='' "
+            "    AND json_valid(read_scope) "
+            "    AND json_extract(read_scope, '$.kind')='self' "
+            "    AND json_valid(source_context) "
+            "    AND json_extract(source_context, '$.certainty')='observed' "
+            "    AND json_extract(source_context, '$.visibility')='public'"
+            "  )"
+            ") "
+            "ORDER BY watched_at DESC",
             (owner_key,),
         ).fetchall()
     seen: set[tuple[str, str]] = set()
@@ -185,19 +243,23 @@ def _sample_distant_memories(
                                   video["source_object_id"], video["bvid"])
         if origin is None or (origin.object_id and origin.key in seen):
             continue
+        source = parse_source(video["source_context"]) or {}
+        if not str(video["owner_key"] or "").strip() and not public_video_origin(source, origin):
+            continue
         seen.add(origin.key)
         title = str(video["title"] or "").strip()
         raw = video["summary"]
         if video["analysis"]:
             captions = video_caption_items(video["captions"])
             lines = "\n".join(f"“{str(item['text']).strip()[:28]}”" for item in captions[:6])
-            raw = f"《{title}》：抽样画面分析内容理解未经独立核实：{video['analysis']}\n{lines}"
-        source = parse_source(video["source_context"]) or {}
+            analysis_text = str(video["analysis"])
+            raw = f"《{title}》\n{analysis_text}\n{lines}".strip() if title else f"{analysis_text}\n{lines}".strip()
         source.update(kind="video", platform=origin.platform, source_object_id=origin.object_id, ref=origin.ref)
         rows.append({"title": title, "platform": origin.platform, "summary": video["summary"],
                      "raw": raw, "topic": "视频", "experience_subject": SELF_SUBJECT,
                      "fact_subject": SELF_SUBJECT, "source_context": source, "source_table": "video",
-                     "mode": video["mode"]})
+                     "mode": video["mode"],
+                     "audio_verified": observation_audio_verified(video["raw_observation"])})
     dialogue = f"{user_text or ''} {assistant_text or ''}"
     dialogue_tokens = set(_tokens(dialogue))
     candidates: list[tuple[str, str, set[str]]] = []
@@ -218,7 +280,8 @@ def _sample_distant_memories(
         if origin:
             mode = str(row.get("mode") or "") if isinstance(row, dict) else (
                 legacy_playback_mode(origin, str(row["raw"] or "")))
-            if playback := video_playback_label(mode):
+            audio_verified = row.get("audio_verified") if isinstance(row, dict) else None
+            if playback := video_playback_label(mode, audio_verified=audio_verified):
                 if playback not in text:
                     text = f"{playback}：{text}"
             if origin.ref and origin.ref not in text:
@@ -229,17 +292,13 @@ def _sample_distant_memories(
     start = int(hashlib.sha256(str(turn_id).encode("utf-8")).hexdigest(), 16) % len(candidates)
     first_text, first_topic, first_tokens = candidates[start]
     second_text = ""
-    same_topic_fallback = ""
     for offset in range(1, len(candidates)):
         _text, topic, tokens = candidates[(start + offset) % len(candidates)]
         if len(first_tokens & tokens) >= 2:
             continue
-        if not first_topic or not topic or first_topic != topic:
+        if first_topic and topic and first_topic != topic:
             second_text = _text
             break
-        if not same_topic_fallback:
-            same_topic_fallback = _text
-    second_text = second_text or same_topic_fallback
     return [first_text, second_text] if second_text else [first_text]
 
 
@@ -262,12 +321,34 @@ def consume_pending_spark(
     owner_key: str,
     exclude_turn_id: str = "",
     delivered_at: float | None = None,
+    displayed_spark_id: str | None = None,
 ) -> bool:
-    """Atomically strip any pending spark note from *owner_key*'s latest revision."""
+    """Atomically clear a displayed or pending spark from *owner_key*'s revisions."""
     owner = str(owner_key or "").strip()
     if not owner or in_public_interaction():
         return False
     _data_dir, profile_key = target
+    if displayed_spark_id is not None:
+        sid = str(displayed_spark_id or "").strip()
+        if not sid:
+            return False
+        if sid.startswith("legacy:"):
+            state = owner_state(database, profile_key, owner)
+            if state is None or read_pending_spark(state)[0] != sid:
+                return False
+            if exclude_turn_id and state.turn_id == exclude_turn_id:
+                return False
+            if delivered_at is not None and state.updated_at > float(delivered_at):
+                return False
+            return consume_spark(database, target, state, owner_key=owner)
+        return consume_pending_spark_by_id(
+            database,
+            target,
+            owner_key=owner,
+            spark_id=sid,
+            exclude_turn_id=exclude_turn_id,
+            delivered_at=delivered_at,
+        )
     state = owner_state(database, profile_key, owner)
     if state is None:
         return False
@@ -275,4 +356,13 @@ def consume_pending_spark(
         return False
     if delivered_at is not None and state.updated_at > float(delivered_at):
         return False
+    if state.pending_spark_id:
+        return consume_pending_spark_by_id(
+            database,
+            target,
+            owner_key=owner,
+            spark_id=state.pending_spark_id,
+            exclude_turn_id=exclude_turn_id,
+            delivered_at=delivered_at,
+        )
     return consume_spark(database, target, state, owner_key=owner)

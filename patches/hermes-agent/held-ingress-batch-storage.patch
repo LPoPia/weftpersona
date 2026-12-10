@@ -1,0 +1,723 @@
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index c6756cdd3..e79bc9fbb 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -608,7 +608,7 @@ class SessionAuthority:
+         import json
+         import time
+         from gateway.session_ingress_hold import HeldSignal, InboundHoldRequest, decide_inbound_hold
+-        from hermes_state_runtime import list_ingress_holds, resolve_ingress_policy
++        from hermes_state_runtime import ingress_sender_coordinates, list_ingress_holds, resolve_ingress_policy
+         hold_id = 'pending:' + row['admission_id']
+         markers = list_ingress_holds(self.db, session_id=ref.session_id)
+         pending = next((h for h in markers if h.get('admission_id') == row['admission_id']
+@@ -623,12 +623,12 @@ class SessionAuthority:
+             raise RuntimeStoreError('permission_denied', field='route')
+         timestamp = float(pending['arrived_at'])
+         now = time.time()
+-        route_source = json.dumps(
+-            payload['native_text_v1']['source'], ensure_ascii=False, separators=(',', ':'), sort_keys=True)
+-        active_held = (marker for marker in markers if marker.get('route_source') == route_source
++        sender = ingress_sender_coordinates(envelope['source'])
++        active_held = (marker for marker in markers if marker['hold_id'].startswith('pending:')
+                        and marker.get('admission_id') != row['admission_id']
+                        and marker.get('released_at') is None and marker.get('policy_pending') == 0
+-                       and float(marker.get('held_until') or 0) > now)
++                       and float(marker.get('held_until') or 0) > now
++                       and ingress_sender_coordinates(json.loads(marker['route_source'])) == sender)
+         held = tuple(HeldSignal(str(marker['message_id']), float(marker['arrived_at']))
+                      for marker in active_held)
+         from gateway.config import Platform
+@@ -693,7 +693,7 @@ class SessionAuthority:
+                         separators=(',', ':'), sort_keys=True,
+                     ),
+                     arrived_at=time.time(),
+-                    message_id=request_id,
++                    message_id=payload['native_text_v1']['event'].get('message_id') or request_id,
+                 )
+             return admit_session_input(
+                 self.db, epoch=self.epoch, principal_id=principal_id, session_id=session_id,
+@@ -1004,7 +1004,10 @@ class SessionAuthority:
+         # Its own write txn + unlink, so it runs after the resolution commits; a discarded image
+         # would otherwise stay on disk forever (the drain releases only settled turns).
+         from gateway.session_ingress_media import release_admission_media
++        from hermes_state_runtime import settled_ingress_batch_members
+         await asyncio.to_thread(release_admission_media, self.db, admission_id)
++        batch_members = await asyncio.to_thread(settled_ingress_batch_members, self.db, admission_id=admission_id)
++        await self._settle_ingress_batch_waiters(batch_members)
+         # Before the successor can run: a committed captured answer reaches the chat it was
+         # owed to (a turn fenced unknown already released its delivery waiter), exactly once.
+         from gateway.session_ingress import deliver_resolved
+@@ -1547,6 +1550,8 @@ class SessionAuthority:
+                 finish_waiter_delivery(self, admission_id, settled_reply=settled is not None and bool(response))
+                 # Taken on every exit, so a turn that never settled leaves no reset for a later one.
+                 reset = self.deferred_resets.pop(live.route, None)
++            if settled is not None:
++                await self._settle_ingress_batch_waiters(row.get('_ingress_batch_admission_ids', []))
+             await self._run_deferred_reset(live.route, reset)
+             from gateway.session_ingress import deliver_settled
+             await deliver_settled(self, admission_id)
+@@ -1581,6 +1586,25 @@ class SessionAuthority:
+             with contextlib.suppress(TimeoutError):
+                 await asyncio.wait_for(released.wait(), _MARKER_RELEASE_WAIT_S)
+ 
++    async def _settle_ingress_batch_waiters(self, admission_ids):
++        """A batch sibling has its own durable receipt/result, but the head owns the only reply."""
++        from gateway.session_ingress import _held_markers, _marker_adopters, _release_turn_marker, waiter_replies
++        from gateway.session_ingress_media import release_admission_media
++        for admission_id in admission_ids:
++            self.native_waiters.discard(admission_id)
++            self.pending_deliveries.pop(admission_id, None)
++            waiter_replies(self).pop(admission_id, None)
++            adopter = _marker_adopters(self).pop(admission_id, None)
++            held = _held_markers(self).pop(admission_id, None)
++            if adopter is not None:
++                await _release_turn_marker(self, adopter)
++            if held is not None:
++                await _release_turn_marker(self, held)
++            waiter = self.waiters.pop(admission_id, None)
++            if waiter is not None and not waiter.done():
++                waiter.set_result(None)
++            await asyncio.to_thread(release_admission_media, self.db, admission_id)
++
+ 
+ def backfill_legacy_session_owners(db):
+     """Stamp this store's own profile onto pre-ownership NULL rows (#94724).
+diff --git a/hermes_state_common.py b/hermes_state_common.py
+index c799b3f07..dde8cac77 100644
+--- a/hermes_state_common.py
++++ b/hermes_state_common.py
+@@ -615,10 +615,21 @@ CREATE TABLE IF NOT EXISTS session_ingress_holds (
+     message_id TEXT NOT NULL,
+     held_messages_json TEXT NOT NULL,
+     held_until REAL NOT NULL,
+-    released_at REAL
++    released_at REAL,
++    release_group_id TEXT
+ );
+ CREATE INDEX IF NOT EXISTS session_ingress_holds_active
+     ON session_ingress_holds(session_id, held_until, released_at);
++CREATE INDEX IF NOT EXISTS session_ingress_holds_admission
++    ON session_ingress_holds(admission_id);
++CREATE TABLE IF NOT EXISTS session_ingress_batches (
++    head_admission_id TEXT PRIMARY KEY REFERENCES session_admissions(admission_id) ON DELETE CASCADE,
++    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
++    owner_epoch INTEGER NOT NULL,
++    generation INTEGER NOT NULL,
++    member_admission_ids_json TEXT NOT NULL,
++    state TEXT NOT NULL DEFAULT 'claimed' CHECK (state IN ('claimed','settled','unknown'))
++);
+ CREATE INDEX IF NOT EXISTS session_admissions_pending
+     ON session_admissions(target_session_id, status, seq);
+ -- Cron run history finds a job's unified-runtime runs by the scheduler principal's request ids
+diff --git a/hermes_state_runtime.py b/hermes_state_runtime.py
+index 3201ba0cc..68a91384a 100644
+--- a/hermes_state_runtime.py
++++ b/hermes_state_runtime.py
+@@ -246,32 +246,11 @@ def list_session_admissions(db, *, session_id: str, pending_only: bool = True) -
+         return [_row(row) for row in conn.execute(sql, (session_id,))]
+ 
+ 
+-def create_ingress_hold(db, *, session_id: str, route_source: str, arrived_at: float,
+-                        message_id: str, held_messages: list[tuple[str, float]], held_until: float) -> dict:
+-    """Persist a route-scoped ingress gate. ``held_until`` is an absolute epoch timestamp."""
+-    _text(session_id); _text(route_source); _text(message_id)
+-    if type(arrived_at) not in (int, float) or type(held_until) not in (int, float):
+-        raise RuntimeStoreError('invalid_params')
+-    if not isinstance(held_messages, list) or any(not isinstance(item, (tuple, list)) or len(item) != 2
+-            or not isinstance(item[0], str) or not item[0] or type(item[1]) not in (int, float)
+-            for item in held_messages):
+-        raise RuntimeStoreError('invalid_params')
+-    hold_id = uuid.uuid4().hex
+-    ids_json = json.dumps([[item[0], float(item[1])] for item in held_messages], ensure_ascii=False,
+-                          separators=(',', ':'), sort_keys=True)
+-    def write(conn):
+-        _session(conn, session_id)
+-        conn.execute('''INSERT INTO session_ingress_holds
+-            (hold_id,session_id,route_source,arrived_at,message_id,held_messages_json,held_until)
+-            VALUES(?,?,?,?,?,?,?)''',
+-            (hold_id, session_id, route_source, float(arrived_at), message_id, ids_json, float(held_until)))
+-        return _ingress_hold(conn.execute('SELECT * FROM session_ingress_holds WHERE hold_id=?', (hold_id,)).fetchone())
+-    return db._execute_write(write)
++def _ingress_hold(row):
++    return None if row is None else _decode_ingress_hold(row)
+ 
+ 
+-def _ingress_hold(row):
+-    if row is None:
+-        return None
++def _decode_ingress_hold(row) -> dict:
+     result = dict(row)
+     result['held_messages'] = json.loads(result.pop('held_messages_json'))
+     return result
+@@ -279,10 +258,33 @@ def _ingress_hold(row):
+ 
+ def list_ingress_holds(db, *, session_id: str) -> list[dict]:
+     with db._read_ctx() as conn:
+-        return [_ingress_hold(row) for row in conn.execute(
++        return [_decode_ingress_hold(row) for row in conn.execute(
+             'SELECT * FROM session_ingress_holds WHERE session_id=? ORDER BY arrived_at, hold_id', (session_id,))]
+ 
+ 
++def ingress_route_coordinates(source: dict) -> tuple:
++    """Separate stable native route coordinates from per-message facts."""
++    return (
++        source.get('platform'), source.get('profile'), source.get('chat_id'),
++        source.get('chat_type'), source.get('scene_chat_type'), source.get('thread_id'),
++        source.get('parent_chat_id'), source.get('scope_id') or source.get('guild_id'),
++        source.get('chat_id_alt'), source.get('group_history_shared'),
++        bool(source.get('synthetic_reply_thread')),
++    )
++
++
++def ingress_sender_coordinates(source: dict) -> tuple:
++    return (*ingress_route_coordinates(source), source.get('user_id'),
++            source.get('user_id_alt'), bool(source.get('is_bot')))
++
++
++def settled_ingress_batch_members(db, *, admission_id: str) -> list[str]:
++    with db._read_ctx() as conn:
++        row = conn.execute('''SELECT member_admission_ids_json FROM session_ingress_batches
++            WHERE head_admission_id=? AND state='settled' ''', (admission_id,)).fetchone()
++    return [] if row is None else json.loads(row[0])
++
++
+ def active_ingress_hold(db, *, session_id: str, now: float) -> dict | None:
+     if type(now) not in (int, float):
+         raise RuntimeStoreError('invalid_params')
+@@ -292,17 +294,6 @@ def active_ingress_hold(db, *, session_id: str, now: float) -> dict | None:
+             (session_id, float(now))).fetchone())
+ 
+ 
+-def release_ingress_hold(db, *, hold_id: str, now: float) -> dict | None:
+-    _text(hold_id)
+-    if type(now) not in (int, float):
+-        raise RuntimeStoreError('invalid_params')
+-    def write(conn):
+-        conn.execute('UPDATE session_ingress_holds SET released_at=? WHERE hold_id=? AND released_at IS NULL',
+-                     (float(now), hold_id))
+-        return _ingress_hold(conn.execute('SELECT * FROM session_ingress_holds WHERE hold_id=?', (hold_id,)).fetchone())
+-    return db._execute_write(write)
+-
+-
+ def resolve_ingress_policy(db, *, hold_id: str, held_until: float | None, now: float,
+                            held_messages: list[tuple[str, float]] | None = None,
+                            release_existing: bool = False) -> dict | None:
+@@ -330,11 +321,18 @@ def resolve_ingress_policy(db, *, hold_id: str, held_until: float | None, now: f
+             conn.execute('UPDATE session_ingress_holds SET policy_pending=0,held_until=? WHERE hold_id=?',
+                          (float(held_until), hold_id))
+         if release_existing:
++            group_id = uuid.uuid4().hex
+             conn.execute(
+-                '''UPDATE session_ingress_holds SET released_at=? WHERE session_id=?
++                '''UPDATE session_ingress_holds SET released_at=?,release_group_id=? WHERE session_id=?
+                    AND released_at IS NULL AND policy_pending=0 AND hold_id!=?''',
+-                (float(now), row['session_id'], hold_id),
++                (float(now), group_id, row['session_id'], hold_id),
+             )
++            if held_until is None:
++                conn.execute(
++                    '''UPDATE session_ingress_holds SET release_group_id=?
++                       WHERE hold_id=? AND session_id=? AND released_at IS NOT NULL AND policy_pending=0''',
++                    (group_id, hold_id, row['session_id']),
++                )
+         return _ingress_hold(conn.execute('SELECT * FROM session_ingress_holds WHERE hold_id=?', (hold_id,)).fetchone())
+     return db._execute_write(write)
+ 
+@@ -343,10 +341,20 @@ def release_route_ingress_holds(db, *, session_id: str, now: float, except_hold_
+     _text(session_id)
+     if type(now) not in (int, float):
+         raise RuntimeStoreError('invalid_params')
+-    return db._execute_write(lambda conn: conn.execute(
+-        '''UPDATE session_ingress_holds SET released_at=? WHERE session_id=? AND released_at IS NULL
+-           AND policy_pending=0 AND (? IS NULL OR hold_id!=?)''',
+-        (float(now), session_id, except_hold_id, except_hold_id)).rowcount)
++    group_id = uuid.uuid4().hex
++    def write(conn):
++        changed = conn.execute(
++            '''UPDATE session_ingress_holds SET released_at=?,release_group_id=? WHERE session_id=?
++               AND released_at IS NULL AND policy_pending=0 AND (? IS NULL OR hold_id!=?)''',
++            (float(now), group_id, session_id, except_hold_id, except_hold_id)).rowcount
++        # The policy-resolving admission is already released by resolve_ingress_policy. Give it
++        # the same durable group so the later FIFO claim can reserve its held siblings atomically.
++        if except_hold_id is not None:
++            conn.execute('''UPDATE session_ingress_holds SET release_group_id=?
++                WHERE hold_id=? AND session_id=? AND released_at IS NOT NULL AND policy_pending=0''',
++                (group_id, except_hold_id, session_id))
++        return changed
++    return db._execute_write(write)
+ 
+ 
+ _ANY_HEAD = object()
+@@ -383,6 +391,12 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
+         if changed.rowcount != 1:
+             raise RuntimeStoreError('stale_generation')
+         claimed = _row(_admission(conn, row['admission_id']))
++        if claimed is None:
++            raise RuntimeStoreError('not_found')
++        batch_members = _claim_ingress_batch(conn, session_id=session_id, epoch=epoch, generation=generation,
++                                             head=claimed, now=__import__('time').time())
++        claimed['ingress_batch_payloads'] = [member['payload'] for member in batch_members]
++        claimed['_ingress_batch_admission_ids'] = [member['admission_id'] for member in batch_members]
+         # The transcript high-water mark at the claim (``messages.id`` is AUTOINCREMENT across every
+         # session): a row above it on this conversation was written by this turn, so settlement can
+         # tell this turn's own failed-turn boundary from an earlier turn's (#134889 GW-21).
+@@ -391,6 +405,67 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
+     return db._execute_write(write)
+ 
+ 
++def _claim_ingress_batch(conn, *, session_id, epoch, generation, head, now):
++    """Reserve released/due trusted-route siblings with the FIFO head in this claim transaction."""
++    payload = head['payload']
++    native = payload.get('native_text_v1')
++    if not isinstance(native, dict):
++        return []
++    route_source = native.get('source')
++    if not isinstance(route_source, dict):
++        return []
++
++    coordinates = (ingress_sender_coordinates if route_source.get('chat_type') in
++                   ('dm', 'private', 'direct', 'c2c') else ingress_route_coordinates)
++    route = coordinates(route_source)
++
++    def same_route(candidate):
++        other = candidate.get('native_text_v1') if isinstance(candidate, dict) else None
++        if not isinstance(other, dict):
++            return False
++        other_source = other.get('source')
++        return (isinstance(other_source, dict) and other.get('route') == native.get('route')
++                and coordinates(other_source) == route)
++
++    head_hold = conn.execute('''SELECT release_group_id FROM session_ingress_holds
++        WHERE admission_id=? AND session_id=? AND policy_pending=0
++          AND (release_group_id IS NOT NULL OR (held_until>arrived_at AND held_until<=?))
++        ORDER BY arrived_at DESC LIMIT 1''', (head['admission_id'], session_id, now)).fetchone()
++    if head_hold is None:
++        return []
++    group = head_hold['release_group_id']
++    candidates = conn.execute('''SELECT a.*,EXISTS(
++        SELECT 1 FROM session_ingress_holds h WHERE h.admission_id=a.admission_id
++        AND h.session_id=a.target_session_id AND h.policy_pending=0
++        AND ((? IS NOT NULL AND h.release_group_id=?)
++             OR (? IS NULL AND h.release_group_id IS NULL AND h.held_until>h.arrived_at AND h.held_until<=?))
++        ) AS batch_eligible
++        FROM session_admissions a
++        WHERE a.target_session_id=? AND a.status='queued' AND a.seq>? ORDER BY a.seq''',
++        (group, group, group, now, session_id, head['seq']))
++    selected = []
++    for row in candidates:
++        # A batch may not jump over another FIFO admission, even if that message is from another
++        # route sharing this logical session.
++        if not row['batch_eligible']:
++            break
++        sibling = _row(row)
++        if sibling is None or not same_route(sibling['payload']):
++            break
++        selected.append(sibling)
++    ids = [item['admission_id'] for item in selected]
++    if ids:
++        encoded = json.dumps(ids, separators=(',', ':'))
++        for admission_id in ids:
++            conn.execute('''UPDATE session_admissions SET status='terminal',outcome='ingress_batching',
++                owner_epoch=?,generation=? WHERE admission_id=? AND status='queued' ''',
++                (epoch, generation, admission_id))
++        conn.execute('''INSERT INTO session_ingress_batches
++            (head_admission_id,session_id,owner_epoch,generation,member_admission_ids_json)
++            VALUES(?,?,?,?,?)''', (head['admission_id'], session_id, epoch, generation, encoded))
++    return selected
++
++
+ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, outcome: str,
+                          result: dict | None = None, _transfers=None, _terminal_write=None) -> dict:
+     """``_terminal_write(conn, row)`` is the owner's same-transaction effect (a transcript notice,
+@@ -398,7 +473,7 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int,
+     not commit, may run again on SQLite retry, and raising rolls the settlement back."""
+     if outcome not in ('completed', 'interrupted', 'rejected', 'failed'):
+         raise RuntimeStoreError('invalid_params')
+-    from hermes_state_terminal import compact_result, encode_result
++    from hermes_state_terminal import RESULT_PREFIX, compact_result, encode_result
+     def write(conn):
+         _epoch(conn, epoch)
+         row = _admission(conn, admission_id)
+@@ -411,11 +486,30 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int,
+         if _terminal_write is not None:
+             _terminal_write(conn, row)
+         if result is not None:
+-            from hermes_state_terminal import RESULT_PREFIX
+             encoded = _json(encode_result(compact_result(result, user_message=json.loads(row['payload_json']).get('text'))))
+             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
+                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                          (RESULT_PREFIX + admission_id, encoded))
++        batch = conn.execute('''SELECT member_admission_ids_json FROM session_ingress_batches
++            WHERE head_admission_id=? AND owner_epoch=? AND generation=? AND state='claimed' ''',
++            (admission_id, epoch, generation)).fetchone()
++        if batch is not None:
++            for member_id in json.loads(batch['member_admission_ids_json']):
++                member = _admission(conn, member_id)
++                if (member['status'], member['outcome'], member['owner_epoch'], member['generation']) != (
++                        'terminal', 'ingress_batching', epoch, generation):
++                    raise RuntimeStoreError('stale_generation')
++                if result is not None:
++                    member_result = encode_result(compact_result(
++                        result, user_message=json.loads(member['payload_json']).get('text')))
++                    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
++                                 'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
++                                 (RESULT_PREFIX + member_id, _json(member_result)))
++                conn.execute('''UPDATE session_admissions SET outcome=? WHERE admission_id=?
++                    AND status='terminal' AND outcome='ingress_batching' AND owner_epoch=? AND generation=?''',
++                    (outcome, member_id, epoch, generation))
++            conn.execute('UPDATE session_ingress_batches SET state=? WHERE head_admission_id=?',
++                         ('settled', admission_id))
+         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?", (outcome, admission_id))
+         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
+         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
+@@ -609,6 +703,8 @@ def recover_session_inputs(db, *, epoch: int) -> int:
+         # A steer handed to a lost claim may or may not have reached its agent: never replayed.
+         conn.execute("UPDATE session_admissions SET outcome='interrupted' WHERE status='terminal' AND outcome=? "
+                      "AND owner_epoch!=?", (STEERING, epoch))
++        conn.execute("UPDATE session_ingress_batches SET state='unknown' WHERE state='claimed' AND owner_epoch!=?",
++                     (epoch,))
+         return conn.execute("UPDATE session_admissions SET status='unknown' WHERE status='started' AND owner_epoch!=?", (epoch,)).rowcount
+     return db._execute_write(write)
+ 
+@@ -813,7 +909,7 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
+     ``_captured=(outcome, stored_result)`` is the exact result this owner captured for the turn
+     before its settlement write failed; it commits with the resolution (only for an ``unknown``
+     row stamped by this same owner epoch), so the finished answer is not thrown away."""
+-    from hermes_state_terminal import RESULT_PREFIX
++    from hermes_state_terminal import RESULT_PREFIX, compact_result, encode_result
+     def write(conn):
+         _epoch(conn, epoch)
+         row = _admission(conn, admission_id)
+@@ -824,11 +920,11 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
+         if type(generation) is not int or row['status'] != 'unknown' or row['generation'] != generation:
+             raise RuntimeStoreError('stale_generation')
+         outcome = 'interrupted'
++        stored = None
+         if _captured is not None and row['owner_epoch'] == epoch:
+             outcome, stored = _captured
+             if outcome not in ('completed', 'interrupted', 'failed'):
+                 raise RuntimeStoreError('invalid_params')
+-            from hermes_state_terminal import compact_result, encode_result
+             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
+                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                          (RESULT_PREFIX + admission_id, _json(encode_result(compact_result(
+@@ -836,6 +932,27 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
+         if _terminal_write is not None:
+             _terminal_write(conn, row)
+         _retire_admission_workers(conn, row, row['owner_epoch'])
++        batch = conn.execute('''SELECT member_admission_ids_json FROM session_ingress_batches
++            WHERE head_admission_id=? AND owner_epoch=? AND generation=? AND state IN ('claimed','unknown') ''',
++            (admission_id, row['owner_epoch'], generation)).fetchone()
++        if batch is not None:
++            for member_id in json.loads(batch['member_admission_ids_json']):
++                member = _admission(conn, member_id)
++                if stored is not None:
++                    member_result = encode_result(compact_result(
++                        stored, user_message=json.loads(member['payload_json']).get('text')))
++                else:
++                    member_result = encode_result({'result': {'final_response': '', 'messages': [],
++                        'interrupted': True, 'completed': False}, 'usage': {}})
++                conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
++                             'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
++                             (RESULT_PREFIX + member_id, _json(member_result)))
++                conn.execute('''UPDATE session_admissions SET outcome=?
++                    WHERE admission_id=? AND status='terminal' AND outcome='ingress_batching'
++                      AND owner_epoch=? AND generation=?''',
++                    (outcome, member_id, row['owner_epoch'], generation))
++            conn.execute("UPDATE session_ingress_batches SET state='settled' WHERE head_admission_id=?",
++                         (admission_id,))
+         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
+                      (outcome, admission_id))
+         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
+diff --git a/tests/hermes_state/test_session_ingress_holds.py b/tests/hermes_state/test_session_ingress_holds.py
+index ecfa6139b..06e29f596 100644
+--- a/tests/hermes_state/test_session_ingress_holds.py
++++ b/tests/hermes_state/test_session_ingress_holds.py
+@@ -1,41 +1,267 @@
+-from hermes_state import SessionDB
++from contextlib import contextmanager
++import json
++import sqlite3
++
++from gateway.session_results import admission_result
++from hermes_state_registry import acquire, release_or_close
+ import hermes_state_runtime as rt
+ 
+ 
++@contextmanager
++def _state_store(path):
++    db = acquire(path)
++    try:
++        yield db
++    finally:
++        release_or_close(db)
++
++
++def _present(row: dict | bool | None) -> dict:
++    assert isinstance(row, dict)
++    return row
++
++
++def _admit_with_pending_hold(db, epoch: int, *, session_id: str, principal_id: str,
++                             message_id: str, payload: dict, route_source: str,
++                             arrived_at: float) -> tuple[dict, str]:
++    row = rt.admit_session_input(
++        db,
++        epoch=epoch,
++        principal_id=principal_id,
++        session_id=session_id,
++        request_id=message_id,
++        payload=payload,
++        pending_ingress_hold=rt.PendingIngressHold(
++            route_source=route_source,
++            arrived_at=arrived_at,
++            message_id=message_id,
++        ),
++    )
++    return row, 'pending:' + row['admission_id']
++
++
+ def test_ingress_hold_persists_until_epoch_or_early_release(tmp_path):
+-    with SessionDB(tmp_path / 'state.db') as db:
++    with _state_store(tmp_path / 'state.db') as db:
+         db.create_session('held', source='cli')
+-        hold = rt.create_ingress_hold(db, session_id='held', route_source='native:dm', arrived_at=10.0,
+-            message_id='m2', held_messages=[('m1', 8.0), ('m2', 10.0)], held_until=25.0)
++        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++        _row, hold_id = _admit_with_pending_hold(
++            db,
++            epoch,
++            session_id='held',
++            principal_id='messaging:test',
++            message_id='m2',
++            payload={'text': 'hello'},
++            route_source='native:dm',
++            arrived_at=10.0,
++        )
++        hold = _present(rt.resolve_ingress_policy(
++            db,
++            hold_id=hold_id,
++            held_until=25.0,
++            now=10.0,
++            held_messages=[('m1', 8.0), ('m2', 10.0)],
++        ))
+         assert hold['held_messages'] == [['m1', 8.0], ['m2', 10.0]]
+-        assert rt.active_ingress_hold(db, session_id='held', now=24.9)['hold_id'] == hold['hold_id']
++        active = _present(rt.active_ingress_hold(db, session_id='held', now=24.9))
++        assert active['hold_id'] == hold['hold_id']
+         assert rt.active_ingress_hold(db, session_id='held', now=25.0) is None
+ 
+-        rt.release_ingress_hold(db, hold_id=hold['hold_id'], now=12.0)
++        rt.release_route_ingress_holds(db, session_id='held', now=12.0)
+         assert rt.active_ingress_hold(db, session_id='held', now=12.1) is None
+         # Metadata survives restart because it is part of the canonical SQLite state.
+         assert rt.list_ingress_holds(db, session_id='held')[0]['released_at'] == 12.0
+ 
+ 
+ def test_pending_ingress_policy_is_a_durable_claim_barrier(tmp_path):
+-    with SessionDB(tmp_path / 'state.db') as db:
++    with _state_store(tmp_path / 'state.db') as db:
+         db.create_session('held', source='cli')
+-        rt.begin_runtime_epoch(db, instance_id='owner')
+-        receipt = rt.admit_session_input(
++        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++        receipt, hold_id = _admit_with_pending_hold(
+             db,
+-            epoch=1,
+-            principal_id='messaging:test',
++            epoch,
+             session_id='held',
+-            request_id='m1',
++            principal_id='messaging:test',
++            message_id='m1',
+             payload={'text': 'hello'},
+-            pending_ingress_hold=rt.PendingIngressHold(
+-                route_source='native:dm',
+-                arrived_at=10.0,
+-                message_id='m1',
+-            ),
++            route_source='native:dm',
++            arrived_at=10.0,
+         )
+-        pending = rt.active_ingress_hold(db, session_id='held', now=11.0)
++        pending = _present(rt.active_ingress_hold(db, session_id='held', now=11.0))
++        assert pending['hold_id'] == hold_id
+         assert pending['admission_id'] == receipt['admission_id']
+         rt.resolve_ingress_policy(db, hold_id=pending['hold_id'], held_until=25.0, now=11.0)
+-        assert rt.active_ingress_hold(db, session_id='held', now=24.9)['hold_id'] == pending['hold_id']
++        active = _present(rt.active_ingress_hold(db, session_id='held', now=24.9))
++        assert active['hold_id'] == pending['hold_id']
+         assert rt.active_ingress_hold(db, session_id='held', now=25.0) is None
++
++
++def _admit_held_native(db, epoch, *, session_id, message_id, user_id, held_messages, held_until, now=None):
++    source = {'profile': 'default', 'platform': 'discord', 'chat_id': 'room', 'chat_type': 'group',
++              'thread_id': None, 'user_id': user_id}
++    payload = {'text': message_id, 'native_text_v1': {
++        'source': source, 'route': 'discord:default:room', 'event': {'message_id': message_id}}}
++    arrived_at = float(len(message_id))
++    row, hold_id = _admit_with_pending_hold(
++        db,
++        epoch,
++        session_id=session_id,
++        principal_id=f'messaging:{user_id}',
++        message_id=message_id,
++        payload=payload,
++        route_source=json.dumps(source, separators=(',', ':'), sort_keys=True),
++        arrived_at=arrived_at,
++    )
++    hold = _present(rt.resolve_ingress_policy(
++        db,
++        hold_id=hold_id,
++        held_until=held_until,
++        now=arrived_at if now is None else now,
++        held_messages=held_messages,
++    ))
++    return row, hold
++
++
++def _claim_room_batch(db, epoch):
++    rows = rt.list_session_admissions(db, session_id='room-session')
++    return _present(rt.claim_session_input(db, epoch=epoch, session_id='room-session', head=rows[0]['admission_id']))
++
++
++def test_early_release_claims_same_route_authors_as_one_durable_turn(tmp_path):
++    with _state_store(tmp_path / 'state.db') as db:
++        db.create_session('room-session', source='discord')
++        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++        first, _ = _admit_held_native(db, epoch, session_id='room-session', message_id='m1',
++            user_id='alice', held_messages=[('m1', 1.0)], held_until=50.0)
++        second, _ = _admit_held_native(db, epoch, session_id='room-session', message_id='m2',
++            user_id='bob', held_messages=[('m1', 1.0), ('m2', 2.0)], held_until=50.0)
++        trigger, trigger_hold = _admit_held_native(db, epoch, session_id='room-session', message_id='m3',
++            user_id='carol', held_messages=[('m1', 1.0), ('m2', 2.0), ('m3', 3.0)], held_until=None, now=11.0)
++        rt.release_route_ingress_holds(db, session_id='room-session', now=11.0,
++                                       except_hold_id=trigger_hold['hold_id'])
++
++        claim = _claim_room_batch(db, epoch)
++        assert claim['admission_id'] == first['admission_id']
++        assert claim['ingress_batch_payloads'] == [second['payload'], trigger['payload']]
++        assert claim['_ingress_batch_admission_ids'] == [second['admission_id'], trigger['admission_id']]
++        awaiting = _present(rt.get_session_admission(db, admission_id=second['admission_id']))
++        assert awaiting['outcome'] == 'ingress_batching'
++
++        result = {'result': {'final_response': 'one reply', 'messages': []}, 'usage': {}}
++        rt.settle_session_input(db, epoch=epoch, admission_id=first['admission_id'],
++            generation=claim['generation'], outcome='completed', result=result)
++        for row in (first, second, trigger):
++            settled = _present(rt.get_session_admission(db, admission_id=row['admission_id']))
++            assert (settled['status'], settled['outcome']) == ('terminal', 'completed')
++            assert settled['payload'] == row['payload']
++            assert _present(admission_result(db, row['admission_id']))['result']['final_response'] == 'one reply'
++
++
++def test_natural_release_batches_due_siblings_but_unknown_head_never_redelivers(tmp_path):
++    with _state_store(tmp_path / 'state.db') as db:
++        db.create_session('room-session', source='discord')
++        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++        first, _ = _admit_held_native(db, epoch, session_id='room-session', message_id='n1',
++            user_id='alice', held_messages=[('n1', 1.0)], held_until=5.0)
++        second, _ = _admit_held_native(db, epoch, session_id='room-session', message_id='n2',
++            user_id='bob', held_messages=[('n1', 1.0), ('n2', 2.0)], held_until=5.0)
++        claim = _claim_room_batch(db, epoch)
++        assert claim['ingress_batch_payloads'] == [second['payload']]
++
++        next_epoch = rt.begin_runtime_epoch(db, instance_id='replacement')
++        rt.recover_session_inputs(db, epoch=next_epoch)
++        rows = rt.list_session_admissions(db, session_id='room-session', pending_only=False)
++        assert [(row['admission_id'], row['status']) for row in rows] == [
++            (first['admission_id'], 'unknown'), (second['admission_id'], 'terminal')]
++        waiting = _present(rt.get_session_admission(db, admission_id=second['admission_id']))
++        assert waiting['outcome'] == 'ingress_batching'
++        rt.resolve_unknown_session_input(db, epoch=next_epoch, admission_id=first['admission_id'],
++            generation=claim['generation'])
++        for original in (first, second):
++            settled = _present(rt.get_session_admission(db, admission_id=original['admission_id']))
++            assert settled['outcome'] == 'interrupted'
++        assert _present(admission_result(db, second['admission_id']))['result']['interrupted'] is True
++
++
++def test_resolving_an_unknown_batch_with_a_captured_result_is_idempotent(tmp_path):
++    path = tmp_path / 'state.db'
++    with _state_store(path) as db:
++        db.create_session('room-session', source='discord')
++        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++        first, _ = _admit_held_native(db, epoch, session_id='room-session', message_id='m1',
++            user_id='alice', held_messages=[], held_until=50.0)
++        second, _ = _admit_held_native(db, epoch, session_id='room-session', message_id='m2',
++            user_id='bob', held_messages=[], held_until=50.0)
++        claim = _claim_room_batch(db, epoch)
++        assert claim['ingress_batch_payloads'] == [second['payload']]
++
++    # The same owner's ready answer outlived its first terminal write.
++    with sqlite3.connect(path) as conn:
++        conn.execute("UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (first['admission_id'],))
++
++    with _state_store(path) as db:
++        captured = {'result': {'final_response': 'a captured reply', 'messages': []}, 'usage': {}}
++        resolution = {'epoch': epoch, 'admission_id': first['admission_id'], 'generation': claim['generation']}
++        resolved = rt.resolve_unknown_session_input(db, **resolution, _captured=('completed', captured))
++        assert resolved is not None and resolved['outcome'] == 'completed'
++        assert rt.resolve_unknown_session_input(db, **resolution) == resolved
++        for original in (first, second):
++            settled = _present(rt.get_session_admission(db, admission_id=original['admission_id']))
++            assert (settled['status'], settled['outcome']) == ('terminal', 'completed')
++            assert _present(admission_result(db, original['admission_id']))['result']['final_response'] == 'a captured reply'
++        assert rt.claim_session_input(db, epoch=epoch, session_id='room-session') is None
++
++
++def test_awake_admissions_do_not_form_a_batch(tmp_path):
++    with _state_store(tmp_path / 'state.db') as db:
++        db.create_session('room-session', source='discord')
++        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++        first, _ = _admit_held_native(db, epoch, session_id='room-session', message_id='a1',
++            user_id='alice', held_messages=[('a1', 2.0)], held_until=2.0)
++        second, _ = _admit_held_native(db, epoch, session_id='room-session', message_id='a2',
++            user_id='bob', held_messages=[('a1', 2.0), ('a2', 2.0)], held_until=2.0)
++        claim = _claim_room_batch(db, epoch)
++        assert claim['admission_id'] == first['admission_id']
++        assert claim['ingress_batch_payloads'] == []
++        follower = _present(rt.get_session_admission(db, admission_id=second['admission_id']))
++        assert follower['status'] == 'queued'
++
++
++def test_existing_ingress_hold_schema_adds_release_group_column(tmp_path):
++    path = tmp_path / 'state.db'
++    with _state_store(path) as db:
++        db.create_session('held', source='cli')
++    with sqlite3.connect(path) as conn:
++        conn.execute('DROP TABLE session_ingress_holds')
++        conn.execute('''CREATE TABLE session_ingress_holds (
++            hold_id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
++            admission_id TEXT, policy_pending INTEGER NOT NULL DEFAULT 0, route_source TEXT NOT NULL,
++            arrived_at REAL NOT NULL, message_id TEXT NOT NULL, held_messages_json TEXT NOT NULL,
++            held_until REAL NOT NULL, released_at REAL)''')
++
++    with _state_store(path) as db:
++        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
++        _row, hold_id = _admit_with_pending_hold(
++            db,
++            epoch,
++            session_id='held',
++            principal_id='messaging:test',
++            message_id='m1',
++            payload={'text': 'hello'},
++            route_source='native:dm',
++            arrived_at=1.0,
++        )
++        hold = _present(rt.resolve_ingress_policy(
++            db,
++            hold_id=hold_id,
++            held_until=2.0,
++            now=1.0,
++            held_messages=[('m1', 1.0)],
++        ))
++        rt.release_route_ingress_holds(db, session_id='held', now=3.0)
++        current = rt.list_ingress_holds(db, session_id='held')[0]
++        assert current['hold_id'] == hold['hold_id']
++        assert current['release_group_id']
++
++    with sqlite3.connect(path) as conn:
++        columns = {row[1] for row in conn.execute('PRAGMA table_info(session_ingress_holds)')}
++    assert 'release_group_id' in columns

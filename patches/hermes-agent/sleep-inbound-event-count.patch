@@ -1,0 +1,148 @@
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index 96887c5bb..d69d72ebc 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -10,6 +10,7 @@ import contextlib
+ from contextvars import ContextVar
+ from dataclasses import asdict, dataclass, field
+ from functools import partial
++from pathlib import Path
+ import sqlite3
+ from types import SimpleNamespace
+ import uuid
+@@ -556,9 +557,7 @@ class SessionAuthority:
+         """Choose a separate native test route when its normal route is deferred."""
+         from copy import copy
+         import time
+-        from gateway.session_cron import profile_has_live_inbound_work
+-        from gateway.session_ingress_hold import InboundHoldRequest, decide_inbound_hold
+-        from hermes_constants import get_hermes_home
++        from gateway.session_ingress_hold import preview_inbound_hold
+         from hermes_state_runtime import active_ingress_hold
+ 
+         source = event.source
+@@ -567,12 +566,10 @@ class SessionAuthority:
+         sid = self.logical_owner(entry.session_id) if entry is not None else ''
+         now = time.time()
+         if not sid or not await asyncio.to_thread(active_ingress_hold, self.db, session_id=sid, now=now):
+-            decision = decide_inbound_hold(InboundHoldRequest(
+-                session_id=sid, route_source=source, arrived_at=now, message_id=str(event.message_id or ''),
+-                held_messages=(), responding=sid in self.executing,
+-                live_personal_async_work=profile_has_live_inbound_work(get_hermes_home()),
+-                test_preview=True))
+-            if decision.held_until is None or decision.held_until <= now:
++            if not preview_inbound_hold(
++                source, now=now, message_id=str(event.message_id or ''),
++                session_id=sid, responding=sid in self.executing,
++            ):
+                 return source
+         test_source = copy(source)
+         test_source.test_ingress = True
+@@ -634,6 +631,7 @@ class SessionAuthority:
+     def _resolve_native_hold(self, event, payload, row, ref):
+         import json
+         import time
++        from gateway.session_cron import profile_has_live_inbound_work
+         from gateway.session_ingress_hold import HeldSignal, InboundHoldRequest, decide_inbound_hold
+         from hermes_state_runtime import ingress_sender_coordinates, list_ingress_holds, resolve_ingress_policy
+         hold_id = 'pending:' + row['admission_id']
+@@ -658,19 +656,11 @@ class SessionAuthority:
+                        and ingress_sender_coordinates(json.loads(marker['route_source'])) == sender)
+         held = tuple(HeldSignal(str(marker['message_id']), float(marker['arrived_at']))
+                      for marker in active_held)
+-        from gateway.config import Platform
+-        personal = source.platform not in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK,
+-                                            Platform.MSGRAPH_WEBHOOK) and source.chat_type == 'dm' and bool(source.user_id)
+-        live_async = False
+-        if personal:
+-            from tools.async_delegation import has_live_for_session
+-            route = self.runner._session_key_for_source(source)
+-            live_async = has_live_for_session(session_key=route)
+         decision = decide_inbound_hold(InboundHoldRequest(
+             session_id=ref.session_id, route_source=source, arrived_at=timestamp,
+             message_id=str(envelope['event'].get('message_id') or row['request_id']),
+             held_messages=held, responding=ref.session_id in self.executing,
+-            live_personal_async_work=live_async))
++            live_personal_async_work=profile_has_live_inbound_work(Path(self.db.db_path).resolve().parent)))
+         resolve_ingress_policy(
+             self.db,
+             hold_id=hold_id,
+diff --git a/gateway/session_ingress_burst.py b/gateway/session_ingress_burst.py
+index ee51bb911..7488a78d0 100644
+--- a/gateway/session_ingress_burst.py
++++ b/gateway/session_ingress_burst.py
+@@ -16,6 +16,7 @@ import asyncio
+ from dataclasses import dataclass, field
+ from functools import partial
+ import logging
++import sqlite3
+ import time
+ 
+ from gateway.platforms.event import EVENT_SECURITY_METADATA_KEYS, MessageEvent, MessageType
+@@ -134,6 +135,21 @@ async def hold_inbound_policy_burst(adapter, event, session_key) -> bool:
+     if not authorized:
+         return False
+ 
++    if candidate:
++        from gateway.session_cron import owner_for_home
++        from gateway.session_ingress_hold import preview_inbound_hold
++        from hermes_constants import get_hermes_home
++
++        with adapter._media_delivery_scope(source):
++            if owner_for_home(get_hermes_home()) is not None:
++                try:
++                    if preview_inbound_hold(source, now=time.time(), message_id=str(event.message_id or '')):
++                        candidate = False
++                except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
++                    logger.warning("Could not preview inbound hold (%s); preserving the original input",
++                                   type(exc).__name__)
++                    candidate = False
++
+     if held is not None and (cmd := event.get_command()) and is_interrupt_then_dispatch(cmd):
+         discard_busy_burst(adapter, session_key)
+         return False
+diff --git a/gateway/session_ingress_hold.py b/gateway/session_ingress_hold.py
+index 222be49de..fc720d745 100644
+--- a/gateway/session_ingress_hold.py
++++ b/gateway/session_ingress_hold.py
+@@ -1,12 +1,39 @@
+ """Compatibility import surface for the public host inbound-hold contract."""
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
+ from hermes_host_contracts import (
+     HeldSignal, InboundHoldDecision, InboundHoldPolicy, InboundHoldRequest,
+     decide_inbound_hold, get_inbound_hold_policy, register_inbound_hold_policy,
+     unregister_inbound_hold_policy,
+ )
+ 
++if TYPE_CHECKING:
++    from gateway.session import SessionSource
++
++
++def preview_inbound_hold(
++    source: SessionSource, *, now: float, message_id: str, session_id: str = "",
++    responding: bool = False,
++) -> bool:
++    """Check timing without creating a hold or treating this input as a wake signal."""
++    from hermes_constants import get_hermes_home
++    from hermes_host_contracts import profile_has_live_inbound_work
++
++    if get_inbound_hold_policy() is None:
++        return False
++    decision = decide_inbound_hold(InboundHoldRequest(
++        session_id=session_id, route_source=source, arrived_at=now, message_id=message_id,
++        held_messages=(), responding=responding,
++        live_personal_async_work=profile_has_live_inbound_work(get_hermes_home()),
++        test_preview=True,
++    ))
++    return decision.held_until is not None and decision.held_until > now
++
++
+ __all__ = [
+     'HeldSignal', 'InboundHoldDecision', 'InboundHoldPolicy', 'InboundHoldRequest',
+     'decide_inbound_hold', 'get_inbound_hold_policy', 'register_inbound_hold_policy',
+-    'unregister_inbound_hold_policy',
++    'unregister_inbound_hold_policy', 'preview_inbound_hold',
+ ]

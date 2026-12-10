@@ -7,10 +7,9 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any, List, Optional, Protocol, TypedDict
 
-from ..infra.words import (
+from ..infra.textutil import (
     _CHROMA_BONUS_MIN_COSINE,
     _EXPLICIT_INJECT_MIN_SEMANTIC,
     _GAP_RECALL_WINDOW_DAYS,
@@ -20,11 +19,14 @@ from ..infra.words import (
     _RECALL_RECENCY_DECAY_DAYS,
     _RECALL_RECENCY_WEIGHT,
     _RECALL_SEMANTIC_WEIGHT,
+    _bool, _cosine, _embed_text, _tokens, _unpack_vector,
 )
-from ..infra.textutil import _bool, _cosine, _embed_text, _tokens, _unpack_vector
 from ..infra.event_fields import SELF_SUBJECT, parse_source, public_source_view, source_view
 from ..infra.chat_scope import current_chat_scope, in_public_interaction
+from ..infra.status_store import write_component_status
 
+from ..infra.status_store import StatusScope
+from .event_store import EventStore
 from .event_store import HISTORICAL_LIMIT_NOTICE, SUMMARY_SOURCE_HISTORICAL, GIST_FADED_NOTICE, SUMMARY_SOURCE_GIST_FADED, gist_provenance
 from .storage import chroma_backend_errors, is_chroma_backend_failure
 from .sqlite_facade import SqliteFacade
@@ -49,34 +51,6 @@ class _GroupEventWriter(Protocol):
     ) -> int | None: ...
 
 
-class _EventQuery(Protocol):
-    def __call__(
-        self, now: str, topic: str, created_after: str | None, /, *,
-        include_expiring: bool, dormant_owner: str | None, unscoped: bool,
-        owner_key: str | None, read_context: bool,
-        experience_subject: str | None, fact_subject: str | None,
-    ) -> list[sqlite3.Row]: ...
-
-
-class _TierWindowQuery(Protocol):
-    def __call__(
-        self, now: str, window_start: str, topic: str, created_after: str | None, /, *,
-        unscoped: bool, owner_key: str | None, read_context: bool,
-        experience_subject: str | None, fact_subject: str | None,
-    ) -> list[sqlite3.Row]: ...
-
-
-class _SharedViewQuery(Protocol):
-    def __call__(
-        self, now: str, owner_key: str | None, /, *, window_start: str | None,
-        created_after: str | None, topic: str, asked_before: str | None,
-    ) -> list[sqlite3.Row]: ...
-
-
-class _ReinforceRecall(Protocol):
-    def __call__(self, ids: list[int], /, *, via: str, session_id: str) -> int: ...
-
-
 class _VideoQuery(Protocol):
     def __call__(self, query: str, /, *, read_owner: str, limit: int) -> list[dict[str, Any]]: ...
 
@@ -92,37 +66,41 @@ class _VectorCollection(Protocol):
     ) -> _VectorMatches: ...
 
 
+class RetrievalScope(StatusScope, Protocol):
+    @property
+    def owner_key(self) -> str: ...
+
+    @property
+    def agent_context(self) -> str: ...
+
+    def shadow_enabled(self) -> bool: ...
+    def group_scope_grant(self) -> _GroupGrant | None: ...
+    def group_scene_active(self) -> bool: ...
+    def private_chat_owner(self) -> str: ...
+    def authorized_personal_cron_owner(self) -> str: ...
+    def authorized_restricted_wake_owner(self) -> str: ...
+    def association_read_owner(self) -> str: ...
+    def association_read_valid(self) -> bool: ...
+    def write_owner(self) -> str: ...
+
+
+class ScheduledToolRecall(Protocol):
+    def scheduled_allowed(self) -> bool: ...
+    def mark_asked(self, results: list[dict[str, object]], via: str, session_id: str) -> None: ...
+    def record_scheduled_ask(self) -> None: ...
+
+
 @dataclass(frozen=True, kw_only=True)
 class RetrievalDependencies:
     sqlite: SqliteFacade
-    current_data_dir: Callable[[], Path]
+    scope: RetrievalScope
     current_collection: Callable[[], _VectorCollection | None]
-    current_session_id: Callable[[], str]
-    current_owner: Callable[[], str]
-    is_primary: Callable[[], bool]
-    shadow_enabled: Callable[[], bool]
-    group_grant: Callable[[], _GroupGrant | None]
-    group_scene_active: Callable[[], bool]
-    private_chat_owner: Callable[[], str]
-    free_think_owner: Callable[[], str]
-    association_read_owner: Callable[[], str]
-    association_read_valid: Callable[[], bool]
-    write_owner: Callable[[], str]
-    scheduled_allowed: Callable[[], bool]
-    mark_asked: Callable[[list[dict], str, str], None]
-    record_scheduled_ask: Callable[[], None]
+    events: EventStore
     relative_date: Callable[[str], str]
     shared_topic_label: str
     keywords: Callable[[str], str]
     display_text: Callable[[sqlite3.Row], str]
-    query_events: _EventQuery
-    query_tier_window: _TierWindowQuery
-    query_shared_views: _SharedViewQuery
-    query_public_projections: Callable[[str], list[sqlite3.Row]]
-    query_event_occurrences: Callable[[list[int]], dict[int, list[dict]]]
-    writable_event_ids: Callable[[list[int], str], list[int]]
     delete_events: Callable[[list[int]], int]
-    reinforce_on_recall: _ReinforceRecall
     video_memory_items: _VideoQuery
     write_group_event: _GroupEventWriter
 
@@ -133,7 +111,7 @@ class Retrieval:
 
         def _forget_owner(self) -> str:
             try:
-                owner = str(self._deps.write_owner() or "")
+                owner = str(self._deps.scope.write_owner() or "")
             except PermissionError:
                 owner = ""
             if not owner:
@@ -157,7 +135,7 @@ class Retrieval:
                 raise ValueError("id or query is required")
             assert self._deps.sqlite.is_open
             unique_ids = sorted(set(ids))
-            db_ids = self._deps.writable_event_ids(unique_ids, owner)
+            db_ids = self._deps.events.event_ids_existing(unique_ids, owner_key=owner, writable=True)
             deleted = self._deps.delete_events(db_ids)
             return {
                 "deleted": deleted,
@@ -168,11 +146,11 @@ class Retrieval:
                 "target": target or None,
             }
 
-        def tool_search(self, args: Mapping[str, Any], *, session_id: str = "",
-                        free_think_owner: str = "") -> List[dict]:
-            if self._deps.shadow_enabled():
+        def tool_search(self, args: Mapping[str, Any], *, read_gate: ScheduledToolRecall, session_id: str = "",
+                        free_think_owner: str = "", read_only: bool = False) -> List[dict]:
+            if self._deps.scope.shadow_enabled():
                 return []
-            group_grant = self._deps.group_grant()
+            group_grant = self._deps.scope.group_scope_grant()
             if in_public_interaction() and not free_think_owner and group_grant is None:
                 results = self.public_search(args)
                 for item in results:
@@ -182,27 +160,27 @@ class Retrieval:
                 return results
             scheduled = (
                 False
-                if (group_grant is not None or self._deps.group_scene_active() or in_public_interaction())
+                if (read_only or group_grant is not None or self._deps.scope.group_scene_active() or in_public_interaction())
                 else _bool(args.get("scheduled"), False)
             )
-            if scheduled and not self._deps.scheduled_allowed():
+            if scheduled and not read_gate.scheduled_allowed():
                 return []
             if scheduled:
                 results = self.search(
                     args, for_injection=True, with_source=True,
-                    with_evidence_limit=True, scoped_owner=free_think_owner or self._deps.current_owner() or None)
+                    with_evidence_limit=True, scoped_owner=free_think_owner or self._deps.scope.owner_key or None)
             else:
                 results = self.search(
                     args, for_injection=False, with_source=True,
                     with_evidence_limit=True, explicit_history=True,
-                    scoped_owner=free_think_owner or self._deps.current_owner() or None)
-                dormant_ids = [r["id"] for r in results if r.get("tier") == "dormant"]
+                    scoped_owner=free_think_owner or self._deps.scope.owner_key or None)
+                dormant_ids = [] if read_only else [r["id"] for r in results if r.get("tier") == "dormant"]
                 if dormant_ids:
-                    self._deps.reinforce_on_recall(dormant_ids, via="tool_search", session_id=session_id)
+                    self._deps.events.reinforce_on_recall(dormant_ids, via="tool_search", session_id=session_id)
             if scheduled and results:
                 results = sorted(results, key=lambda item: item["importance"], reverse=True)[:1]
-                self._deps.mark_asked(results, "scheduled", self._deps.current_session_id())
-                self._deps.record_scheduled_ask()
+                read_gate.mark_asked(results, "scheduled", self._deps.scope.session_id)
+                read_gate.record_scheduled_ask()
             for item in results:
                 item.pop("summary", None)
                 if item.get("shared"):
@@ -234,9 +212,9 @@ class Retrieval:
                 raise ValueError("query is required")
             top_k = max(1, min(10, int(args.get("top_k", 5))))
             now = datetime.now().astimezone()
-            rows = self._deps.query_public_projections(now.isoformat())
+            rows = self._deps.events.query_public_projections(now.isoformat(), unscoped=True)
             query_tokens = set(_tokens(query) + self._deps.keywords(query).split())
-            query_vector, embedding_real = _embed_text(query, query=True, data_dir=self._deps.current_data_dir())
+            query_vector, embedding_real = _embed_text(query, query=True, data_dir=self._deps.scope.data_dir)
             scored = []
             for row in rows:
                 excerpt = str(row["public_excerpt"] or "")
@@ -244,7 +222,10 @@ class Retrieval:
                     continue
                 excerpt_tokens = set(_tokens(excerpt))
                 overlap = len(query_tokens & excerpt_tokens) / max(1, len(query_tokens))
-                semantic = _cosine(query_vector, _embed_text(excerpt, data_dir=self._deps.current_data_dir())[0])
+                semantic = (
+                    _cosine(query_vector, _embed_text(excerpt, data_dir=self._deps.scope.data_dir)[0])
+                    if embedding_real else 0.0
+                )
                 if embedding_real:
                     credible = overlap > 0 or semantic >= _EXPLICIT_INJECT_MIN_SEMANTIC
                 else:
@@ -304,7 +285,7 @@ class Retrieval:
             The row keeps the group owner from this turn's grant and the group provenance of the
             utterance. It never becomes a shared view, a public excerpt or a private row.
             """
-            grant = self._deps.group_grant()
+            grant = self._deps.scope.group_scope_grant()
             if grant is None:
                 return None
             involved = json.dumps([grant.person_key], ensure_ascii=False) if grant.person_key else ""
@@ -312,7 +293,7 @@ class Retrieval:
             read_scope = json.dumps({"kind": "group", "owner": grant.write_owner},
                                     ensure_ascii=False, sort_keys=True)
             return self._deps.write_group_event(
-                text, self._deps.current_session_id(), importance=importance, ttl_days=ttl_days,
+                text, self._deps.scope.session_id, importance=importance, ttl_days=ttl_days,
                 appraisal=None, owner_key=grant.write_owner, source=source,
                 source_context=dict(grant.source),
                 experience_subject=SELF_SUBJECT, fact_subject=fact,
@@ -336,14 +317,22 @@ class Retrieval:
             explicit_history: bool = False,
             scoped_owner: Optional[str] = None,
         ) -> List[dict]:
-            group_grant = self._deps.group_grant()
+            group_grant = self._deps.scope.group_scope_grant()
             if in_public_interaction() and group_grant is None and not (
-                scoped_owner and scoped_owner == self._deps.free_think_owner()
+                scoped_owner
+                and scoped_owner in {
+                    owner
+                    for owner in (
+                        self._deps.scope.authorized_personal_cron_owner(),
+                        self._deps.scope.authorized_restricted_wake_owner(),
+                    )
+                    if owner
+                }
             ):
                 return self.public_search(args)
-            if current_chat_scope().visibility == "private" and not self._deps.private_chat_owner():
+            if current_chat_scope().visibility == "private" and not self._deps.scope.private_chat_owner():
                 return []
-            if self._deps.shadow_enabled() and not internal:
+            if self._deps.scope.shadow_enabled() and not internal:
                 return []
             assert self._deps.sqlite.is_open
             query = str(args.get("query") or "").strip()
@@ -360,7 +349,7 @@ class Retrieval:
                 read_owner = None
             elif writable:
                 try:
-                    read_owner = (self._deps.association_read_owner()
+                    read_owner = (self._deps.scope.association_read_owner()
                                   if owner_key is None else owner_key)
                 except PermissionError:
                     return []
@@ -368,7 +357,7 @@ class Retrieval:
                 read_owner = str(scoped_owner or "")
             else:
                 try:
-                    read_owner = self._deps.association_read_owner()
+                    read_owner = self._deps.scope.association_read_owner()
                 except PermissionError:
                     return []
             now = datetime.now().astimezone()
@@ -384,7 +373,7 @@ class Retrieval:
             window_start: Optional[str] = None
             if gap_continue:
                 window_start = (now - timedelta(days=_GAP_RECALL_WINDOW_DAYS)).isoformat()
-                rows = self._deps.query_tier_window(
+                rows = self._deps.events.query_tier_window(
                     now_iso, window_start, topic, created_after,
                     unscoped=False, owner_key=read_owner,
                     read_context=True,
@@ -393,7 +382,7 @@ class Retrieval:
                 )
             elif for_injection:
                 window_start = (now - timedelta(days=_INJECTION_RECALL_WINDOW_DAYS)).isoformat()
-                rows = self._deps.query_tier_window(
+                rows = self._deps.events.query_tier_window(
                     now_iso, window_start, topic, created_after,
                     unscoped=False, owner_key=read_owner,
                     read_context=True,
@@ -401,11 +390,11 @@ class Retrieval:
                     fact_subject=fact_subject,
                 )
             else:
-                dormant_owner = (self._deps.association_read_owner()
+                dormant_owner = (self._deps.scope.association_read_owner()
                                  if group_grant is None and explicit_history
-                                 and self._deps.is_primary()
-                                 and self._deps.association_read_valid() else None)
-                rows = self._deps.query_events(
+                                 and self._deps.scope.agent_context == "primary"
+                                 and self._deps.scope.association_read_valid() else None)
+                rows = self._deps.events.query_events(
                     now_iso, topic, created_after, include_expiring=internal,
                     dormant_owner=dormant_owner or None,
                     unscoped=False, owner_key=read_owner,
@@ -413,20 +402,20 @@ class Retrieval:
                     experience_subject=experience_subject,
                     fact_subject=fact_subject,
                 )
-            if group_grant is not None or self._deps.group_scene_active():
+            if group_grant is not None or self._deps.scope.group_scene_active():
                 shared_rows = []
             else:
-                shared_rows = self._deps.query_shared_views(
+                shared_rows = self._deps.events.query_shared_views(
                     now_iso, read_owner, window_start=window_start,
                     created_after=created_after, topic=topic,
                     asked_before=asked_before,
                 )
             query_tokens = set(_tokens(query) + self._deps.keywords(query).split())
-            query_vector, embedding_real = _embed_text(query, query=True, data_dir=self._deps.current_data_dir())
-            own_ids = {int(row["id"]) for row in rows}
+            query_vector, embedding_real = _embed_text(query, query=True, data_dir=self._deps.scope.data_dir)
+            own_ids = {int(row["id"]) for row in rows if row["vec"]}
             chroma_ids = set()
             collection = self._deps.current_collection()
-            if collection is not None and own_ids:
+            if embedding_real and collection is not None and own_ids:
                 try:
                     result = collection.query(
                         query_embeddings=[query_vector],
@@ -445,17 +434,16 @@ class Retrieval:
             scored = []
             for row in rows:
                 row_tokens = set(_tokens(row["raw"]) + row["keywords"].split())
-                try:
-                    row_tokens |= set(_tokens(row["summary"] or ""))
-                except Exception:
-                    pass
+                row_tokens.update(_tokens(row["summary"] or ""))
                 lexical = len(query_tokens & row_tokens) / max(1, len(query_tokens))
-                semantic = _cosine(query_vector, _unpack_vector(row["vec"]))
+                stored_vector = _unpack_vector(row["vec"]) if embedding_real else []
+                comparable = bool(stored_vector) and len(stored_vector) == len(query_vector)
+                semantic = _cosine(query_vector, stored_vector)
                 if row["tier"] == "dormant":
                     gist_words = set(_tokens(row["summary"] or ""))
                     matches = len(set(_tokens(query)) & gist_words)
-                    if matches < (2 if embedding_real else 3) or (
-                            embedding_real and semantic < _EXPLICIT_INJECT_MIN_SEMANTIC):
+                    if matches < (2 if comparable else 3) or (
+                            comparable and semantic < _EXPLICIT_INJECT_MIN_SEMANTIC):
                         continue
                 active = datetime.fromisoformat(row["last_active_at"] or row["updated_at"] or row["created_at"])
                 if active.tzinfo is None:
@@ -479,7 +467,10 @@ class Retrieval:
                     continue
                 row_tokens = set(_tokens(view))
                 lexical = len(query_tokens & row_tokens) / max(1, len(query_tokens))
-                semantic = _cosine(query_vector, _embed_text(view, data_dir=self._deps.current_data_dir())[0])
+                semantic = (
+                    _cosine(query_vector, _embed_text(view, data_dir=self._deps.scope.data_dir)[0])
+                    if embedding_real else 0.0
+                )
                 created = datetime.fromisoformat(row["created_at"])
                 if created.tzinfo is None:
                     created = created.replace(tzinfo=now.tzinfo)
@@ -563,18 +554,26 @@ class Retrieval:
                         "summary_source" in keys
                         and str(row["summary_source"] or "") == SUMMARY_SOURCE_HISTORICAL)
                 results.append(item)
-            if len(results) < top_k and read_owner is not None and not self._deps.group_scene_active():
+            if len(results) < top_k and read_owner is not None and not self._deps.scope.group_scene_active():
                 try:
                     video_items = self._deps.video_memory_items(
                         query, read_owner=read_owner, limit=top_k - len(results))
-                except Exception as exc:
+                except (OSError, sqlite3.OperationalError) as exc:
+                    if isinstance(exc, sqlite3.OperationalError) and exc.sqlite_errorcode & 0xff not in {
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                    }:
+                        raise
                     logger.warning("sanae_mem: video recall skipped (%s)", type(exc).__name__)
+                    write_component_status(
+                        self._deps.scope.data_dir, "video_recall", ok=False, stage="read",
+                        error=type(exc).__name__,
+                    )
                     video_items = []
                 results.extend(video_items)
             if with_recall_meta and results:
                 event_ids = [event_id for item in results
                              if (event_id := self._event_result_id(item)) is not None]
-                grouped = self._deps.query_event_occurrences(event_ids)
+                grouped = self._deps.events.query_event_occurrences(event_ids)
                 for item in results:
                     event_id = self._event_result_id(item)
                     item["occurrences"] = (

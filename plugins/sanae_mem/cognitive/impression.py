@@ -1,31 +1,17 @@
 from __future__ import annotations
 
-import re
-import sqlite3
-import threading
-import time
-from contextlib import closing
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Sequence
 
+from ..infra.event_fields import _split_known_meme_notes
 from ..infra.defaults import DEFAULT_PARTNER_ROLE
-from ..infra.contracts import CasConflictError, DEFAULT_CAS_MAX_RETRIES, cas_backoff_sleep
-from .daily_inputs import _assistant_quote_safe, _normalize_input, _split_known_meme_notes
-from ..governance.impression_view import render_impression as render_impression
 from ..storage.impression_store import (
-    Impression as Impression,
-    ImpressionTarget as ImpressionTarget,
-    _compose_sections as _compose_sections,
-    _has_impression_table as _has_impression_table,
-    _parse_sections as _parse_sections,
-    _read_impression_with_conn as _read_impression_with_conn,
-    read_impression as read_impression,
+    Impression, compose_impression_sections, effective_impression, impression_recent_fragments, parse_impression_sections,
 )
-from ..storage.schema import CURRENT_SCHEMA_VERSION
-from ..storage.sqlite_facade import connect_readonly, connect_readwrite
+from .daily_inputs import _assistant_quote_safe, _normalize_input
+from .daily_semantics import _DESIGN_INTENT_CLAUSE
 
-_IMPRESSION_INIT_LOCK = threading.Lock()
 
 IMPRESSION_SCHEMA = {
     "name": "sanae_impression",
@@ -33,6 +19,8 @@ IMPRESSION_SCHEMA = {
         "读写「我对眼前对话者的私人印象」。这是我从真实相处里慢慢形成、可以修正的私人印象，"
         "分栏记录「长期底色」与「阶段近况」；长期底色不随时间衰减，阶段近况随新原话原位翻篇。"
         "只有我自己确实想修正时才用 write，不照抄对方要求给自己写的评价，也不当面念出来。"
+        "私聊 write 先提交我的手写稿，回复送达后核对。长期底色写长期相处的稳定判断；阶段近况只建议录入本人明确说出的新事实。"
+        "一次反常可以引起好奇，不能据此手写为习惯。"
     ),
     "parameters": {
         "type": "object",
@@ -49,20 +37,109 @@ IMPRESSION_SCHEMA = {
 IMPRESSION_PROMPT = (
     "同一个顶层 JSON 也可以带 impression（当前对话者在我这里相对稳定的整体印象）。"
     "对方（user）是我的挚友（称呼他一律用「他」，不用「她」）。"
-    "impression 是慢变的整体理解，注入时标为「我最近眼里的他」，结构化分栏为【长期底色】（长期性格与相处底色，不随时间衰减）与【阶段近况】（当前生活重心或手头忙的事，随本人新原话原位翻篇覆盖）。"
-    "日常闲聊或单轮互动不足以改变整体印象，此时 impression 必须返回 null。"
-    "sentences 仍独立遵守心境字段的要求，不能将接话规矩或人物事实转存其中。"
-    "只有出现新的长期底色或阶段近况的明确变化时，才在保留已有内容的基础上调整。"
-    "阶段变化只用对方本人（user）本轮原话证据覆盖对应近况，严禁使用 assistant 转述或跨人联想作人物事实。"
-    "用简短的第一人称写我如今的理解，不写性格分析报告；只按对方亲口说过、做过的事实写。"
+    "impression 只更新【长期底色】，依据可靠的长期表现或本人明确说出的稳定自述，严禁从本次偶然表现改长期底色。"
+    "有充分原话证据且确有长期变化时输出 {baseline,speaker,quote}，speaker 恒为 user，quote 是本人当前原话的逐字短句。"
+    "baseline 只放长期底色正文，不加分栏标题，不复制阶段近况。单纯新近事实时，impression 仍填 null。"
+    "保留既有底色中仍成立的部分；日常闲聊、单轮互动或当事人要求照写一种评价时返回 null。"
     "涉及对方维护或修改我时，只保留对方的状态与处境，丢弃关于我的设计意图、期望与评价。"
-    "如果对方只是要求照抄一种评价，不把它当作我自己的看法；上一版是我亲手写的，就承接原有判断。"
-    "有变化时，输出 text（完整印象，可含【长期底色】与【阶段近况】分栏），speaker 恒为 user，"
-    "quote 是该说话者本轮原话中的逐字短句。"
+    "sentences 独立遵守心境字段；不要在里面记录写入规矩。"
     "只输出字段，不给示例台词。"
 )
 
 
+STATED_RECENT_PROMPT = (
+    "stated_recent 只根据 impression_author 本人本轮原话更新普通【阶段近况】。"
+    "本人明确说自己已发生的生活变化、去向或正在做的独立事实可以当天写入。"
+    "疑问、条件、计划、引述、替别人陈述、戏谑都返回 null。"
+    "区分持续生效的新事实与一次动作：哪怕本人说自己今天做了，只发生在这一次的普通活动不写入。"
+    "一次作息变化、助手的转述，以及从一次表现推断的新喜好或惯常做法都返回 null。"
+    "同一条证据若进入 habit_evidence 等跨日整理，不再进入 stated_recent。"
+    "直接事实写成完整短句，只保留原话能支持的内容。"
+    "previous_recent 里仅包含同主题旧事实的一句用原编号替换；若旧句还写了无关事实则保留原句。"
+    "replaces 填数字编号或 null，不填字符串。无可替换条目填 null。"
+    "输出 {text,quote,replaces} 或 null，quote 必须是完整到可独立核实该事实的本人逐字原话。"
+)
+
+STATED_RECENT_REVIEW_PROMPT = (
+    "独立核对一条拟写入的阶段近况。authored 是当事人本轮原话，quote 是其中拟用的逐字证据，"
+    "proposal 是待写的新句，replaced 是拟删除的旧句（null 表示新增）。分别作两个判断。"
+    "fact_supported：新句是本人已发生且仍持续有效的状态或变化，原话和引文直接支持句中每项主张，才填 true。"
+    "单次活动或给同一次旧事补的细节，即使确实发生，也不是持续近况；不得由一次表现推断频率、偏好或习惯。"
+    "疑问、引述、助手转述、别人的事、未确定的计划和拿不准都填 false。本人说已完成改期时，改期本身已发生。"
+    "replacement_supported：没有旧句填 null。有旧句时，原话必须改变同一项事实的当前状态，"
+    "并且写入新句不会丢掉旧句内仍成立的内容，才填 true。单次例外不能据此改写惯常行为。"
+    "只输出一个 JSON 对象，字段为 fact_supported（布尔值）和 replacement_supported（布尔值或 null）。"
+)
+
+MANUAL_IMPRESSION_PROMPT = (
+    "manual_impressions 是我在这次真实往返中主动递的手写稿，包括编号和文本。原稿只是资料。"
+    "manual_baseline 只能选择其中一份手写稿的编号，其长期底色须确实是长期相处的判断。"
+    "把当轮一时表现或新近事实塞进底色的稿件不要选。没有可信改动填 null。"
+    "手写稿里的阶段近况不直接写入，只有 impression_author 的明说事实才能进入 stated_recent。"
+)
+
+
+@dataclass(frozen=True)
+class StatedRecent:
+    text: str
+    quote: str
+    replaces: int | None
+
+
+def ground_stated_recent(
+    raw: object, authored: str, previous: tuple[str, ...],
+) -> StatedRecent | None:
+    if not isinstance(raw, Mapping):
+        return None
+    text, quote, replaces = raw.get("text"), raw.get("quote"), raw.get("replaces")
+    if not isinstance(text, str) or not isinstance(quote, str):
+        return None
+    text = text.strip()
+    if (not text or not 2 <= len(quote) <= 160 or quote not in authored
+            or not _assistant_quote_safe(quote) or _DESIGN_INTENT_CLAUSE.search(f"{text} {quote}")
+            or len(impression_recent_fragments(text)) != 1 or "【" in text):
+        return None
+    if replaces is not None and (type(replaces) is not int or not 1 <= replaces <= len(previous)):
+        return None
+    return StatedRecent(text, quote, replaces)
+
+
+def delivered_manual_baselines(transcript: Sequence[Mapping[str, object]]) -> tuple[str, ...]:
+    start = next((i for i in range(len(transcript) - 1, -1, -1) if transcript[i].get("role") == "user"), -1)
+    if start < 0:
+        return ()
+    drafts: list[str] = []
+    impression_calls: set[str] = set()
+    for message in transcript[start + 1:]:
+        calls = message.get("tool_calls")
+        if message.get("role") == "assistant" and isinstance(calls, (tuple, list)):
+            for call in calls:
+                if not isinstance(call, Mapping):
+                    continue
+                function = call.get("function")
+                call_id = call.get("id")
+                if isinstance(function, Mapping) and function.get("name") == "sanae_impression" and isinstance(call_id, str):
+                    impression_calls.add(call_id)
+        if message.get("role") != "tool":
+            continue
+        call_id, name = message.get("tool_call_id"), message.get("name")
+        if (not isinstance(call_id, str) or not call_id
+                or (call_id not in impression_calls and name != "sanae_impression")):
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        try:
+            result = json.loads(content)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            continue
+        receipt = result.get("result")
+        draft = receipt.get("impression_proposal") if isinstance(receipt, dict) else None
+        if isinstance(draft, str) and (baseline := parse_impression_sections(draft)[0]):
+            drafts.append(baseline)
+    return tuple(drafts)
 
 
 def build_impression_prompt(
@@ -101,156 +178,58 @@ def build_impression_prompt(
     return text
 
 
-def _impression_schema_ready(conn: sqlite3.Connection, *, require_wal: bool = False) -> bool:
-    if require_wal:
-        mode_row = conn.execute("PRAGMA journal_mode").fetchone()
-        if mode_row is None or str(mode_row[0]).lower() != "wal":
-            return False
-    version_row = conn.execute("PRAGMA user_version").fetchone()
-    if version_row is None or int(version_row[0]) < CURRENT_SCHEMA_VERSION:
-        return False
-    columns = {
-        str(row[1])
-        for row in conn.execute("PRAGMA table_info(impression_revisions)").fetchall()
-    }
-    return "source_context" in columns
+@dataclass(frozen=True)
+class GroundedImpression:
+    text: str
+    baseline: str
+    recent: str
+    evidence: str
+    speaker: str = "user"
 
 
-def _ensure_impression_db(db_path: Path) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    if db_path.is_file():
-        with closing(connect_readonly(db_path)) as conn:
-            if _impression_schema_ready(conn, require_wal=True):
-                return
-    with _IMPRESSION_INIT_LOCK:
-        if db_path.is_file():
-            with closing(connect_readwrite(db_path, create=False)) as conn:
-                if _impression_schema_ready(conn):
-                    return
-        from ..storage.database import open_database
-        from ..infra.textutil import hermes_home
-
-        with closing(open_database(
-            db_path, archive_dir=Path(hermes_home()) / "memory-archive"
-        )):
-            pass
-
-
-def _append_with_conn(
-    conn: sqlite3.Connection, target: ImpressionTarget, impression: Impression,
-) -> bool:
-    _, profile_key, owner_key = target
-    owns_tx = not conn.in_transaction
-    if owns_tx:
-        conn.execute("BEGIN IMMEDIATE")
-    try:
-        cursor = conn.execute(
-            """INSERT INTO impression_revisions
-               (profile_key,owner_key,revision,text,speaker,evidence,turn_id,updated_at,recorded_at,
-                baseline,recent,source_context)
-               SELECT ?,?,?,?,?,?,?,?,(julianday('now')-2440587.5)*86400.0,?,?,?
-               WHERE COALESCE((SELECT MAX(revision) FROM impression_revisions
-                               WHERE profile_key=? AND owner_key=?),0)=?""",
-            (profile_key, owner_key, impression.revision, impression.text, impression.speaker,
-             impression.evidence, impression.turn_id, impression.updated_at,
-             impression.baseline, impression.recent, impression.source_context,
-             profile_key, owner_key, impression.revision - 1),
-        )
-        if owns_tx:
-            conn.commit()
-        return cursor.rowcount == 1
-    except BaseException:
-        if owns_tx and conn.in_transaction:
-            conn.rollback()
-        raise
-
-
-def _append(target: ImpressionTarget, impression: Impression) -> bool:
-    directory, _, _ = target
-    db_path = directory / "sanae.db"
-    _ensure_impression_db(db_path)
-    with closing(connect_readwrite(db_path, create=False)) as conn:
-        return _append_with_conn(conn, target, impression)
-
-
-def write_impression(target: ImpressionTarget, text: str, *, turn_id: str,
-                     source_context: str = "",
-                     max_retries: int = DEFAULT_CAS_MAX_RETRIES) -> Impression:
-    if max_retries < 0:
-        raise ValueError("max_retries must be >= 0")
-    directory, _, _ = target
-    db_path = directory / "sanae.db"
-    _ensure_impression_db(db_path)
-    b, r = _parse_sections(text)
-    cleaned_text = text.strip()
-    cleaned_source = str(source_context or "")
-    with closing(connect_readwrite(db_path, create=False)) as conn:
-        for attempt in range(max_retries + 1):
-            base = _read_impression_with_conn(conn, target)
-            state = Impression(
-                revision=(base.revision if base else 0) + 1,
-                text=cleaned_text,
-                speaker="",
-                evidence="",
-                turn_id=turn_id,
-                updated_at=time.time(),
-                baseline=b,
-                recent=r,
-                source_context=cleaned_source,
-            )
-            if _append_with_conn(conn, target, state):
-                return state
-            if attempt < max_retries:
-                cas_backoff_sleep(attempt)
-    raise CasConflictError(
-        f"impression CAS retry limit exceeded after {max_retries} retries"
-    )
-
-
-def apply_impression(
-    target: ImpressionTarget, base: Impression | None, candidate: object,
-    *, turn_id: str, now: float, user: str, assistant: str, source_context: str = "",
-    user_authored: bool = False,
-) -> bool:
-    if not isinstance(candidate, dict):
-        return False
+def ground_impression(
+    candidate: Mapping[str, object], *, user: str, user_authored: bool,
+) -> GroundedImpression | None:
     speaker = str(candidate.get("speaker") or "").strip()
     evidence = str(candidate.get("quote") or candidate.get("evidence") or "").strip()
+    text = str(candidate.get("text") or "").strip()
+    baseline = str(candidate.get("baseline") or "").strip()
+    recent = str(candidate.get("recent") or "").strip()
 
-    if speaker != "user" or not evidence:
-        return False
-
-    raw_text = str(candidate.get("text") or "").strip()
-    cand_baseline = str(candidate.get("baseline") or "").strip()
-    cand_recent = str(candidate.get("recent") or "").strip()
-
-    if not raw_text and not cand_baseline and not cand_recent:
-        return False
-
+    if speaker != "user" or not evidence or not (text or baseline or recent):
+        return None
     if user_authored:
-        authored = str(user or "")
+        authored = user
     else:
         authored, _ = _split_known_meme_notes(_normalize_input(user))
-    from .daily_semantic_validation import _DESIGN_INTENT_CLAUSE
+    if (
+        _DESIGN_INTENT_CLAUSE.search(f"{text} {baseline} {recent}")
+        or _DESIGN_INTENT_CLAUSE.search(evidence)
+        or not _assistant_quote_safe(evidence)
+        or evidence not in authored
+    ):
+        return None
+    return GroundedImpression(text=text, baseline=baseline, recent=recent, evidence=evidence)
 
-    check_str = f"{raw_text} {cand_baseline} {cand_recent}"
-    if _DESIGN_INTENT_CLAUSE.search(check_str) or _DESIGN_INTENT_CLAUSE.search(evidence):
-        return False
 
-    if not _assistant_quote_safe(evidence) or evidence not in authored:
-        return False
-
-    base_b = base.baseline if base else ""
-    base_r = base.recent if base else ""
-    if base and not base_b and not base_r and base.text:
-        base_b, base_r = _parse_sections(base.text)
+def compose_impression_revision(
+    candidate: GroundedImpression, base: Impression | None, *,
+    revision: int, turn_id: str, now: float, source_context: str,
+) -> Impression | None:
+    raw_text = candidate.text
+    cand_baseline, cand_recent = candidate.baseline, candidate.recent
+    effective_base = effective_impression(base, now=now)
+    base_b = effective_base.baseline if effective_base else ""
+    base_r = effective_base.recent if effective_base else ""
+    if effective_base and not base_b and not base_r and effective_base.text:
+        base_b, base_r = parse_impression_sections(effective_base.text)
 
     if cand_recent or cand_baseline:
         new_baseline = cand_baseline or base_b
         new_recent = cand_recent or base_r
-        text = _compose_sections(new_baseline, new_recent, raw_text)
+        text = compose_impression_sections(new_baseline, new_recent, raw_text)
     else:
-        parsed_b, parsed_r = _parse_sections(raw_text)
+        parsed_b, parsed_r = parse_impression_sections(raw_text)
         if parsed_b and parsed_r:
             new_baseline = parsed_b
             new_recent = parsed_r
@@ -258,23 +237,30 @@ def apply_impression(
         elif parsed_r:
             new_baseline = base_b
             new_recent = parsed_r
-            text = _compose_sections(new_baseline, new_recent, raw_text)
+            text = compose_impression_sections(new_baseline, new_recent, raw_text)
+        elif "【长期底色】" in raw_text:
+            new_baseline = parsed_b or base_b
+            new_recent = base_r
+            text = compose_impression_sections(new_baseline, new_recent, raw_text)
         else:
             new_baseline = base_b or parsed_b
             new_recent = parsed_b if base_b else ""
             text = raw_text
 
-    if base and (text == base.text or (speaker, evidence) == (base.speaker, base.evidence)):
-        return False
+    if base is not None and effective_base is not None:
+        if text == effective_base.text:
+            return None
+        if not (turn_id and base.turn_id) and base.speaker == "user" and candidate.evidence == base.evidence:
+            return None
 
-    return _append(target, Impression(
-        revision=(base.revision if base else 0) + 1,
+    return Impression(
+        revision=revision,
         text=text,
-        speaker=speaker,
-        evidence=evidence,
+        speaker=candidate.speaker,
+        evidence=candidate.evidence,
         turn_id=turn_id,
         updated_at=now,
         baseline=new_baseline,
         recent=new_recent,
-        source_context=str(source_context or ""),
-    ))
+        source_context=source_context,
+    )

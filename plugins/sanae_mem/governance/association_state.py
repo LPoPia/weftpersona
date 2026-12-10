@@ -287,6 +287,16 @@ class AssociationState:
                     return HookRecall.DELIVERED
             return HookRecall.MISS
 
+    def current_recall_event_ids(self) -> tuple[int, ...]:
+        state = self.current_recall()
+        if state is None or state.get("status") != "ok":
+            return ()
+        return tuple(dict.fromkeys(
+            item["id"] for item in (state.get("items") or [])
+            if isinstance(item, dict) and str(item.get("source_table") or "event") == "event"
+            and type(item.get("id")) is int
+        ))
+
     def current_recall(self) -> dict | None:
         with self.lock:
             return self._last_recall

@@ -1,0 +1,471 @@
+diff --git a/agent/anthropic_message_convert.py b/agent/anthropic_message_convert.py
+index 86bb404a7..c707faf3f 100644
+--- a/agent/anthropic_message_convert.py
++++ b/agent/anthropic_message_convert.py
+@@ -791,7 +791,10 @@ def convert_messages_to_anthropic(
+             result.append(_convert_user_message(m.get("content", "")))
+     _strip_orphaned_tool_blocks(result)
+     result = _merge_consecutive_roles(result)
+-    _ensure_leading_user_turn(result)
++    from agent.detached_turn import in_detached_turn
++
++    if not in_detached_turn():
++        _ensure_leading_user_turn(result)
+     _manage_thinking_signatures(result, base_url, model)
+     _evict_old_screenshots(result)
+     _scrub_blank_text_blocks(result)
+diff --git a/agent/detached_turn.py b/agent/detached_turn.py
+new file mode 100644
+index 000000000..681cca965
+--- /dev/null
++++ b/agent/detached_turn.py
+@@ -0,0 +1,133 @@
++"""Execute a trusted detached turn using the same agent fork as /btw."""
++
++from __future__ import annotations
++
++from contextlib import contextmanager
++from contextvars import ContextVar
++from dataclasses import dataclass, replace
++from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
++
++from hermes_host_contracts import RestrictedTurnPolicy, restricted_turn_scope
++
++if TYPE_CHECKING:
++    from run_agent import AIAgent
++
++
++@dataclass(frozen=True)
++class DetachedTurnRequest:
++    instructions: str
++    policy: RestrictedTurnPolicy
++    history: tuple[Mapping[str, Any], ...] = ()
++    task_id: str = ""
++    max_iterations: int = 12
++
++
++@dataclass(frozen=True)
++class DetachedTurnResult:
++    text: str
++    messages: tuple[Mapping[str, Any], ...]
++
++
++class DetachedTurnFailed(RuntimeError):
++    """A detached run could not produce a complete result."""
++
++
++_active: ContextVar[bool] = ContextVar("hermes_detached_turn", default=False)
++
++
++def in_detached_turn() -> bool:
++    return _active.get()
++
++
++@contextmanager
++def detached_turn_scope() -> Iterator[None]:
++    """Mark execution as a persistence-free detached turn with no user input."""
++    token = _active.set(True)
++    try:
++        yield
++    finally:
++        _active.reset(token)
++
++
++def enforce_detached_request(agent: AIAgent, api_kwargs: dict[str, Any]) -> None:
++    """Reject ungovernable provider tools at the final model execution boundary."""
++    if not in_detached_turn():
++        return
++    from .side_question_request import _agent_provider_refusal, has_server_side_tools
++
++    if _agent_provider_refusal(agent) or has_server_side_tools(api_kwargs):
++        raise DetachedTurnFailed("This detached turn cannot use provider-managed tools")
++
++
++def _instructions(request: DetachedTurnRequest) -> str:
++    from .side_question import render_history_for_side_question
++
++    if not request.instructions.strip():
++        raise ValueError("Detached turn instructions are required")
++    clean = [
++        {"role": str(item["role"]), "content": item["content"]}
++        for item in request.history
++        if item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str)
++        and not item.get("tool_calls")
++    ]
++    tail = render_history_for_side_question(clean) if clean else ""
++    return (
++        f"{request.instructions}\n\nRecent conversation for reference only; no new user input:\n{tail}"
++        if tail else request.instructions
++    )
++
++
++def run_detached_turn(
++    request: DetachedTurnRequest, *, parent: AIAgent | None = None,
++    cold_agent_factory: Callable[[], AIAgent] | None = None,
++) -> DetachedTurnResult:
++    """Run in a persistence-free fork; the caller owns permissions, history and delivery."""
++    from .background_review import _detach_fork_compression, build_cache_parity_fork, release_cache_parity_fork
++    from .side_question_request import _agent_provider_refusal
++
++    instructions = _instructions(request)
++    policy = request.policy
++    warm = parent is not None and not parent.prefill_messages and not policy.override_system_prompt and (
++        policy.allowed_tools <= parent.valid_tool_names
++    )
++    if warm and parent is not None:
++        fork, _, _ = build_cache_parity_fork(
++            parent, {}, max_iterations=request.max_iterations, write_origin="detached_turn",
++        )
++        if frozenset(parent.valid_tool_names) != policy.allowed_tools:
++            fork._inherited_cache_scope = None
++    else:
++        if cold_agent_factory is None or not policy.system_prompt.strip():
++            raise DetachedTurnFailed("A detached cold turn requires its own authorized prompt and runtime")
++        fork = cold_agent_factory()
++        if fork._session_db is not None:
++            fork.release_clients()
++            raise DetachedTurnFailed("A detached cold runtime must not hold a session database")
++        fork._persist_disabled = True
++        fork._skip_mcp_refresh = True
++        fork._end_session_on_close = False
++        fork._memory_write_origin = fork._memory_write_context = "detached_turn"
++        fork._turn_origin = "detached_turn"
++        _detach_fork_compression(fork)
++        policy = replace(policy, override_system_prompt=True)
++
++    try:
++        with detached_turn_scope():
++            if _agent_provider_refusal(fork):
++                raise DetachedTurnFailed("This detached turn requires a client-controlled runtime")
++            with restricted_turn_scope(fork, None, policy):
++                fork.ephemeral_system_prompt = "\n\n".join(
++                    part for part in (fork.ephemeral_system_prompt, instructions) if part
++                )
++                result = fork.run_conversation(None, task_id=request.task_id or None)
++        if result.get("failed") or result.get("interrupted") or result.get("completed") is False:
++            raise DetachedTurnFailed(str(result.get("error") or "Detached turn did not complete"))
++        reply = result.get("final_response")
++        if not isinstance(reply, str) or not reply.strip():
++            raise DetachedTurnFailed("Detached turn did not produce an answer")
++        return DetachedTurnResult(reply.strip(), tuple(result.get("messages") or ()))
++    finally:
++        if warm and parent is not None:
++            release_cache_parity_fork(parent, fork, task="detached_turn")
++        else:
++            fork.release_clients()
+\ No newline at end of file
+diff --git a/agent/turn_api_call.py b/agent/turn_api_call.py
+index c2f5c802b..e6a17f9cd 100644
+--- a/agent/turn_api_call.py
++++ b/agent/turn_api_call.py
+@@ -98,6 +98,9 @@ def perform_api_call(
+                 next_api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
+                 sanitize_harmony_tokens=agent._is_codex_backend(),
+             )
++        from agent.detached_turn import enforce_detached_request
++
++        enforce_detached_request(agent, next_api_kwargs)
+         if _use_streaming:
+             return agent._interruptible_streaming_api_call(
+                 next_api_kwargs, on_first_delta=_stop_spinner
+diff --git a/agent/turn_api_error.py b/agent/turn_api_error.py
+index d00171529..6161735a6 100644
+--- a/agent/turn_api_error.py
++++ b/agent/turn_api_error.py
+@@ -240,6 +240,10 @@ def _is_local_validation_error(api_error: Any) -> bool:
+     ssl.SSLError (inherits OSError *and* ValueError — a TLS failure is not a local bug)
+     and "NoneType is not iterable" TypeErrors (upstream shape mismatches, e.g. Codex
+     response.completed.output=null — retryable so the fallback path runs)."""
++    from agent.detached_turn import DetachedTurnFailed
++
++    if isinstance(api_error, DetachedTurnFailed):
++        return True
+     if not isinstance(api_error, (ValueError, TypeError)):
+         return False
+     if isinstance(api_error, (UnicodeEncodeError, json.JSONDecodeError, ssl.SSLError)):
+@@ -342,8 +346,12 @@ def settle_unrecovered_error(
+         # model's own malformed tool-call JSON, #12770; MoA preset/adapter faults, #55933): skip
+         # the cascade. An UNCLASSIFIED local ValueError/TypeError keeps its historical fallback;
+         # a recognised verdict that opts out wins even when the exception is a ValueError subclass.
++        from agent.detached_turn import DetachedTurnFailed
++
+         _unclassified_local = is_local_validation_error and classified.reason == FailoverReason.unknown
+-        if classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent:
++        if not isinstance(api_error, DetachedTurnFailed) and (
++            classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent
++        ):
+             # Announce the fallback only when a chain exists, else "trying fallback..." lies
+             # before a silent abort.
+             if agent._has_pending_fallback():
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index e46ae22d2..4915f6fef 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -512,7 +512,7 @@ def _should_idle_compact(
+ class TurnContext:
+     """Values produced by the turn prologue and consumed by the turn loop."""
+ 
+-    user_message: str  # sanitized inbound message (surrogates stripped)
++    user_message: Any  # sanitized inbound message, or None for a detached turn
+     original_user_message: Any  # clean text for transcripts / memory queries (no nudges)
+     messages: list[dict[str, Any]]  # working list for this turn (loop appends to it)
+     conversation_history: Optional[list[dict[str, Any]]]  # None after rotation
+@@ -1211,27 +1211,37 @@ def build_turn_context(
+ 
+     # Copy so the caller's list is never mutated.
+     messages = list(conversation_history) if conversation_history else []
+-    user_msg, pending_cli_message = _stage_turn_user_message(
+-        agent, user_message, persist_user_message, persist_user_timestamp,
+-        persist_user_platform_id, persist_user_display_kind, persist_user_display_metadata,
+-    )
++    from agent.detached_turn import in_detached_turn
++
++    detached = in_detached_turn()
++    if detached:
++        if user_message is not None or persist_user_message is not None or not agent._persist_disabled:
++            raise ValueError("Detached turns cannot have a user input or persist messages")
++        user_msg, pending_cli_message = None, None
++    else:
++        user_msg, pending_cli_message = _stage_turn_user_message(
++            agent, user_message, persist_user_message, persist_user_timestamp,
++            persist_user_platform_id, persist_user_display_kind, persist_user_display_metadata,
++        )
+     _hydrate_from_history(agent, conversation_history)
+     # Every estimator this turn prices images at the cost learned from this model's real usage.
+     bind_image_token_cost(agent)
+     # Append the user message now that close persistence is safe.
+-    append_message(messages, user_msg)
+-    current_turn_user_idx = len(messages) - 1
++    if user_msg is not None:
++        append_message(messages, user_msg)
++        agent._user_turn_count += 1
++    current_turn_user_idx = len(messages) - 1 if user_msg is not None else -1
+     agent._persist_user_message_idx = current_turn_user_idx
+-
+-    agent._user_turn_count += 1
+     # Turn-initiator state for per-request provider headers: the first API call of this
+     # user turn is user-initiated; tool-loop follow-ups are agent-initiated.
+-    agent._is_user_initiated_turn = True
++    agent._is_user_initiated_turn = not detached
+ 
+     # Preserve the original user message (no nudge injection).
+     original_user_message = persist_user_message if persist_user_message is not None else user_message
+-    should_review_memory = _tick_memory_nudge(agent)
+-    _emit_reaction(agent, original_user_message, persist_user_display_kind)
++    should_review_memory = False
++    if not detached:
++        should_review_memory = _tick_memory_nudge(agent)
++        _emit_reaction(agent, original_user_message, persist_user_display_kind)
+ 
+     if not agent.quiet_mode:
+         agent._safe_print(
+@@ -1245,6 +1255,13 @@ def build_turn_context(
+     if agent._cached_system_prompt is None:
+         restore_or_build_system_prompt(agent, system_message, conversation_history)
+     active_system_prompt = agent._cached_system_prompt
++    if detached:
++        _bind_interrupt_scope(agent, ra)
++        return TurnContext(
++            user_message=None, original_user_message=None, messages=messages,
++            conversation_history=None, active_system_prompt=active_system_prompt,
++            effective_task_id=effective_task_id, turn_id=turn_id, current_turn_user_idx=-1,
++        )
+     # `/delegation <backend> --now`: after the pin restore, so a fresh agent rebuilds too.
+     from agent.delegation_backends import apply_requested_tool_rebuild
+     apply_requested_tool_rebuild(agent)
+diff --git a/run_agent.py b/run_agent.py
+index 297b20bc8..762a6a19d 100644
+--- a/run_agent.py
++++ b/run_agent.py
+@@ -218,6 +218,17 @@ class AIAgent(
+ ):
+     """AI Agent with tool calling capabilities."""
+ 
++    session_id: str
++    prefill_messages: list[dict[str, Any]] | None
++    valid_tool_names: set[str]
++    ephemeral_system_prompt: str | None
++    _persist_disabled: bool
++    _skip_mcp_refresh: bool
++    _end_session_on_close: bool
++    _memory_write_origin: str
++    _memory_write_context: str
++    _turn_origin: str
++
+     _TOOL_CALL_ARGUMENTS_CORRUPTION_MARKER = (
+         "[hermes-agent: tool call arguments were corrupted in this session and "
+         "have been dropped to keep the conversation alive. See issue #15236.]"
+diff --git a/tests/agent/test_detached_turn.py b/tests/agent/test_detached_turn.py
+new file mode 100644
+index 000000000..6eb0489c8
+--- /dev/null
++++ b/tests/agent/test_detached_turn.py
+@@ -0,0 +1,168 @@
++from __future__ import annotations
++
++import json
++
++from agent.detached_turn import DetachedTurnRequest, run_detached_turn
++from hermes_host_contracts import RestrictedTurnPolicy
++from hermes_state import SessionDB
++from run_agent import AIAgent
++from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall, write_hermes_home
++
++
++def test_detached_turn_runs_allowed_tool_and_never_writes_parent(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    with FakeLLMServer([
++        Text("The blue example is saved."),
++        ToolCall("skills_list", {}, parallel=[("send_message", {"target": "wrong"})]),
++        Text("I will keep that to myself."),
++    ]) as provider, SessionDB(tmp_path / "state.db") as db:
++        write_hermes_home(tmp_path, provider.base_url)
++        parent = AIAgent(
++            provider="custom", model="fake-model", api_key="fake", base_url=provider.base_url,
++            enabled_toolsets=["skills", "no_mcp"], skip_memory=True, skip_context_files=True,
++            skip_background_review=True, session_id="parent", session_db=db, quiet_mode=True,
++        )
++        try:
++            reply = parent.run_conversation("We mentioned the blue example.", system_message="Authorized static context.")
++            assert reply["final_response"] == "The blue example is saved."
++            before = db.get_messages_as_conversation("parent")
++            detached = run_detached_turn(DetachedTurnRequest(
++                "Read the available skills; this is a private aside.",
++                RestrictedTurnPolicy(
++                    "owner", system_prompt="Authorized static context.", override_system_prompt=False,
++                    allowed_tools=frozenset({"skills_list"}),
++                ),
++                history=tuple(before),
++            ), parent=parent)
++            assert detached.text == "I will keep that to myself."
++            assert db.get_messages_as_conversation("parent") == before
++        finally:
++            parent.close()
++
++        first, fork, after_tools = provider.main_requests()
++        assert first["messages"][-1] == {"role": "user", "content": "We mentioned the blue example."}
++        assert [message["role"] for message in fork["messages"]] == ["system"]
++        assert "We mentioned the blue example." in json.dumps(fork["messages"])
++        assert "Authorized static context." in json.dumps(fork["messages"])
++        assert [tool["function"]["name"] for tool in fork["tools"]] == ["skills_list"]
++        results = [message for message in after_tools["messages"] if message["role"] == "tool"]
++        assert len(results) == 2
++        assert any(json.loads(item["content"]).get("success") is True for item in results if item["content"].startswith("{"))
++        assert any("Tool 'send_message' does not exist" in item["content"] for item in results)
++
++
++def test_detached_cold_turn_sends_only_authorized_prompt(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    with FakeLLMServer(default_text="Local result", aux=lambda _: Text("Local result")) as provider:
++        write_hermes_home(tmp_path, provider.base_url)
++        result = run_detached_turn(DetachedTurnRequest(
++            "Consider tomorrow quietly.",
++            RestrictedTurnPolicy("local", system_prompt="Independent context.", allowed_tools=frozenset()),
++        ), cold_agent_factory=lambda: AIAgent(
++            provider="custom", model="fake-model", api_key="fake", base_url=provider.base_url,
++            enabled_toolsets=["no_mcp"], skip_memory=True, skip_background_review=True,
++            skip_context_files=True, session_id="isolated", quiet_mode=True,
++        ))
++        assert result.text == "Local result"
++        assert len(provider.requests) == 1
++        wire = provider.requests[0]["body"]
++        assert [row["role"] for row in wire["messages"]] == ["system"]
++        assert wire["messages"][0]["content"] == "Independent context.\n\nConsider tomorrow quietly."
++        assert not wire.get("tools")
++        assert not (tmp_path / "state.db").exists()
++
++
++def test_detached_cold_anthropic_tool_round_has_no_user_message_or_parent_write(tmp_path, monkeypatch):
++    from tests.fakes.providers.anthropic_messages import AnthropicMessagesServer, Reply, Text, ToolUse
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-only")
++    tool_id = "toolu_detached_skills_list"
++    with AnthropicMessagesServer([
++        Reply([ToolUse("skills_list", {}, id=tool_id)]),
++        Reply([Text("Skills were read successfully.")]),
++    ]) as provider, SessionDB(tmp_path / "state.db") as db:
++        parent = AIAgent(
++            provider="anthropic", model="claude-sonnet-4-5-e2e", api_key="fixture-only",
++            base_url=provider.base_url, api_mode="anthropic_messages", enabled_toolsets=["skills", "no_mcp"],
++            skip_memory=True, skip_context_files=True, skip_background_review=True,
++            session_id="parent", session_db=db, quiet_mode=True,
++        )
++        try:
++            before = db.get_messages_as_conversation("parent")
++            result = run_detached_turn(DetachedTurnRequest(
++                "Read the available skills.",
++                RestrictedTurnPolicy(
++                    "owner", system_prompt="Authorized static context.", override_system_prompt=True,
++                    allowed_tools=frozenset({"skills_list"}),
++                ),
++            ), parent=parent, cold_agent_factory=lambda: AIAgent(
++                provider="anthropic", model="claude-sonnet-4-5-e2e", api_key="fixture-only",
++                base_url=provider.base_url, api_mode="anthropic_messages",
++                enabled_toolsets=["skills", "no_mcp"], skip_memory=True,
++                skip_context_files=True, skip_background_review=True,
++                session_id="detached", quiet_mode=True,
++            ))
++            assert result.text == "Skills were read successfully."
++            assert db.get_messages_as_conversation("parent") == before
++        finally:
++            parent.close()
++
++        requests = provider.main_requests()
++        assert len(requests) == 2
++        first, second = (request["body"] for request in requests)
++        assert not first["messages"]
++        assert [message["role"] for message in second["messages"]] == ["assistant", "user"]
++        assistant_blocks = second["messages"][0]["content"]
++        result_blocks = second["messages"][1]["content"]
++        assert [block["type"] for block in assistant_blocks] == ["tool_use"]
++        assert assistant_blocks[0]["id"] == tool_id
++        assert assistant_blocks[0]["name"] == "skills_list"
++        assert assistant_blocks[0]["input"] == {}
++        assert [block["type"] for block in result_blocks] == ["tool_result"]
++        tool_result = result_blocks[0]
++        assert tool_result["tool_use_id"] == tool_id
++        assert tool_result.get("is_error") is not True
++        assert json.loads(tool_result["content"])["success"] is True
++        assert all(not request["schema_errors"] for request in requests)
++
++
++def test_detached_turn_policy_refusal_does_not_retry_or_activate_fallback(tmp_path, monkeypatch):
++    import pytest
++    from agent.detached_turn import DetachedTurnFailed
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    with FakeLLMServer([Text("Fallback should never be reached.")]) as provider:
++        write_hermes_home(tmp_path, provider.base_url)
++        with pytest.raises(DetachedTurnFailed, match="provider-managed tools"):
++            run_detached_turn(
++                DetachedTurnRequest(
++                    "Refused detached turn must fail immediately.",
++                    RestrictedTurnPolicy(
++                        "local",
++                        system_prompt="Static authorized context.",
++                        allowed_tools=frozenset(),
++                    ),
++                ),
++                cold_agent_factory=lambda: AIAgent(
++                    provider="custom",
++                    model="fake-model",
++                    api_key="fake",
++                    base_url=provider.base_url,
++                    enabled_toolsets=["no_mcp"],
++                    fallback_model={
++                        "provider": "custom",
++                        "model": "fallback-model",
++                        "base_url": provider.base_url,
++                        "api_key": "fallback-key",
++                    },
++                    request_overrides={"web_search_options": {"search_context_size": "low"}},
++                    skip_memory=True,
++                    skip_background_review=True,
++                    skip_context_files=True,
++                    session_id="isolated-refusal",
++                    quiet_mode=True,
++                ),
++            )
++
++        assert len(provider.requests) == 0

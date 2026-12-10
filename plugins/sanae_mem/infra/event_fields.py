@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from typing import Dict, Mapping, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 _SOURCE_KEYS = (
     "kind", "author_id", "platform", "ref", "time", "certainty", "visibility",
@@ -113,3 +114,49 @@ def _project(value: object) -> Optional[Dict[str, str]]:
     if not isinstance(value, Mapping):
         return None
     return {key: str(value.get(key) or "") for key in _SOURCE_KEYS}
+
+
+@dataclass(frozen=True)
+class InboundMemeMatch:
+    """Structured inbound meme recognition evidence carried from Step 3 to Step 5."""
+
+    record_id: int
+    asset_id: str = ""
+    title: str = ""
+    meaning: str = ""
+    sha256: str = ""
+    source_ref: str = ""
+    visibility_scope: str = ""
+    matched_via: str = "image_sha256"
+    aliases: tuple[str, ...] = ()
+
+    @property
+    def is_verified_image(self) -> bool:
+        return self.matched_via in {"image", "image_sha256", "host_known_image"}
+
+
+KIND_THREAD = "OPEN_THREAD"
+
+KNOWN_MEME_MARKER = "[已知梗图]"
+
+
+def _split_known_meme_notes(message: str) -> Tuple[str, str]:
+    lines = str(message or "").splitlines()
+    return (
+        "\n".join(line for line in lines if not line.startswith(KNOWN_MEME_MARKER)),
+        "\n".join(line for line in lines if line.startswith(KNOWN_MEME_MARKER)),
+    )
+
+
+def _without_known_meme_notes(message: Any) -> Any:
+    if isinstance(message, str):
+        text, notes = _split_known_meme_notes(message)
+        return text.strip() if notes else message
+    if isinstance(message, (list, tuple)):
+        return [
+            dict(part, text=_without_known_meme_notes(part.get("text")))
+            if isinstance(part, Mapping) and part.get("type") in {"text", "input_text"}
+            else part
+            for part in message
+        ]
+    return message

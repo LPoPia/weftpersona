@@ -5,13 +5,12 @@ import logging
 import site
 import sqlite3
 import sys
-from collections.abc import Callable
 from threading import Lock, RLock
 from datetime import datetime
 from pathlib import Path
 from typing import List, Protocol, TypedDict, runtime_checkable
 
-from ..infra.words import _COLLECTION
+from ..infra.textutil import _COLLECTION
 from .sqlite_facade import SqliteFacade
 
 logger = logging.getLogger(__name__)
@@ -154,6 +153,8 @@ def upsert_chroma_event_record(
     *,
     chroma_site_packages: str,
 ) -> None:
+    if not vector:
+        return
     resolved_dir = data_dir.resolve()
     with _chroma_fallback_lock(resolved_dir):
         vectors = _open_vectors(resolved_dir, chroma_site_packages)
@@ -165,14 +166,19 @@ def upsert_chroma_event_record(
                 _release_chroma_client(client)
 
 
+class StorageScope(Protocol):
+    @property
+    def data_dir(self) -> Path: ...
+
+
 class Storage:
     def __init__(
-        self, sqlite: SqliteFacade, lock: RLock, *, current_data_dir: Callable[[], Path],
+        self, sqlite: SqliteFacade, lock: RLock, *, scope: StorageScope,
         chroma_enabled: bool, chroma_site_packages: str,
     ) -> None:
         self._sqlite = sqlite
         self._lock = lock
-        self._current_data_dir = current_data_dir
+        self._scope = scope
         self._chroma_enabled = chroma_enabled
         self._chroma_site_packages = chroma_site_packages
         self._vectors: tuple[object, VectorCollection] | None = None
@@ -182,10 +188,16 @@ class Storage:
             self._chroma_enabled = chroma_enabled
             self._chroma_site_packages = chroma_site_packages
 
-    def open_sqlite(self, data_dir: Path, *, archive_dir: Path) -> None:
-        from .database import open_database
+    def open_sqlite(
+        self, data_dir: Path, *, archive_dir: Path, read_only: bool = False,
+    ) -> None:
+        from .database import open_database, open_readonly_database
 
         db_path = data_dir / "sanae.db"
+        if read_only:
+            conn = open_readonly_database(db_path)
+            self._sqlite.attach(conn, db_path=db_path if db_path.is_file() else None)
+            return
         conn = open_database(db_path, archive_dir=archive_dir)
         self._sqlite.attach(conn, db_path=db_path)
 
@@ -194,10 +206,11 @@ class Storage:
         return [str(data_dir / "sanae.db"), str(data_dir / "chroma"),
                 str(data_dir / "memes")]
 
-    def ensure_vectors(self) -> None:
+    def ensure_vectors(self) -> VectorCollection | None:
         with self._lock:
             if self._chroma_enabled and self._sqlite.is_open and self._vectors is None:
-                self._vectors = _open_vectors(self._current_data_dir(), self._chroma_site_packages)
+                self._vectors = _open_vectors(self._scope.data_dir, self._chroma_site_packages)
+            return self.current_collection()
 
     def current_collection(self) -> VectorCollection | None:
         vectors = self._vectors
@@ -206,13 +219,16 @@ class Storage:
     def upsert_vector(
         self, event_id: int, raw: str, topic: str, importance: float, ts: str, vector: list[float],
     ) -> None:
-        collection = self.current_collection()
-        if collection is not None:
-            _upsert_vector(collection, event_id, raw, topic, importance, ts, vector)
+        if not vector:
+            return
+        with self._lock:
+            collection = self.ensure_vectors()
+            if collection is not None:
+                _upsert_vector(collection, event_id, raw, topic, importance, ts, vector)
 
     def write_sample(self, text: str) -> None:
         date = datetime.now().astimezone().date().isoformat()
-        path = self._current_data_dir() / "sample.log"
+        path = self._scope.data_dir / "sample.log"
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:

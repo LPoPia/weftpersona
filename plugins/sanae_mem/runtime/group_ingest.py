@@ -11,19 +11,25 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Protocol, Se
 
 from ..infra import auxiliary, host_bridge
 from ..domains.commitments import _quote_in_text, _usable_tool_evidence, parse_aux_json
-from ..cognitive.daily_inputs import _VISION_IMAGE_NOTE, _split_known_meme_notes, flatten_user_text
-from ..cognitive.daily_rules import _FACE_TAG, _GATEWAY_ENVELOPE, _HOST_PREFIX
-from .group_memory import member_impression_read_owners
-from ..cognitive.impression import Impression, ImpressionTarget, apply_impression, read_impression
+from ..cognitive.daily_inputs import _FACE_TAG, _GATEWAY_ENVELOPE, _HOST_PREFIX, _VISION_IMAGE_NOTE, flatten_user_text
+from ..cognitive.public_aftertaste import GROUP_PROMPT, PublicAftertaste, can_record, group_candidate
+from ..governance.group_scope import member_impression_read_owners
+from ..infra.event_fields import _split_known_meme_notes
+from ..storage.impression_store import Impression, ImpressionTarget, read_impression
+from ..cognitive.state.contracts import PublicMoodUpdate, SlotSettleOutcome, TurnScope
 from ..governance.group_scope import GroupGrant
 from ..governance.source_context import SELF_SUBJECT, parse_source, source_json
 from ..infra.textutil import _embed, _pack_vector, event_keywords
 
 if TYPE_CHECKING:
     from ..cognitive.inner_wiring import InnerWiring
+    from ..domains.commitments import Commitments
     from ..governance.llm_guard import AuxiliaryModel
+    from ..storage.event_maintenance import EventMaintenance
+    from ..storage.storage import Storage
     from ..storage.sqlite_facade import SqliteFacade
     from .ingest import Ingest
+    from .provider_wiring import ProviderScope
 
 logger = logging.getLogger(__name__)
 
@@ -79,14 +85,14 @@ _SYSTEM_PROMPT = (
     "quote 逐字摘自【本轮群成员消息】；basis=tool_result，本轮有真实工具成功回执，quote 摘自本轮真实消息。"
     "我只是一句话声称做完了外部动作、却既没有真实工具成功也没有本人确认的，不算兑现；拿不准就不要输出。"
     "action=cancelled 只能因为本轮真实消息明确取消或不再需要，quote 逐字摘自那条消息。"
-    "没有变化就输出空数组。\n"
+    "没有变化就输出空数组。\n{aftertaste_instructions}"
     "只输出合法 JSON，不要 Markdown 代码块或多余文字：\n"
     '{{"events":[{{"text":"概括","quote":"他的原话","paraphrase_ref":"仅当确属转述该回复消息时原样填 reply_to_message_id，否则省略或空串"}}],'
     '"impression":null 或 {{"speaker":"user","text":"我的理解","quote":"他的原话"}},'
     '"new_commitments":[{{"text":"我答应的具体事项","quote":"我回复里的原话",'
     '"masked_text":"给外人看的无身份简述或空串"}}],'
     '"commitment_updates":[{{"id":1,"action":"fulfilled|cancelled",'
-    '"basis":"delivered_reply|user_confirmed|tool_result","quote":"原话"}}]}}'
+    '"basis":"delivered_reply|user_confirmed|tool_result","quote":"原话"}}]{aftertaste_field}}}'
 )
 
 _SUMMARY_SYSTEM_PROMPT = (
@@ -109,6 +115,20 @@ class GroupDeliveryContext:
     persona_name: str
 
 
+@dataclass(frozen=True)
+class GroupDeliveryResult:
+    reason: str = ""
+    events: tuple[int, ...] = ()
+    commitments: tuple[int, ...] = ()
+    updates: tuple[int, ...] = ()
+    impression: SlotSettleOutcome = SlotSettleOutcome("impression", "skipped")
+    public_mood: SlotSettleOutcome = SlotSettleOutcome("mood", "skipped")
+
+    @property
+    def ok(self) -> bool:
+        return not self.reason and self.impression.status != "failed" and self.public_mood.status != "failed"
+
+
 class GroupDeliveryWorker(Protocol):
     @property
     def ingest(self) -> Ingest: ...
@@ -116,29 +136,24 @@ class GroupDeliveryWorker(Protocol):
     @property
     def inner_wiring(self) -> InnerWiring: ...
 
-    def group_delivery_context(self) -> GroupDeliveryContext: ...
+    @property
+    def scope(self) -> ProviderScope: ...
+
+    @property
+    def commitments(self) -> Commitments: ...
+
     def runtime_llm(self) -> AuxiliaryModel | None: ...
-    def list_commitments(
-        self, owner_key: str | None = None, status: str | None = None,
-    ) -> list[dict[str, Any]]: ...
-    def record_commitment(
-        self, owner_key: str, text: str, *, source_quote: str = ..., turn_id: str = ...,
-        now: datetime | str | int | float | None = ..., masked_text: str = ...,
-        source_context: str = ...,
-    ) -> int | None: ...
-    def resolve_commitment_with_reason(
-        self, commitment_id: int, action: str, evidence: str = ...,
-        expected_version: int | None = ...,
-    ) -> tuple[bool, str]: ...
-    def write_group_delivery_event(
-        self, grant: GroupGrant, *, quote: str, summary: str, delivered_at: object,
-        delivery_ref: str, paraphrase_ref: str,
-    ) -> int | None: ...
+    @property
+    def storage(self) -> Storage: ...
+    @property
+    def sqlite(self) -> SqliteFacade: ...
+    @property
+    def event_maintenance(self) -> EventMaintenance: ...
 
 
 def _processing_source(
-    grant: Any, *, delivery_ref: str = "", commitment_id: str = "", paraphrase_ref: str = "",
-) -> dict:
+    grant: GroupGrant, *, delivery_ref: str = "", commitment_id: str = "", paraphrase_ref: str = "",
+) -> dict[str, str]:
     source = dict(grant.source)
     source["processing"] = PROCESSING
     source["processing_version"] = PROCESSING_VERSION
@@ -336,12 +351,12 @@ def _impression_snapshot(worker: GroupDeliveryWorker, grant: GroupGrant) -> _Imp
 
 
 def _pending_snapshot(worker: GroupDeliveryWorker) -> list:
-    grant = worker.group_delivery_context().grant
+    grant = worker.scope.group_delivery_context().grant
     owners = set(grant.resolution_owners) if grant is not None else set()
     if not owners:
         return []
     snapshot = []
-    for row in worker.list_commitments(status="pending"):
+    for row in worker.commitments.list_commitments(status="pending"):
         if not isinstance(row, Mapping) or row.get("id") is None:
             continue
         owner = str(row.get("owner_key") or "")
@@ -367,7 +382,7 @@ def _model_pending(pending: list) -> list:
 def _call_model(worker: GroupDeliveryWorker, grant: GroupGrant, *, persona_name: str,
                 user_text: str, assistant_text: str,
                 impression_text: str, pending: list, speaker: str,
-                diagnostics: list) -> Optional[dict]:
+                diagnostics: list, with_aftertaste: bool) -> Optional[dict]:
     persona = persona_name.strip() or "我"
     scene = {
         "platform": grant.source.get("platform", ""),
@@ -389,7 +404,11 @@ def _call_model(worker: GroupDeliveryWorker, grant: GroupGrant, *, persona_name:
         + (json.dumps(_model_pending(pending), ensure_ascii=False) if pending else "无") + "\n"
     )
     messages = [
-        {"role": "system", "content": _SYSTEM_PROMPT.format(persona=persona)},
+        {"role": "system", "content": _SYSTEM_PROMPT.format(
+            persona=persona,
+            aftertaste_instructions=GROUP_PROMPT + "\n" if with_aftertaste else "",
+            aftertaste_field=',"public_aftertaste":null 或上述对象' if with_aftertaste else "",
+        )},
         {"role": "user", "content": user_prompt},
     ]
     raw = auxiliary.complete_simple(
@@ -418,7 +437,7 @@ def write_group_delivery_event(
     grant: GroupGrant, *, quote: str, summary: str, delivered_at: object, delivery_ref: str,
     paraphrase_ref: str, session_id: str, data_dir: Path, sqlite: SqliteFacade,
     write_quote: _WriteGroupQuote,
-    promote_summary: Callable[[int, str, str, bytes, str], int],
+    promote_summary: Callable[[int, str, str, bytes | None, str], int],
     upsert_vector: Callable[[int, str, str, float, str, list[float]], None],
 ) -> int | None:
     event_id = write_quote(
@@ -451,42 +470,20 @@ def write_group_delivery_event(
     return int(event_id)
 
 
-def _write_fulfillment_event(worker: GroupDeliveryWorker, grant: GroupGrant, *, text: str,
-                             commitment_id: int, owner: str, delivery_ref: str,
-                             session_id: str) -> Optional[int]:
-    content = f"我已兑现此前答应的事：{text}"
-    record_owner = str(owner or "")
-    return worker.ingest.write_event(
-        content, session_id, importance=0.6,
-        owner_key=record_owner, source="explicit",
-        source_context=_processing_source(
-            grant, delivery_ref=delivery_ref, commitment_id=str(int(commitment_id))),
-        experience_subject=SELF_SUBJECT,
-        fact_subject=f"owner:{grant.person_key}" if grant.person_key else "",
-        involved_owner_keys=_involved(grant),
-        read_scope=json.dumps({"kind": "group", "owner": record_owner},
-                              ensure_ascii=False, sort_keys=True),
-        fulfillment_commitment_id=int(commitment_id),
-    )
-
-
 def summarize_group_event(
     row: sqlite3.Row,
     now: datetime,
     *,
-    current_persona_name: Callable[[], str],
-    current_model: Callable[[], AuxiliaryModel | None],
-    get_event: Callable[[int, str], sqlite3.Row | None],
+    persona_name: str,
+    model: AuxiliaryModel,
     parse_json: Callable[[str], dict[str, object] | None],
     submit_summary: Callable[[int, str, datetime], bool],
 ) -> Tuple[str, str]:
     event_id = int(row["id"])
-    if get_event(event_id, now.isoformat()) is None:
-        return "", "write_failed"
     source = parse_source(row["source_context"]) or {}
     material = {key: source[key] for key in _SUMMARY_SOURCE_KEYS if source.get(key)}
     material["ts"] = str(row["ts"] or "")
-    persona = current_persona_name().strip() or "我"
+    persona = persona_name.strip() or "我"
     messages = [
         {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT.format(persona=persona)},
         {"role": "user", "content": (
@@ -495,7 +492,7 @@ def summarize_group_event(
         )},
     ]
     raw = auxiliary.complete_simple(
-        current_model(), messages, temperature=0.0, max_tokens=300,
+        model, messages, temperature=0.0, max_tokens=300,
         timeout=25.0, purpose="group_distill",
         failure_message="group maintenance summary failed",
     )
@@ -538,9 +535,10 @@ def _basis_evidence(action: str, basis: str, quote: str, *, user_text: str,
 
 def _apply_updates(worker: GroupDeliveryWorker, grant: GroupGrant, updates: Any, *, pending: list,
                    user_text: str, assistant_text: str, transcript: Sequence[Any],
-                   turn_id: str, delivery_ref: str, result: dict,
-                   session_id: str = "") -> None:
+                   turn_id: str, delivery_ref: str) -> tuple[tuple[int, ...], str]:
     snapshot = {item["id"]: item for item in pending}
+    applied: list[int] = []
+    failure = ""
     usable, rejected = _usable_tool_evidence(transcript, turn_id)
     if rejected:
         logger.warning("sanae_mem: group receipt had %d unusable tool results", len(rejected))
@@ -567,30 +565,17 @@ def _apply_updates(worker: GroupDeliveryWorker, grant: GroupGrant, updates: Any,
                 "sanae_mem: group receipt update for %d rejected (%s/%s)",
                 commitment_id, action or "no-action", basis or "no-basis")
             continue
-        resolved, resolve_reason = worker.resolve_commitment_with_reason(
+        resolved, resolve_reason = worker.commitments.resolve_commitment_with_reason(
             commitment_id, action, evidence=evidence,
             expected_version=int(row["version"]),
+            fulfillment_source=_processing_source(grant, delivery_ref=delivery_ref),
         )
         if not resolved:
-            if resolve_reason == "archive_failed":
-                result["ok"] = False
-                result["reason"] = result["reason"] or "archive_failed"
+            if resolve_reason != "not_resolved":
+                failure = failure or resolve_reason
             continue
-        result["updates"].append({"id": commitment_id, "action": action})
-        if action != "fulfilled":
-            continue
-        try:
-            active_session = session_id or worker.group_delivery_context().session_id
-            if _write_fulfillment_event(
-                    worker, grant, text=str(row["text"] or ""),
-                    commitment_id=commitment_id, owner=str(row["owner"]),
-                    delivery_ref=delivery_ref, session_id=active_session) is None:
-                result["ok"] = False
-                result["reason"] = result["reason"] or "event_write_failed"
-        except Exception as exc:
-            logger.error("sanae_mem: group fulfillment event failed (%s)", type(exc).__name__)
-            result["ok"] = False
-            result["reason"] = result["reason"] or "event_write_failed"
+        applied.append(commitment_id)
+    return tuple(applied), failure
 
 
 def apply_group_delivery(
@@ -603,21 +588,15 @@ def apply_group_delivery(
     delivery_ref: str = "",
     transcript: Sequence[Any] = (),
     user_message_authored: bool = False,
-) -> dict:
-    result: dict = {
-        "ok": False, "reason": "group_switched_off", "events": [], "impression": None,
-        "commitments": [], "updates": [],
-    }
-    ctx = worker.group_delivery_context()
+    group_sender_name: str = "",
+    public_turn_scope: TurnScope | None = None,
+) -> GroupDeliveryResult:
+    ctx = worker.scope.group_delivery_context()
     grant = ctx.grant
     if grant is None:
-        return result
-    env = (
-        host_bridge.current_turn_envelope()
-        if hasattr(host_bridge, "current_turn_envelope")
-        else None
-    )
-    sender_name = str(getattr(env, "sender_name", "") or "").strip() if env is not None else ""
+        return GroupDeliveryResult(reason="group_switched_off")
+    env = host_bridge.current_turn_envelope()
+    sender_name = str(env.sender_name or "").strip() if env is not None else ""
     user_text = authored_group_user_text(
         user_message,
         authored=bool(user_message_authored),
@@ -627,32 +606,52 @@ def apply_group_delivery(
     )
     assistant_text = str(assistant_response or "").strip()
     if not user_text or not assistant_text or not grant.person_key:
-        result["reason"] = "missing_turn_material"
-        return result
+        return GroupDeliveryResult(reason="missing_turn_material")
 
     pending = _pending_snapshot(worker)
     impression = _impression_snapshot(worker, grant)
+    impression_grant = grant
     diagnostics: list = []
+    receipt_time = float(delivered_at or 0)
+    with_aftertaste = public_turn_scope is not None and can_record(
+        grant, delivery_ref=delivery_ref, turn_id=turn_id, delivered_at=receipt_time,
+    )
     parsed = _call_model(
         worker, grant, persona_name=ctx.persona_name,
         user_text=user_text, assistant_text=assistant_text,
         impression_text=impression.reference, pending=pending,
-        speaker=grant.person_key, diagnostics=diagnostics,
+        speaker=grant.person_key, diagnostics=diagnostics, with_aftertaste=with_aftertaste,
     )
     if not isinstance(parsed, dict):
         failure = diagnostics[0] if diagnostics else "invalid_json"
-        result["reason"] = failure
         logger.warning(
             "sanae_mem: group ingest %s on delivered turn %s; nothing queued", failure, turn_id)
-        return result
+        return GroupDeliveryResult(reason=failure)
 
-    ctx = worker.group_delivery_context()
+    ctx = worker.scope.group_delivery_context()
     grant = ctx.grant
     if grant is None:
-        return result
-    result["ok"] = True
-    result["reason"] = ""
+        return GroupDeliveryResult(reason="group_switched_off")
     now = float(delivered_at or datetime.now().timestamp())
+    events: list[int] = []
+    commitments: list[int] = []
+
+    public_mood = SlotSettleOutcome("mood", "skipped")
+    if with_aftertaste and grant == impression_grant and public_turn_scope is not None:
+        aftertaste = group_candidate(
+            parsed.get("public_aftertaste"), member_text=user_text,
+            delivered_reply=assistant_text, sender_name=group_sender_name or sender_name,
+        )
+        if aftertaste is not None:
+            public_mood = worker.inner_wiring.state_hub.settle_public_mood(
+                public_turn_scope,
+                PublicMoodUpdate(turn_id, receipt_time, aftertaste.mood, aftertaste.tension),
+            )
+            if public_mood.status in {"applied", "skipped"}:
+                PublicAftertaste(worker.sqlite).store(
+                    public_turn_scope.profile_key, grant, turn_id=turn_id, delivered_at=receipt_time,
+                    delivery_ref=delivery_ref, candidate=aftertaste,
+                )
 
     for item in parsed.get("events") or []:
         if not isinstance(item, Mapping):
@@ -664,27 +663,21 @@ def apply_group_delivery(
             continue
         paraphrase_ref = _valid_paraphrase_ref(
             grant, item.get("paraphrase_ref"), delivery_ref=delivery_ref)
-        event_id = worker.write_group_delivery_event(
+        event_id = write_group_delivery_event(
             grant, quote=quote, summary=summary,
             delivered_at=delivered_at, delivery_ref=delivery_ref,
-            paraphrase_ref=paraphrase_ref)
+            paraphrase_ref=paraphrase_ref,
+            session_id=ctx.session_id, data_dir=worker.scope.data_dir, sqlite=worker.sqlite,
+            write_quote=worker.ingest.write_event,
+            promote_summary=lambda event_id, text, keywords, vector, now: (
+                worker.event_maintenance.promote_distilled_event(
+                    event_id, text, keywords, vector, now, record_distilled_at=False,
+                )
+            ),
+            upsert_vector=worker.storage.upsert_vector,
+        )
         if event_id is not None:
-            result["events"].append(event_id)
-
-    candidate = parsed.get("impression")
-    if isinstance(candidate, Mapping) and impression.target is not None:
-        current = worker.group_delivery_context().grant
-        target_now = worker.inner_wiring.group_impression_target(current) if current is not None else None
-        if target_now is not None and target_now == impression.target:
-            if apply_impression(
-                    impression.target, impression.base, dict(candidate), turn_id=turn_id,
-                    now=now, user=user_text, assistant=assistant_text,
-                    source_context=source_json(_processing_source(
-                        current, delivery_ref=delivery_ref)),
-                    user_authored=True):
-                result["impression"] = str(candidate.get("text") or "")
-        else:
-            logger.warning("sanae_mem: group impression dropped (grant or target changed)")
+            events.append(event_id)
 
     for item in parsed.get("new_commitments") or []:
         if not isinstance(item, Mapping):
@@ -695,29 +688,61 @@ def apply_group_delivery(
             logger.warning(
                 "sanae_mem: group promise rejected (not stated in the delivered reply)")
             continue
-        grant = worker.group_delivery_context().grant
+        grant = worker.scope.group_delivery_context().grant
         if grant is None:
             break
-        commitment_id = worker.record_commitment(
+        commitment_id = worker.commitments.record_commitment(
             grant.write_owner, text, source_quote=quote, turn_id=turn_id,
             now=now, masked_text=str(item.get("masked_text") or ""),
             source_context=source_json(_processing_source(
                 grant, delivery_ref=delivery_ref)),
         )
         if commitment_id is not None:
-            result["commitments"].append(int(commitment_id))
+            commitments.append(int(commitment_id))
 
+    updates: tuple[int, ...] = ()
+    failure = ""
     if parsed.get("commitment_updates"):
-        ctx = worker.group_delivery_context()
+        ctx = worker.scope.group_delivery_context()
         grant = ctx.grant
         if grant is None:
-            result["ok"] = False
-            result["reason"] = "group_switched_off"
-            return result
-        _apply_updates(
-            worker, grant, parsed.get("commitment_updates"), pending=pending,
-            user_text=user_text, assistant_text=assistant_text,
-            transcript=tuple(transcript or ()),
-            turn_id=turn_id, delivery_ref=delivery_ref, result=result,
-            session_id=ctx.session_id)
-    return result
+            failure = "group_switched_off"
+        else:
+            updates, failure = _apply_updates(
+                worker, grant, parsed.get("commitment_updates"), pending=pending,
+                user_text=user_text, assistant_text=assistant_text, transcript=transcript,
+                turn_id=turn_id, delivery_ref=delivery_ref,
+            )
+
+    candidate = parsed.get("impression")
+    outcome = SlotSettleOutcome("impression", "noop")
+    if candidate is not None and impression.target is not None:
+        ctx = worker.scope.group_delivery_context()
+        grant = ctx.grant
+        if not isinstance(candidate, Mapping):
+            outcome = SlotSettleOutcome("impression", "rejected", error_code="invalid_impression")
+        elif (
+            grant is None
+            or grant.conversation_key != impression_grant.conversation_key
+            or grant.source.get("ref", "") != impression_grant.source.get("ref", "")
+            or member_impression_read_owners(grant) != member_impression_read_owners(impression_grant)
+            or worker.inner_wiring.group_impression_target(grant) != impression.target
+        ):
+            logger.warning("sanae_mem: group impression dropped (grant or target changed)")
+            outcome = SlotSettleOutcome("impression", "rejected", error_code="group_impression_grant_changed")
+        else:
+            outcome = worker.inner_wiring.settle_group_impression(
+                target=impression.target,
+                base=impression.base,
+                candidate=candidate,
+                turn_id=turn_id,
+                now=now,
+                user_text=user_text,
+                assistant_text=assistant_text,
+                source_context=source_json(_processing_source(grant, delivery_ref=delivery_ref)),
+                session_id=ctx.session_id,
+            )
+    return GroupDeliveryResult(
+        reason=failure, events=tuple(events), commitments=tuple(commitments), updates=updates,
+        impression=outcome, public_mood=public_mood,
+    )

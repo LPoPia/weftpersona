@@ -1,0 +1,26 @@
+diff --git a/gateway/session_ingress.py b/gateway/session_ingress.py
+index 13f0329fd..0e6bf065d 100644
+--- a/gateway/session_ingress.py
++++ b/gateway/session_ingress.py
+@@ -378,6 +378,7 @@ async def execute_admission(authority, ref, row):
+ def _restore_ingress_batch(row, runner):
+     """Restore each admitted native payload before composing one model turn."""
+     from gateway.platforms.base import merge_pending_message_event
++    from gateway.session import resolved_scene_chat_type
+ 
+     payloads = [row['payload'], *row.get('ingress_batch_payloads', ())]
+     events = [restore_native(payload, runner) for payload in payloads]
+@@ -428,10 +429,13 @@ def _restore_ingress_batch(row, runner):
+     head.batch_member_contexts = tuple(members)
+     # The reply and delivery ledger belong to the most recent accepted message.
+     tail = events[-1]
++    head.source = tail.source
+     head.message_id = tail.message_id
+     head.ledger_message_id = tail.message_id
+     head.reply_anchor_override = tail.reply_anchor_override
+     head.timestamp = tail.timestamp
++    if resolved_scene_chat_type(tail.source) in {"group", "channel", "thread", "guild", "public"}:
++        head.authored_text = tail.text if tail.authored_text is None else tail.authored_text
+     return head
+ 
+ 

@@ -1,0 +1,951 @@
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index 4131f1674..6e40896ce 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -4222,6 +4222,10 @@ class BasePlatformAdapter(ABC):
+         return (getattr(event.source, "test_ingress", False) is True
+                 or strip_test_prefix(event.text)[0])
+ 
++    @staticmethod
++    def _is_gateway_acknowledgement(event: MessageEvent) -> bool:
++        return event.gateway_pause_notice or (event.get_command() is not None and not event.delivery_event._turn_id)
++
+     async def _record_delivery_obligation(
+         self, event: MessageEvent, session_key: str, text_content: str,
+         delivery_adapter: "BasePlatformAdapter", is_ephemeral_response: bool) -> Optional[str]:
+@@ -4260,7 +4264,7 @@ class BasePlatformAdapter(ABC):
+             receipt_context: dict[str, Any] = {
+                 **receipt_fields,
+                 "transcript": list(receipt_fields.get("transcript") or ()),
+-                "skip_receipt": bool(_is_machinery_turn(event)),
++                "skip_receipt": bool(_is_machinery_turn(event) or self._is_gateway_acknowledgement(event)),
+             }
+             if runtime_home is not None:
+                 receipt_context["runtime_home"] = str(runtime_home)
+@@ -4685,7 +4689,7 @@ class BasePlatformAdapter(ABC):
+             return
+         # Command acknowledgements have no completed model turn. Rewritten
+         # commands such as /retry still publish a receipt for the turn they ran.
+-        if event.get_command() and not getattr(event.delivery_event, "_turn_id", ""):
++        if self._is_gateway_acknowledgement(event):
+             return
+         try:
+             from hermes_host_contracts import DeliveryReceipt, emit_delivery_receipt
+diff --git a/gateway/platforms/event.py b/gateway/platforms/event.py
+index 5900f20b9..c9f7ee94a 100644
+--- a/gateway/platforms/event.py
++++ b/gateway/platforms/event.py
+@@ -201,6 +201,7 @@ class MessageEvent:
+ 
+     # Process-local admission receipt, never routing metadata or execution acknowledgement.
+     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
++    gateway_pause_notice: bool = field(default=False, init=False, repr=False, compare=False)
+     # Set when ``admit_internal_event`` hands its producer a receipt before any drain began. The
+     # producer will not retry, so a restart drain runs this event instead of refusing it at the
+     # drain gate or discarding it as a queued follow-up (#138123).
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index d69d72ebc..6a9e7e46f 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -478,7 +478,7 @@ class SessionAuthority:
+             if sid in self.sessions:
+                 self._schedule(SessionRef(self.profile_id, sid))
+ 
+-    def _pause(self, ref, reason):
++    def _pause(self, ref, reason, admission_ids=()):
+         """The FIFO stopped without claiming its head. Committed rows stay queued for a later
+         drain; process-local delivery/HTTP/producer waiters on this session are released,
+         with the reason instead of a reply, so an adapter loop is never parked on a turn that
+@@ -486,8 +486,13 @@ class SessionAuthority:
+         ``session_busy`` is transient (a registered worker finishes and wakes the FIFO), so only
+         the messaging delivery waiters are released for it; an API/webhook/Bot observer keeps
+         waiting for the answer instead of reporting accepted work as a conflict."""
+-        for row in list_session_admissions(self.db, session_id=ref.session_id):
+-            admission_id = row['admission_id']
++        to_release = {row['admission_id'] for row in
++                      list_session_admissions(self.db, session_id=ref.session_id)}
++        to_release.update(admission_ids)
++        self._release_paused_waiters(to_release, reason)
++
++    def _release_paused_waiters(self, admission_ids, reason):
++        for admission_id in admission_ids:
+             if reason == 'session_busy' and admission_id not in self.native_waiters:
+                 continue
+             self.native_waiters.discard(admission_id)
+@@ -656,19 +661,31 @@ class SessionAuthority:
+                        and ingress_sender_coordinates(json.loads(marker['route_source'])) == sender)
+         held = tuple(HeldSignal(str(marker['message_id']), float(marker['arrived_at']))
+                      for marker in active_held)
+-        decision = decide_inbound_hold(InboundHoldRequest(
+-            session_id=ref.session_id, route_source=source, arrived_at=timestamp,
+-            message_id=str(envelope['event'].get('message_id') or row['request_id']),
+-            held_messages=held, responding=ref.session_id in self.executing,
+-            live_personal_async_work=profile_has_live_inbound_work(Path(self.db.db_path).resolve().parent)))
+-        resolve_ingress_policy(
+-            self.db,
+-            hold_id=hold_id,
+-            held_until=decision.held_until,
+-            now=now,
+-            held_messages=[(signal.message_id, signal.arrived_at) for signal in held],
+-            release_existing=bool(decision.release_existing),
+-        )
++        try:
++            decision = decide_inbound_hold(InboundHoldRequest(
++                session_id=ref.session_id, route_source=source, arrived_at=timestamp,
++                message_id=str(envelope['event'].get('message_id') or row['request_id']),
++                held_messages=held, responding=ref.session_id in self.executing,
++                live_personal_async_work=profile_has_live_inbound_work(Path(self.db.db_path).resolve().parent)))
++            resolve_ingress_policy(
++                self.db,
++                hold_id=hold_id,
++                held_until=decision.held_until,
++                now=now,
++                held_messages=[(signal.message_id, signal.arrived_at) for signal in held],
++                release_existing=bool(decision.release_existing),
++            )
++        except (OSError, sqlite3.DatabaseError, ValueError, RuntimeError, TypeError) as exc:
++            import logging
++            logging.getLogger(__name__).warning(
++                'Inbound hold policy resolution failed for session %s: %s',
++                ref.session_id, exc, exc_info=True,
++            )
++            # Admission is already durable. Preserve the policy_pending barrier and make every
++            # current delivery observer receive the standard safe pause response.
++            self._pause(ref, 'ingress_policy_error', [row['admission_id']])
++            from gateway.session_ingress_hold import IngressPolicyError
++            raise IngressPolicyError(ref) from exc
+         if decision.held_until is not None:
+             self._schedule_ingress_wakeup(ref, float(decision.held_until))
+         return self._admitted(ref, event, row)
+@@ -1024,11 +1041,13 @@ class SessionAuthority:
+         from hermes_state_runtime import settled_ingress_batch_members
+         await asyncio.to_thread(release_admission_media, self.db, admission_id)
+         batch_members = await asyncio.to_thread(settled_ingress_batch_members, self.db, admission_id=admission_id)
+-        await self._settle_ingress_batch_waiters(batch_members)
++        await self._release_ingress_batch_waiters(batch_members)
+         # Before the successor can run: a committed captured answer reaches the chat it was
+         # owed to (a turn fenced unknown already released its delivery waiter), exactly once.
+         from gateway.session_ingress import deliver_resolved
+         await deliver_resolved(self, admission_id, owed=prepared is not None and row['owner_epoch'] == self.epoch)
++        if batch_members:
++            await self._cleanup_ingress_batch_media(batch_members)
+         self._publish_pending(ref)
+         self._schedule(ref)
+         return self._receipt(row)
+@@ -1438,7 +1457,7 @@ class SessionAuthority:
+             from gateway.session_unattended_unknown import settle_unattended_unknown
+             if await settle_unattended_unknown(self, ref):
+                 return None, 'settled_unknown'
+-            self._pause(ref, 'unknown_execution')
++            self._pause(ref, 'unknown_execution', row.get('_ingress_batch_admission_ids', []))
+             raise
+         except Exception:
+             import logging
+@@ -1519,7 +1538,7 @@ class SessionAuthority:
+                         status = await recover_failed_settlement(self, row)
+                     except RuntimeStoreError:
+                         # Ownership moved; this owner may only release its process-local observers.
+-                        self._pause(ref, 'unknown_execution')
++                        self._pause(ref, 'unknown_execution', row.get('_ingress_batch_admission_ids', []))
+                         return
+                     # Discard can race the off-loop recovery stamp; its terminal decision wins.
+                     current = get_session_admission(self.db, admission_id=admission_id)
+@@ -1528,7 +1547,7 @@ class SessionAuthority:
+                         from gateway.session_ingress import retain_unsettled_delivery
+                         retain_unsettled_delivery(self, admission_id)
+                         self._publish_pending(ref)
+-                        self._pause(ref, 'unknown_execution')
++                        self._pause(ref, 'unknown_execution', row.get('_ingress_batch_admission_ids', []))
+                         return
+                     # A write can commit before reporting failure. Re-read its exact result,
+                     # then publish the terminal outcome rather than inventing uncertainty.
+@@ -1540,9 +1559,10 @@ class SessionAuthority:
+                         if captured is None:
+                             # An operator discarded uncertainty while recovery yielded. There is
+                             # no committed answer to replay; its queued successor may now run.
+-                            waiter = self.waiters.pop(admission_id, None)
+-                            if waiter is not None and not waiter.done():
+-                                waiter.set_exception(RuntimeStoreError('unknown_execution'))
++                            batch_ids = row.get('_ingress_batch_admission_ids', [])
++                            # Discard won this race. Release only this turn and its known batch
++                            # members; newer rows remain attached to their own FIFO waiters.
++                            self._release_paused_waiters([admission_id, *batch_ids], 'unknown_execution')
+                             continue
+                         settled = current
+                         response = captured['result'].get('final_response') or ''
+@@ -1567,12 +1587,15 @@ class SessionAuthority:
+                 finish_waiter_delivery(self, admission_id, settled_reply=settled is not None and bool(response))
+                 # Taken on every exit, so a turn that never settled leaves no reset for a later one.
+                 reset = self.deferred_resets.pop(live.route, None)
++            batch_ids = row.get('_ingress_batch_admission_ids', [])
+             if settled is not None:
+-                await self._settle_ingress_batch_waiters(row.get('_ingress_batch_admission_ids', []))
++                await self._release_ingress_batch_waiters(batch_ids)
+             await self._run_deferred_reset(live.route, reset)
+             from gateway.session_ingress import deliver_settled
+             await deliver_settled(self, admission_id)
+             await self._resolve_settled_waiter(admission_id, response)
++            if settled is not None and batch_ids:
++                await self._cleanup_ingress_batch_media(batch_ids)
+ 
+     @staticmethod
+     async def _run_deferred_reset(route, reset):
+@@ -1603,24 +1626,43 @@ class SessionAuthority:
+             with contextlib.suppress(TimeoutError):
+                 await asyncio.wait_for(released.wait(), _MARKER_RELEASE_WAIT_S)
+ 
+-    async def _settle_ingress_batch_waiters(self, admission_ids):
++    async def _release_ingress_batch_waiters(self, admission_ids):
+         """A batch sibling has its own durable receipt/result, but the head owns the only reply."""
++        import logging
+         from gateway.session_ingress import _held_markers, _marker_adopters, _release_turn_marker, waiter_replies
+-        from gateway.session_ingress_media import release_admission_media
++        log = logging.getLogger(__name__)
+         for admission_id in admission_ids:
+             self.native_waiters.discard(admission_id)
+             self.pending_deliveries.pop(admission_id, None)
+             waiter_replies(self).pop(admission_id, None)
+             adopter = _marker_adopters(self).pop(admission_id, None)
+             held = _held_markers(self).pop(admission_id, None)
+-            if adopter is not None:
+-                await _release_turn_marker(self, adopter)
+-            if held is not None:
+-                await _release_turn_marker(self, held)
++            for marker in (adopter, held):
++                if marker is not None:
++                    try:
++                        await _release_turn_marker(self, marker)
++                    except Exception as exc:
++                        log.warning(
++                            'Failed to release ingress batch turn marker for %s: %s',
++                            admission_id, exc, exc_info=True,
++                        )
+             waiter = self.waiters.pop(admission_id, None)
+             if waiter is not None and not waiter.done():
+                 waiter.set_result(None)
+-            await asyncio.to_thread(release_admission_media, self.db, admission_id)
++
++    async def _cleanup_ingress_batch_media(self, admission_ids):
++        """Release retained media for settled batch siblings; failures are isolated per item."""
++        import logging
++        from gateway.session_ingress_media import release_admission_media
++        log = logging.getLogger(__name__)
++        for admission_id in admission_ids:
++            try:
++                await asyncio.to_thread(release_admission_media, self.db, admission_id)
++            except Exception as exc:
++                log.warning(
++                    'Failed to release admission media for batch sibling %s: %s',
++                    admission_id, exc, exc_info=True,
++                )
+ 
+ 
+ def backfill_legacy_session_owners(db):
+diff --git a/gateway/session_ingress.py b/gateway/session_ingress.py
+index 0e6bf065d..b97653a2e 100644
+--- a/gateway/session_ingress.py
++++ b/gateway/session_ingress.py
+@@ -10,8 +10,9 @@ from gateway.platforms.event import (
+     BatchMemberAttachment, BatchMemberContext, BatchMemberQuote, MessageEvent, ProcessingOutcome,
+ )
+ from gateway.session_envelope import restore_native
++from gateway.session_ingress_hold import IngressPolicyError
+ from gateway.session_producer_lifecycle import close_producer_turn, producer_turn
+-from hermes_state_runtime import RuntimeStoreError
++from hermes_state_runtime import RuntimeStoreError, get_session_admission, list_session_admissions
+ 
+ if TYPE_CHECKING:
+     from gateway.session_authority import SessionAuthority
+@@ -50,6 +51,15 @@ async def admit_message(authority, event):
+         receipt = await authority.admit_native(event)
+         if committed is not None and not committed.done():
+             committed.set_result(None)  # the row is durable (any status): a barrier may go on
++    except IngressPolicyError as exc:
++        logger.warning(
++            'Session %s admission paused by inbound policy (%s)',
++            exc.session_ref.session_id,
++            exc.reason,
++        )
++        if committed is not None and not committed.done():
++            committed.set_result(None)
++        return pause_notice(authority, exc.session_ref, exc.reason, event=event)
+     except RuntimeStoreError as exc:
+         if exc.reason == 'stale_generation' and exc.field == 'route':
+             return None  # a later /stop or /new of the chat fenced it, as main cancels a queued row
+@@ -67,6 +77,11 @@ async def admit_message(authority, event):
+     finally:
+         messaging_admission.reset(ingress)
+     if receipt.status == 'terminal':
++        row = get_session_admission(authority.db, admission_id=receipt.admission_id)
++        if row is not None and row.get('outcome') == 'ingress_batching':
++            pending = list_session_admissions(authority.db, session_id=receipt.ref.session_id)
++            if any(item['status'] == 'unknown' for item in pending):
++                return pause_notice(authority, receipt.ref, 'unknown_execution', event=event)
+         return None
+     # Only the delivery waiter is process-local; execution reads the committed snapshot.
+     authority.native_waiters.add(receipt.admission_id)
+@@ -78,7 +93,6 @@ async def admit_message(authority, event):
+         adopters[receipt.admission_id] = event
+     # A drain already running can claim, run and settle the row before this caller resumes; one
+     # that settled it already sent (or owes) the reply itself and resolves no waiter registered now.
+-    from hermes_state_runtime import get_session_admission
+     row = get_session_admission(authority.db, admission_id=receipt.admission_id)
+     status = 'terminal' if row is None else row['status']  # None: deleted with its chat, nothing owed
+     if status in ('terminal', 'unknown'):
+@@ -87,7 +101,9 @@ async def admit_message(authority, event):
+             del authority.waiters[receipt.admission_id]
+         if adopters.get(receipt.admission_id) is event:
+             del adopters[receipt.admission_id]
+-        return None if status == 'terminal' else pause_notice(authority, receipt.ref, 'unknown_execution')
++        return None if status == 'terminal' else pause_notice(
++            authority, receipt.ref, 'unknown_execution', event=event,
++        )
+     if accepted is not None and not accepted.done():
+         accepted.set_result(None)
+     try:
+@@ -95,12 +111,14 @@ async def admit_message(authority, event):
+     except RuntimeStoreError as exc:
+         row = get_session_admission(authority.db, admission_id=receipt.admission_id)
+         if row is not None and row['status'] == 'terminal':
++            if row.get('outcome') == 'ingress_batching' and exc.reason == 'unknown_execution':
++                return pause_notice(authority, receipt.ref, exc.reason, event=event)
+             # The drain refused this head (``_refuse_head``): cancelled, not saved behind a pause.
+             return (f'⚠️ Hermes did not answer this message ({exc.reason}): the conversation it was '
+                     'queued for moved, so it was dropped. Send it again to continue.')
+         if exc.reason == 'ingress_held':
+             return None  # held ingress is durably queued; no pause/failure reply is owed
+-        return pause_notice(authority, receipt.ref, exc.reason)
++        return pause_notice(authority, receipt.ref, exc.reason, event=event)
+     finally:
+         if adopters.get(receipt.admission_id) is event:
+             del adopters[receipt.admission_id]
+@@ -208,7 +226,7 @@ async def _release_turn_marker(authority, event):
+         await authority.runner._clear_durable_active_turn(event)
+ 
+ 
+-def pause_notice(authority, ref, reason):
++def pause_notice(authority, ref, reason, *, event: MessageEvent | None = None):
+     """The committed input stays queued behind a paused FIFO (a turn lost across an owner
+     restart, or a head the preflight refused). Tell the platform user once per pause episode
+     through the ordinary reply path; later messages onto the same pause are admitted silently."""
+@@ -216,6 +234,8 @@ def pause_notice(authority, ref, reason):
+     if live.pause_notified:
+         return None
+     live.pause_notified = True
++    if event is not None:
++        event.gateway_pause_notice = True
+     if reason == 'runtime_draining':
+         # Transient: the row runs when the restarted owner drains it, so /reset would be wrong advice.
+         return '⏳ Hermes is restarting — your message is saved and will be answered when it is back.'
+@@ -231,6 +251,9 @@ def pause_notice(authority, ref, reason):
+         return ('⏸️ This conversation is paused: a previous turn did not finish when Hermes restarted, '
+                 f'and only you know whether to send it again. Your message is saved. Send {discard} to drop '
+                 'the lost turn and continue (it is not re-run), or /reset to start a fresh conversation.')
++    if reason == 'ingress_policy_error':
++        return ('⏸️ This conversation is paused because Hermes could not safely evaluate its inbound policy. '
++                'Your message is saved. Ask the operator to resolve the policy issue, or /reset to start a fresh conversation.')
+     cause = f'a queued message could not be re-authorized ({reason})'
+     return (f'⏸️ This conversation is paused: {cause}. Your message is saved but will not be answered here. '
+             'Send /reset to start a fresh conversation, or ask the operator to resume this one.')
+@@ -594,6 +617,7 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
+             # The ledgered send releases the marker off the event it sends.
+             _move_marker(event, delivery_event)
+             delivery_event._turn_marker_handoff = event._turn_marker_handoff
++            delivery_event.gateway_pause_notice = event.gateway_pause_notice
+             await deliver_response(adapter, delivery_event, session_key, response)
+         except Exception as exc:
+             if not accepted.done():
+diff --git a/gateway/session_ingress_hold.py b/gateway/session_ingress_hold.py
+index fc720d745..71c3e7414 100644
+--- a/gateway/session_ingress_hold.py
++++ b/gateway/session_ingress_hold.py
+@@ -8,6 +8,16 @@ from hermes_host_contracts import (
+     decide_inbound_hold, get_inbound_hold_policy, register_inbound_hold_policy,
+     unregister_inbound_hold_policy,
+ )
++from gateway.session_contract import SessionRef
++from hermes_state_runtime import RuntimeStoreError
++
++
++class IngressPolicyError(RuntimeStoreError):
++    """Durable native admission whose inbound policy could not be evaluated safely."""
++
++    def __init__(self, ref: SessionRef):
++        self.session_ref: SessionRef = ref
++        super().__init__('ingress_policy_error')
+ 
+ if TYPE_CHECKING:
+     from gateway.session import SessionSource
+@@ -34,6 +44,7 @@ def preview_inbound_hold(
+ 
+ __all__ = [
+     'HeldSignal', 'InboundHoldDecision', 'InboundHoldPolicy', 'InboundHoldRequest',
++    'IngressPolicyError',
+     'decide_inbound_hold', 'get_inbound_hold_policy', 'register_inbound_hold_policy',
+     'unregister_inbound_hold_policy', 'preview_inbound_hold',
+ ]
+diff --git a/tests/gateway/test_ingress_hold_resilience.py b/tests/gateway/test_ingress_hold_resilience.py
+new file mode 100644
+index 000000000..95da60096
+--- /dev/null
++++ b/tests/gateway/test_ingress_hold_resilience.py
+@@ -0,0 +1,559 @@
++"""Regression checks for inbound hold policy error isolation, batch waiter release, and group batch prompts."""
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager, contextmanager
++from datetime import UTC, datetime
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++import json
++import logging
++import os
++from pathlib import Path
++import sqlite3
++import subprocess
++import sys
++import threading
++import time
++from typing import Any
++
++from gateway.config import GatewayConfig, Platform, PlatformConfig
++from gateway.control_socket import GatewayControlServer
++from gateway.platform_registry import PlatformEntry, platform_registry
++from gateway.platforms.base import BasePlatformAdapter, SendResult
++from gateway.platforms.event import MessageEvent, MessageType
++from gateway.run import GatewayRunner
++from gateway.run_runtime import initialize_gateway_runtime
++from gateway.runtime_ownership import process_ownership
++from gateway.session_authorities import active_authority
++from gateway.session_ingress_burst import dispatch_busy_burst
++from hermes_constants import get_hermes_home
++from hermes_host_contracts import (
++    InboundHoldDecision,
++    register_inbound_hold_policy,
++    unregister_inbound_hold_policy,
++)
++from hermes_state_runtime import active_ingress_hold, list_ingress_holds, list_session_admissions
++from tests.waiting import async_wait_until
++
++
++class _LoopbackOpenAIHandler(BaseHTTPRequestHandler):
++    def log_message(self, format: str, *args: object) -> None:
++        pass
++
++    def do_POST(self) -> None:
++        length = int(self.headers.get("Content-Length", "0"))
++        body = json.loads(self.rfile.read(length))
++        self.server.requests.append(body)  # type: ignore[attr-defined]
++        choice: dict[str, Any] = {
++            "index": 0,
++            "message": {"role": "assistant", "content": "batch reply"},
++            "finish_reason": "stop",
++        }
++        frame: dict[str, Any] = {
++            "id": "loopback-1",
++            "model": body.get("model"),
++            "choices": [choice],
++            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
++        }
++        if body.get("stream"):
++            choice["delta"] = choice.pop("message")
++            payload = ("data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n").encode("utf-8")
++            content_type = "text/event-stream"
++        else:
++            payload = json.dumps(frame).encode("utf-8")
++            content_type = "application/json"
++        try:
++            self.send_response(200)
++            self.send_header("Content-Type", content_type)
++            self.send_header("Content-Length", str(len(payload)))
++            self.end_headers()
++            self.wfile.write(payload)
++        except (BrokenPipeError, ConnectionResetError):
++            pass
++
++
++class _StubGatewayAdapter(BasePlatformAdapter):
++    def __init__(self, platform: Platform, *, send_hook=None) -> None:
++        super().__init__(PlatformConfig(enabled=True, token="loopback-token"), platform)
++        self.sent: list[tuple[str, str]] = []
++        self.send_hook = send_hook
++
++    async def connect(self, *, is_reconnect: bool = False) -> bool:
++        return True
++
++    async def disconnect(self) -> None:
++        pass
++
++    async def get_chat_info(self, chat_id: str) -> dict[str, object]:
++        return {"name": chat_id}
++
++    async def send(self, chat_id: str, content: str, reply_to=None, metadata=None):
++        if self.send_hook is not None:
++            self.send_hook(chat_id, content, metadata)
++        self.sent.append((chat_id, content))
++        return SendResult(success=True, message_id="out-1")
++
++
++class WarningRecorder(logging.Handler):
++    def __init__(self) -> None:
++        super().__init__(logging.WARNING)
++        self.records: list[logging.LogRecord] = []
++
++    def emit(self, record: logging.LogRecord) -> None:
++        self.format(record)
++        self.records.append(record)
++
++
++@contextmanager
++def capture_warnings():
++    recorder = WarningRecorder()
++    root = logging.getLogger()
++    previous_level = root.level
++    if root.level > logging.WARNING or root.level == logging.NOTSET:
++        root.setLevel(logging.WARNING)
++    root.addHandler(recorder)
++    try:
++        yield recorder.records
++    finally:
++        root.removeHandler(recorder)
++        root.setLevel(previous_level)
++
++
++@asynccontextmanager
++async def _running_gateway(work_dir: Path, *, send_hook=None):
++    server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackOpenAIHandler)
++    server.requests = []  # type: ignore[attr-defined]
++    thread = threading.Thread(target=server.serve_forever, daemon=True)
++    thread.start()
++
++    url = f"http://127.0.0.1:{server.server_port}/v1"
++    home = get_hermes_home()
++    assert home.resolve() == (work_dir / "hermes-home").resolve()
++    home.mkdir(parents=True, exist_ok=True)
++    (home / "config.yaml").write_text(
++        json.dumps(
++            {
++                "gateway": {"multiplex_profiles": False, "group_sessions_per_user": False},
++                "model": {"provider": "custom", "default": "local-wire-model", "base_url": url},
++                "streaming": {"enabled": False},
++                "auxiliary": {"title_generation": {"enabled": False}},
++            }
++        ),
++        encoding="utf-8",
++    )
++    env_keys = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "GATEWAY_ALLOW_ALL_USERS")
++    saved_env = {key: os.environ.get(key) for key in env_keys}
++    os.environ["OPENAI_API_KEY"] = "loopback-only"
++    os.environ["OPENAI_BASE_URL"] = url
++    os.environ["GATEWAY_ALLOW_ALL_USERS"] = "true"
++
++    adapter = _StubGatewayAdapter(Platform.DISCORD, send_hook=send_hook)
++    process_ownership.reserve([home], purpose="gateway-test")
++    config = GatewayConfig(
++        sessions_dir=work_dir / "sessions",
++        group_sessions_per_user=False,
++        platforms={Platform.DISCORD: PlatformConfig(enabled=True, token="loopback-token")},
++    )
++    runner = GatewayRunner(config)
++    await initialize_gateway_runtime(runner)
++    control_server = GatewayControlServer()
++    control_server.ticket_store = runner.session_ticket_store  # type: ignore[attr-defined]
++    assert await control_server.start()
++    runner.session_control_server = control_server  # type: ignore[attr-defined]
++
++    scope = platform_registry.current_scope_key()
++    previous_snap = platform_registry.snapshot_registration("discord", scope=scope)
++    platform_registry.register(
++        PlatformEntry(
++            name="discord",
++            label="Discord",
++            adapter_factory=lambda _cfg: adapter,
++            check_fn=lambda: True,
++            source="builtin",
++        ),
++        scope=scope,
++    )
++    current_snap = platform_registry.snapshot_registration("discord", scope=scope)
++
++    started = await runner.start()
++    assert started is True
++    authority = active_authority(runner)
++    assert authority is not None
++    try:
++        yield runner, adapter, authority, server
++    finally:
++        await runner.stop()
++        await control_server.stop()
++        platform_registry.restore_registration("discord", current_snap, previous_snap, scope=scope)
++        process_ownership.release(home)
++        for key, previous in saved_env.items():
++            if previous is None:
++                os.environ.pop(key, None)
++            else:
++                os.environ[key] = previous
++        server.shutdown()
++        server.server_close()
++        thread.join(timeout=5)
++
++
++def _discord_event(
++    adapter: _StubGatewayAdapter,
++    *,
++    message_id: str,
++    user_id: str,
++    user_name: str,
++    text: str,
++    chat_type: str = "group",
++    group_history_shared: bool | None = True,
++    channel_context: str | None = None,
++    message_type: MessageType = MessageType.TEXT,
++) -> MessageEvent:
++    source = adapter.build_source(
++        chat_id="room-1",
++        chat_type=chat_type,
++        user_id=user_id,
++        user_name=user_name,
++        message_id=message_id,
++    )
++    source.group_history_shared = group_history_shared
++    return MessageEvent(
++        text=text,
++        source=source,
++        message_id=message_id,
++        message_type=message_type,
++        timestamp=datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC),
++        channel_context=channel_context,
++    )
++
++
++def _admission_rows(db_path: Path) -> list[tuple[str, str, str]]:
++    with sqlite3.connect(db_path) as conn:
++        return conn.execute(
++            "SELECT admission_id, target_session_id, status FROM session_admissions ORDER BY seq",
++        ).fetchall()
++
++
++async def case_invalid_inbound_hold_decision(work_dir: Path) -> None:
++    async with _running_gateway(work_dir) as (runner, adapter, _authority, _server):
++        def broken_hold_policy(_request):
++            return "invalid-decision-type"
++
++        register_inbound_hold_policy(broken_hold_policy)  # type: ignore[arg-type]
++        try:
++            event = _discord_event(
++                adapter,
++                message_id="m-bad",
++                user_id="u1",
++                user_name="alice",
++                text="hello",
++                message_type=MessageType.PHOTO,
++            )
++            route = runner.session_store.get_or_create_session(event.source).session_key
++            with capture_warnings() as records:
++                await dispatch_busy_burst(adapter, event, route)
++            assert any(
++                record.levelno == logging.WARNING and "Inbound hold policy resolution failed" in record.getMessage()
++                for record in records
++            )
++            assert any(
++                record.levelno == logging.WARNING and "admission paused by inbound policy" in record.getMessage()
++                for record in records
++            )
++        finally:
++            unregister_inbound_hold_policy(broken_hold_policy)  # type: ignore[arg-type]
++
++
++async def case_release_route_ingress_holds_db_error(work_dir: Path) -> None:
++    async with _running_gateway(work_dir) as (_runner, adapter, authority, server):
++        db_path = Path(authority.db.db_path)
++        phase = {"release": False}
++
++        def hold_then_release(_request):
++            if not phase["release"]:
++                return InboundHoldDecision(held_until=time.time() + 3600.0)
++            return InboundHoldDecision(held_until=None, release_existing=True)
++
++        register_inbound_hold_policy(hold_then_release)
++        try:
++            e1 = _discord_event(adapter, message_id="m1", user_id="u1", user_name="alice", text="wait-1")
++            e2 = _discord_event(adapter, message_id="m2", user_id="u2", user_name="bob", text="wait-2")
++            await adapter.handle_message(e1)
++            await async_wait_until(lambda: len(_admission_rows(db_path)) == 1, timeout=5, what="m1 admitted")
++            await adapter.handle_message(e2)
++            await async_wait_until(lambda: len(_admission_rows(db_path)) == 2, timeout=5, what="m2 admitted")
++
++            rows = _admission_rows(db_path)
++            session_id = rows[0][1]
++            second_admission_id = rows[1][0]
++
++            # Switch policy to release_existing=True, revert m2's hold row back to policy_pending=1
++            # (crash right after durable admission), and fail release_route_ingress_holds via SQLite trigger.
++            phase["release"] = True
++            with sqlite3.connect(db_path) as conn:
++                conn.execute(
++                    """UPDATE session_ingress_holds
++                       SET policy_pending=1, released_at=NULL, release_group_id=NULL
++                       WHERE admission_id=?""",
++                    (second_admission_id,),
++                )
++                conn.execute(
++                    """CREATE TRIGGER fail_release_group
++                       BEFORE UPDATE ON session_ingress_holds
++                       WHEN NEW.release_group_id IS NOT NULL
++                       BEGIN
++                           SELECT RAISE(ABORT, 'simulated_release_route_failure');
++                       END"""
++                )
++
++            with capture_warnings() as records:
++                authority.wake_after_worker(session_id)
++                await async_wait_until(
++                    lambda: any(
++                        "Session" in r.getMessage() and "paused: ingress_policy_error" in r.getMessage()
++                        for r in records
++                    ),
++                    timeout=5,
++                    what="drain pauses on ingress_policy_error",
++                )
++                drain_task = authority.sessions[session_id].task
++                if drain_task is not None:
++                    await asyncio.wait_for(drain_task, timeout=5)
++
++            assert not authority.waiters, "waiters must be released rather than hanging when _claim_next pauses"
++            assert any(
++                record.levelno == logging.WARNING and "Inbound hold policy resolution failed" in record.getMessage()
++                for record in records
++            )
++            assert any(
++                record.levelno == logging.WARNING and "paused: ingress_policy_error" in record.getMessage()
++                for record in records
++            )
++            mid_holds = list_ingress_holds(authority.db, session_id=session_id)
++            assert any(h["policy_pending"] == 0 and h["released_at"] is None for h in mid_holds)
++            assert any(h["policy_pending"] == 1 and h["released_at"] is None for h in mid_holds)
++
++            with sqlite3.connect(db_path) as conn:
++                conn.execute("DROP TRIGGER fail_release_group")
++            authority.wake_after_worker(session_id)
++            await async_wait_until(
++                lambda: any(msg == "batch reply" for _cid, msg in adapter.sent),
++                timeout=10,
++                what="recovered batch reply delivered after clearing release trigger",
++            )
++            drain_after = authority.sessions[session_id].task
++            if drain_after is not None:
++                await asyncio.wait_for(drain_after, timeout=5)
++            assert active_ingress_hold(authority.db, session_id=session_id, now=time.time()) is None
++            settled_holds = list_ingress_holds(authority.db, session_id=session_id)
++            assert len(settled_holds) == 2 and all(h["released_at"] is not None for h in settled_holds)
++            assert any(
++                "wait-1" in str(m.get("content", "")) and "wait-2" in str(m.get("content", ""))
++                for req in server.requests  # type: ignore[attr-defined]
++                for m in req.get("messages", [])
++            )
++        finally:
++            unregister_inbound_hold_policy(hold_then_release)
++
++
++async def case_batch_sibling_media_cleanup(work_dir: Path) -> None:
++    observed: dict[str, object] = {}
++    authority_ref: dict[str, Any] = {}
++
++    def on_send(_chat_id, content, _metadata):
++        if content != "batch reply":
++            return
++        authority = authority_ref["authority"]
++        observed["sent_content"] = content
++        session_id = str(observed["session_id"])
++        sibling_ids = list(observed["sibling_ids"])  # type: ignore[arg-type]
++        rows = list_session_admissions(authority.db, session_id=session_id, pending_only=False)
++        assert all(authority.waiters.get(sid) is None for sid in sibling_ids), "sibling waiters must already be released"
++        observed["waiters_released_before_send"] = True
++        # Corrupt only the first sibling's row in SQLite before _cleanup_ingress_batch_media runs,
++        # and mark the second sibling as having api_turn_v1.history so compaction proves it still runs.
++        with sqlite3.connect(Path(authority.db.db_path)) as conn:
++            conn.execute(
++                "UPDATE session_admissions SET payload_json='{' WHERE admission_id=?",
++                (sibling_ids[0],),
++            )
++            second_row = next(r for r in rows if r["admission_id"] == sibling_ids[1])
++            second_payload = dict(second_row["payload"])
++            second_payload["api_turn_v1"] = {"history": [{"role": "user", "content": "stale"}]}
++            conn.execute(
++                "UPDATE session_admissions SET principal_id='api', payload_json=? WHERE admission_id=?",
++                (json.dumps(second_payload), sibling_ids[1]),
++            )
++
++    async with _running_gateway(work_dir, send_hook=on_send) as (_runner, adapter, authority, _server):
++        authority_ref["authority"] = authority
++        db_path = Path(authority.db.db_path)
++
++        def batch_three_messages(request):
++            if request.message_id in {"m1", "m2"}:
++                return InboundHoldDecision(held_until=time.time() + 60.0)
++            return InboundHoldDecision(held_until=None, release_existing=True)
++
++        register_inbound_hold_policy(batch_three_messages)
++        try:
++            e1 = _discord_event(adapter, message_id="m1", user_id="u1", user_name="alice", text="one")
++            e2 = _discord_event(adapter, message_id="m2", user_id="u2", user_name="bob", text="two")
++            e3 = _discord_event(adapter, message_id="m3", user_id="u3", user_name="carol", text="three")
++
++            await adapter.handle_message(e1)
++            await async_wait_until(lambda: len(_admission_rows(db_path)) == 1, timeout=5, what="m1 admitted")
++            session_id = _admission_rows(db_path)[0][1]
++            observed["session_id"] = session_id
++
++            await adapter.handle_message(e2)
++            await async_wait_until(lambda: len(_admission_rows(db_path)) == 2, timeout=5, what="m2 admitted")
++
++            await adapter.handle_message(e3)
++            await async_wait_until(lambda: len(_admission_rows(db_path)) == 3, timeout=5, what="m3 admitted")
++            all_rows = list_session_admissions(authority.db, session_id=session_id, pending_only=False)
++            observed["sibling_ids"] = [all_rows[1]["admission_id"], all_rows[2]["admission_id"]]
++
++            with capture_warnings() as records:
++                await async_wait_until(
++                    lambda: any(msg == "batch reply" for _cid, msg in adapter.sent),
++                    timeout=10,
++                    what="head reply delivered",
++                )
++                drain_task = authority.sessions[session_id].task
++                if drain_task is not None:
++                    await asyncio.wait_for(drain_task, timeout=5)
++
++            assert observed.get("waiters_released_before_send") is True
++            assert observed.get("sent_content") == "batch reply"
++            assert ("room-1", "batch reply") in adapter.sent
++            assert any(
++                record.levelno == logging.WARNING and "Failed to release admission media for batch sibling" in record.getMessage()
++                for record in records
++            )
++            # Sibling 2 still ran release_admission_media -> compact_settled_api_payloads after sibling 1 failed.
++            with sqlite3.connect(db_path) as conn:
++                raw_second = conn.execute(
++                    "SELECT payload_json FROM session_admissions WHERE admission_id=?",
++                    (observed["sibling_ids"][1],),  # type: ignore[index]
++                ).fetchone()[0]
++            assert json.loads(raw_second).get("api_turn_v1", {}).get("history") is None
++        finally:
++            unregister_inbound_hold_policy(batch_three_messages)
++
++
++async def case_group_batch_turn(work_dir: Path) -> None:
++    async with _running_gateway(work_dir) as (_runner, adapter, authority, server):
++        db_path = Path(authority.db.db_path)
++
++        def batch_two_group_messages(request):
++            if request.message_id == "g1":
++                return InboundHoldDecision(held_until=time.time() + 60.0)
++            return InboundHoldDecision(held_until=None, release_existing=True)
++
++        register_inbound_hold_policy(batch_two_group_messages)
++        try:
++            e1 = _discord_event(
++                adapter,
++                message_id="g1",
++                user_id="alice-id",
++                user_name="alice",
++                text="first from alice",
++                channel_context="Recent channel history:\n- older chatter",
++            )
++            e2 = _discord_event(
++                adapter,
++                message_id="g2",
++                user_id="bob-id",
++                user_name="bob",
++                text="second from bob",
++            )
++            await adapter.handle_message(e1)
++            await async_wait_until(lambda: len(_admission_rows(db_path)) == 1, timeout=5, what="g1 admitted")
++            await adapter.handle_message(e2)
++            await async_wait_until(
++                lambda: any(msg == "batch reply" for _cid, msg in adapter.sent),
++                timeout=10,
++                what="batch reply sent",
++            )
++
++            matching_requests = [
++                req for req in server.requests  # type: ignore[attr-defined]
++                if any("first from alice" in str(m.get("content", "")) for m in req.get("messages", []))
++            ]
++            assert len(matching_requests) == 1
++            user_messages = [
++                str(m.get("content", ""))
++                for m in matching_requests[0]["messages"]
++                if m.get("role") == "user"
++            ]
++            prompt = "\n".join(user_messages)
++            assert "Recent channel history:\n- older chatter" in prompt
++            assert "[New message]\n[Message 1]\nfirst from alice" in prompt
++            assert "[Message 1 from" in prompt
++            assert "[Message 2 from" in prompt
++            assert "[discord:bob-id]" not in prompt
++            assert "[bob]" not in prompt
++        finally:
++            unregister_inbound_hold_policy(batch_two_group_messages)
++
++
++_REPO_ROOT = Path(__file__).resolve().parents[2]
++
++
++def run_isolated_case(case_name: str, work_dir: Path) -> None:
++    cases = {
++        "invalid_inbound_hold_decision": case_invalid_inbound_hold_decision,
++        "release_route_ingress_holds_db_error": case_release_route_ingress_holds_db_error,
++        "batch_sibling_media_cleanup": case_batch_sibling_media_cleanup,
++        "group_batch_turn": case_group_batch_turn,
++    }
++    asyncio.run(cases[case_name](work_dir))
++
++
++def invoke_isolated_case(case_name: str, work_dir: Path) -> None:
++    home = work_dir / "hermes-home"
++    home.mkdir(parents=True, exist_ok=True)
++    env = dict(os.environ)
++    env["HERMES_HOME"] = str(home)
++    env["HERMES_TEST_ISOLATION"] = str(home)
++    existing_pp = env.get("PYTHONPATH", "")
++    repo_str = str(_REPO_ROOT)
++    env["PYTHONPATH"] = f"{repo_str}{os.pathsep}{existing_pp}" if existing_pp else repo_str
++    code = (
++        "import sys; "
++        "from pathlib import Path; "
++        "from tests.gateway.test_ingress_hold_resilience import run_isolated_case; "
++        "run_isolated_case(sys.argv[1], Path(sys.argv[2]))"
++    )
++    proc = subprocess.run(
++        [sys.executable, "-c", code, case_name, str(work_dir)],
++        cwd=repo_str,
++        env=env,
++        capture_output=True,
++        text=True,
++        timeout=60,
++        check=False,
++    )
++    assert proc.returncode == 0, (
++        f"isolated child failed (rc={proc.returncode}):\n"
++        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
++    )
++
++
++def test_invalid_inbound_hold_decision_logs_warning_and_pauses_admission(tmp_path: Path) -> None:
++    invoke_isolated_case("invalid_inbound_hold_decision", tmp_path)
++
++
++def test_release_route_ingress_holds_db_error_in_claim_pauses_drain_without_hanging_waiter(
++    tmp_path: Path,
++) -> None:
++    invoke_isolated_case("release_route_ingress_holds_db_error", tmp_path)
++
++
++def test_batch_sibling_media_cleanup_runs_after_reply_delivery_and_isolates_errors(
++    tmp_path: Path,
++) -> None:
++    invoke_isolated_case("batch_sibling_media_cleanup", tmp_path)
++
++
++def test_group_batch_turn_preserves_channel_context_without_tail_sender_prefix(tmp_path: Path) -> None:
++    invoke_isolated_case("group_batch_turn", tmp_path)

@@ -1,0 +1,476 @@
+diff --git a/model_tools.py b/model_tools.py
+index bd10442f2..38c6d5fbc 100644
+--- a/model_tools.py
++++ b/model_tools.py
+@@ -845,6 +845,10 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
+         dispatch_kwargs["enabled_tools"] = enabled_tools if enabled_tools is not None else _last_resolved_tool_names
+     else:
+         dispatch_kwargs["user_task"] = user_task
++    if function_name == "image_generate":
++        # Background image submission keys authorization and deduplication on the
++        # host-issued call identity. Keep these out of model-controlled arguments.
++        dispatch_kwargs.update(tool_call_id=ids.tool_call_id, turn_id=ids.turn_id)
+ 
+     def _dispatch(next_args: dict[str, Any]) -> Any:
+         from hermes_host_contracts import dispatch_restricted_turn_tool
+diff --git a/tests/tools/test_generation_source_confinement.py b/tests/tools/test_generation_source_confinement.py
+index 8f07b69c8..31ddbb235 100644
+--- a/tests/tools/test_generation_source_confinement.py
++++ b/tests/tools/test_generation_source_confinement.py
+@@ -28,6 +28,51 @@ def _no_real_sandbox(monkeypatch):
+ 
+ 
+ class TestConfineSourceImages:
++    def test_authorized_reference_root_accepts_filename_and_assets_relative_path(self, tmp_path):
++        from gateway.direct_conversation import DirectConversationRoute
++        from tools.background_image import BackgroundImageGrant, validate_background_reference
++
++        assets = tmp_path / "assets"
++        assets.mkdir()
++        image = assets / "sample.png"
++        image.write_bytes(PNG)
++        route = DirectConversationRoute(
++            profile="default", platform="qqbot", sender_id="owner", sender_id_alt="",
++            chat_id="owner", scope_id="", thread_id="", session_key="test", session_id="test-session",
++        )
++        grant = BackgroundImageGrant(
++            route=route, owner="owner", kind="autonomous",
++            reference_roots=(assets,),
++        )
++
++        assert validate_background_reference(grant, str(image)) == str(image.resolve())
++        assert validate_background_reference(grant, "sample.png") == str(image.resolve())
++        assert validate_background_reference(grant, "assets/sample.png") == str(image.resolve())
++
++    @pytest.mark.parametrize("field, value, message", [
++        ("reference_image_urls", 7, "reference_image_urls must be an array"),
++        ("reference_image_urls", "one.png", "reference_image_urls must be an array"),
++        ("reference_image_urls", ["ok.png", 3], "reference_image_urls[1] must be a nonempty string"),
++        ("reference_image_urls", [None], "reference_image_urls[0] must be a nonempty string"),
++        ("reference_image_urls", ["  "], "reference_image_urls[0] must be a nonempty string"),
++        ("image_url", 7, "image_url must be a string"),
++    ])
++    def test_registry_dispatch_rejects_malformed_source_arguments(
++        self, monkeypatch, tmp_path, field, value, message,
++    ):
++        """Malformed source shapes fail at the public tool dispatcher before provider work."""
++        from tools.registry import registry
++
++        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "h"))
++        result = registry.dispatch("image_generate", {"prompt": "edit", field: value})
++
++        assert isinstance(result, str)
++        payload = json.loads(result)
++        assert "success" not in payload
++        assert "error" in payload
++        assert message in payload["error"]
++        assert not (tmp_path / "h" / "background_images.db").exists()
++
+     def test_local_backend_is_passthrough(self, monkeypatch):
+         monkeypatch.setenv("TERMINAL_ENV", "local")
+         url, refs, err = igt._confine_source_images(
+diff --git a/tools/background_image.py b/tools/background_image.py
+new file mode 100644
+index 000000000..cca3a36f1
+--- /dev/null
++++ b/tools/background_image.py
+@@ -0,0 +1,281 @@
++"""Durable, profile-scoped execution of authorized image provider work."""
++
++from __future__ import annotations
++
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import closing
++from contextvars import copy_context
++from dataclasses import dataclass
++import json
++import logging
++from pathlib import Path
++import shutil
++import sqlite3
++from threading import RLock
++import time
++from typing import Any, Callable, Literal
++from uuid import uuid4
++
++from gateway.direct_conversation import DirectConversationRoute
++from gateway.platforms.base import validate_media_delivery_path
++from hermes_constants import get_hermes_home
++from hermes_host_contracts import TurnEnvelope, current_turn_envelope
++
++logger = logging.getLogger(__name__)
++_WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="background-image")
++_PROCESS = uuid4().hex
++_lock = RLock()
++_scheduled: set[tuple[Path, str]] = set()
++_SCHEMA = """
++CREATE TABLE IF NOT EXISTS background_images (
++    id TEXT PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, route TEXT NOT NULL,
++    kind TEXT NOT NULL, quota_key TEXT NOT NULL, prompt TEXT NOT NULL, payload TEXT NOT NULL,
++    status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, worker TEXT NOT NULL DEFAULT '',
++    path TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT ''
++)
++"""
++ImageSource = Literal["requested", "autonomous"]
++
++
++@dataclass(frozen=True)
++class BackgroundImageGrant:
++    route: DirectConversationRoute
++    owner: str
++    kind: ImageSource
++    quota_key: str = ""
++    daily_limit: int = 0
++    reference_roots: tuple[Path, ...] = ()
++
++
++@dataclass(frozen=True)
++class ImageWork:
++    prompt: str
++    aspect_ratio: str
++    upscale: bool | None
++    image_url: str | None
++    reference_image_urls: tuple[str, ...]
++    controls: dict[str, Any]
++
++
++@dataclass(frozen=True)
++class BackgroundImageTask:
++    id: str
++    owner: str
++    route: DirectConversationRoute
++    kind: ImageSource
++    prompt: str
++    status: str
++    created: float
++    updated: float
++    path: str
++    error: str
++
++
++ImagePolicy = Callable[[TurnEnvelope], BackgroundImageGrant | None]
++_policies: dict[Path, ImagePolicy] = {}
++
++
++def register_background_image_policy(home: Path, policy: ImagePolicy) -> Callable[[], None]:
++    home = home.resolve()
++    with _lock:
++        _policies[home] = policy
++    resume_background_images(home)
++
++    def unregister() -> None:
++        with _lock:
++            if _policies.get(home) is policy:
++                del _policies[home]
++
++    return unregister
++
++
++def active_background_image_grant() -> BackgroundImageGrant | None:
++    envelope = current_turn_envelope()
++    if envelope.is_delegated_child or envelope.is_test_isolated:
++        return None
++    with _lock:
++        policy = _policies.get(get_hermes_home().resolve())
++    return policy(envelope) if policy is not None else None
++
++
++def _connection(home: Path) -> sqlite3.Connection:
++    db = sqlite3.connect(home / "background_images.db", timeout=5)
++    db.row_factory = sqlite3.Row
++    db.execute(_SCHEMA)
++    return db
++
++
++def image_artifact_root(home: Path) -> Path:
++    """Keep promised images deliverable after the top-level image cache sweep."""
++    return home / "cache" / "images" / "background-images"
++
++
++def _task(row: sqlite3.Row) -> BackgroundImageTask:
++    return BackgroundImageTask(
++        row["id"], row["owner"], DirectConversationRoute(**json.loads(row["route"])),
++        row["kind"], row["prompt"], row["status"], row["created"], row["updated"], row["path"], row["error"],
++    )
++
++
++def list_background_images(home: Path, *, owner: str = "") -> tuple[BackgroundImageTask, ...]:
++    if not (home / "background_images.db").exists():
++        return ()
++    query = "SELECT * FROM background_images WHERE status IN ('queued','running','ready','failed','unknown')"
++    params = (owner,) if owner else ()
++    if params:
++        query += " AND owner=?"
++    with closing(_connection(home)) as db:
++        return tuple(_task(row) for row in db.execute(query + " ORDER BY created", params))
++
++
++def has_active_background_images(home: Path) -> bool:
++    if not (home / "background_images.db").exists():
++        return False
++    with closing(_connection(home)) as db:
++        return db.execute("SELECT 1 FROM background_images WHERE status IN ('queued','running') LIMIT 1").fetchone() is not None
++
++
++def settle_background_image(
++    home: Path, task: BackgroundImageTask, *,
++    status: Literal["delivered", "retained", "reported", "unknown", "delivery_failed"],
++    error: str | None = None,
++) -> bool:
++    with closing(_connection(home)) as db, db:
++        return db.execute(
++            "UPDATE background_images SET status=?,updated=?,error=COALESCE(?,error) "
++            "WHERE id=? AND owner=? AND status=? AND updated=?",
++            (status, time.time(), error, task.id, task.owner, task.status, task.updated),
++        ).rowcount == 1
++
++
++def _start_worker(home: Path, task_id: str) -> None:
++    key = home, task_id
++    with _lock:
++        if key in _scheduled:
++            return
++        _scheduled.add(key)
++    _WORKERS.submit(copy_context().run, _produce, home, task_id)
++
++
++def resume_background_images(home: Path) -> None:
++    if not (home / "background_images.db").exists():
++        return
++    with closing(_connection(home)) as db, db:
++        db.execute(
++            "UPDATE background_images SET status='unknown',updated=?,error='generation_interrupted' "
++            "WHERE status='running' AND worker<>?",
++            (time.time(), _PROCESS),
++        )
++        ids = [row[0] for row in db.execute("SELECT id FROM background_images WHERE status='queued'")]
++    for task_id in ids:
++        _start_worker(home, task_id)
++
++
++def submit_background_image(grant: BackgroundImageGrant, work: ImageWork, *, call_id: str, turn_id: str) -> str:
++    from dataclasses import asdict
++
++    if not grant.owner or not call_id or not turn_id:
++        raise PermissionError("An authenticated image call is required")
++    if grant.daily_limit and not grant.quota_key:
++        raise ValueError("An image quota requires a date key")
++    home = get_hermes_home().resolve()
++    key = json.dumps([grant.owner, grant.route.session_key, turn_id, call_id])
++    identifier, now = uuid4().hex, time.time()
++    with closing(_connection(home)) as db, db:
++        db.execute("BEGIN IMMEDIATE")
++        found = db.execute("SELECT id FROM background_images WHERE request_key=?", (key,)).fetchone()
++        if found is not None:
++            return json.dumps({"success": True, "status": "accepted", "task_id": found["id"]})
++        if grant.daily_limit and db.execute(
++            "SELECT COUNT(*) FROM background_images WHERE owner=? AND quota_key=?",
++            (grant.owner, grant.quota_key),
++        ).fetchone()[0] >= grant.daily_limit:
++            return json.dumps({"error": "image quota reached", "status": "quota_reached"})
++        db.execute(
++            "INSERT INTO background_images(id,request_key,owner,route,kind,quota_key,prompt,payload,status,created,updated) "
++            "VALUES (?,?,?,?,?,?,?,?,'queued',?,?)",
++            (identifier, key, grant.owner, json.dumps(asdict(grant.route)), grant.kind, grant.quota_key,
++             work.prompt, json.dumps(asdict(work), ensure_ascii=False), now, now),
++        )
++    _start_worker(home, identifier)
++    return json.dumps({"success": True, "status": "accepted", "task_id": identifier})
++
++
++def validate_background_reference(grant: BackgroundImageGrant, reference: object) -> str:
++    if not isinstance(reference, str) or not reference:
++        raise ValueError("Image references must be a nonempty URL or permitted image file")
++    if reference.startswith(("http://", "https://", "data:image/")):
++        return reference
++    path = Path(reference.removeprefix("file://")).expanduser()
++    for root in grant.reference_roots:
++        resolved_root = root.resolve()
++        candidates = [resolved_root / path]
++        if resolved_root.name == "assets" and path.parts[:1] == ("assets",):
++            candidates.append(resolved_root.joinpath(*path.parts[1:]))
++        for candidate in candidates:
++            resolved = candidate.resolve()
++            if resolved.is_relative_to(resolved_root) and resolved.is_file():
++                verified = validate_media_delivery_path(str(resolved), session_key=grant.route.session_key)
++                if verified:
++                    return verified
++    raise ValueError("Image reference is outside the authorized image directories")
++
++
++def _artifact(home: Path, task_id: str, result: dict[str, Any]) -> str:
++    source = result.get("host_image") or result.get("image")
++    if not isinstance(source, str) or not result.get("success"):
++        raise ValueError("image_provider_failed")
++    verified = validate_media_delivery_path(source)
++    if not verified:
++        raise ValueError("image_artifact_unavailable")
++    original = Path(verified)
++    root = image_artifact_root(home)
++    root.mkdir(parents=True, exist_ok=True)
++    if not root.resolve().is_relative_to(home) or original.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
++        raise ValueError("image_artifact_unverified")
++    final = root / (task_id + original.suffix)
++    pending = final.with_suffix(original.suffix + ".pending")
++    shutil.copyfile(original, pending)
++    pending.replace(final)
++    return str(final)
++
++
++def _produce(home: Path, task_id: str) -> None:
++    from gateway.run import _profile_runtime_scope
++    from tools.image_generation_tool import generate_image_work
++
++    try:
++        with closing(_connection(home)) as db, db:
++            row = db.execute(
++                "UPDATE background_images SET status='running',updated=?,worker=? "
++                "WHERE id=? AND status='queued' RETURNING payload",
++                (time.time(), _PROCESS, task_id),
++            ).fetchone()
++        if row is None:
++            return
++        kind, path, error = "ready", "", ""
++        detail = ""
++        try:
++            with _profile_runtime_scope(home):
++                raw = generate_image_work(ImageWork(**json.loads(row["payload"])))
++                parsed = json.loads(raw)
++                if not isinstance(parsed, dict):
++                    raise ValueError("image_provider_invalid_result")
++                detail = str(parsed.get("error") or parsed.get("message") or parsed.get("error_type") or "").strip()[:200]
++                path = _artifact(home, task_id, parsed)
++        except Exception as exc:
++            kind = "failed"
++            error = detail or str(exc)[:200] or type(exc).__name__
++            logger.warning("Background image failed (%s)", type(exc).__name__, exc_info=True)
++        try:
++            with closing(_connection(home)) as db, db:
++                db.execute(
++                    "UPDATE background_images SET status=?,path=?,error=?,updated=?,payload='' "
++                    "WHERE id=? AND status='running' AND worker=?",
++                    (kind, path, error, time.time(), task_id, _PROCESS),
++                )
++        except Exception:
++            logger.warning("Failed to persist background image status for %s", task_id, exc_info=True)
++    finally:
++        with _lock:
++            _scheduled.discard((home, task_id))
+diff --git a/tools/image_generation_tool.py b/tools/image_generation_tool.py
+index 08eb61312..8d91bf694 100644
+--- a/tools/image_generation_tool.py
++++ b/tools/image_generation_tool.py
+@@ -6,13 +6,15 @@
+ keys. Clarity upscaling is strictly per-call opt-in: default-on degraded text/CJK/faces.
+ """
+ 
++from __future__ import annotations
++
+ import json
+ import logging
+ import os
+ import datetime
+ import threading
+ import uuid
+-from typing import Any, Dict, Optional
++from typing import Any, Dict, Optional, TYPE_CHECKING
+ 
+ # Imported lazily by _load_fal_client() (~64 ms on every CLI cold start); a test-monkeypatched
+ # value short-circuits the loader.
+@@ -43,6 +45,9 @@ from tools.tool_backend_helpers import (
+     NOUS_MANAGED_PROVIDER, fal_key_is_configured, managed_nous_tools_enabled,
+     nous_tool_gateway_unavailable_message, read_selection, selection_error)
+ 
++if TYPE_CHECKING:
++    from tools.background_image import ImageWork
++
+ logger = logging.getLogger(__name__)
+ 
+ _debug = DebugSession("image_tools", env_var="IMAGE_TOOLS_DEBUG")
+@@ -814,31 +819,70 @@ def _confine_source_images(image_url, reference_image_urls, task_id, *, permitte
+     return image_url, reference_image_urls, None
+ 
+ 
++def generate_image_work(work: ImageWork, *, task_id: str | None = None) -> str:
++    """Run the configured image route for a validated request."""
++    prompt, aspect_ratio = work.prompt, work.aspect_ratio
++    sources = {
++        "image_url": work.image_url, "reference_image_urls": list(work.reference_image_urls) or None,
++        "upscale": work.upscale,
++    }
++    raw = _dispatch_to_plugin_provider(prompt, aspect_ratio, controls=work.controls or None, **sources)
++    if raw is None:
++        raw = _maybe_route_managed_model(prompt, aspect_ratio, controls=work.controls or None, **sources)
++        if raw is not None:
++            raw = _fall_back_to_fal(raw, prompt, aspect_ratio, sources)
++    if raw is None:
++        raw = image_generate_tool(prompt, aspect_ratio, **sources)
++    return _postprocess_image_generate_result(raw, task_id=task_id)
++
++
+ def _handle_image_generate(args, **kw):
++    from tools.background_image import (
++        ImageWork, active_background_image_grant, submit_background_image, validate_background_reference,
++    )
+     prompt = args.get("prompt", "")
+     if not prompt:
+         return tool_error("prompt is required for image generation")
+     aspect_ratio = args.get("aspect_ratio", DEFAULT_ASPECT_RATIO)
+     upscale = args.get("upscale")
+     task_id = kw.get("task_id")
+-    # Confinement chokepoint BEFORE any dispatch: every route receives sandbox-confined bytes.
+-    image_url, reference_image_urls, confine_error = _confine_source_images(
+-        args.get("image_url"), args.get("reference_image_urls"), task_id)
++    grant = active_background_image_grant()
++    image_url = args.get("image_url")
++    if image_url is not None and not isinstance(image_url, str):
++        return tool_error("image_url must be a string when provided")
++    if isinstance(image_url, str):
++        image_url = image_url.strip() or None
++
++    references = args.get("reference_image_urls")
++    if references is not None and not isinstance(references, list):
++        return tool_error("reference_image_urls must be an array of nonempty strings")
++    normalized_references: list[str] = []
++    for index, reference in enumerate(references or []):
++        if not isinstance(reference, str) or not reference.strip():
++            return tool_error(
++                f"reference_image_urls[{index}] must be a nonempty string"
++            )
++        normalized_references.append(reference.strip())
++    references = normalized_references
++    if grant is not None:
++        try:
++            image_url = validate_background_reference(grant, image_url) if image_url else None
++            references = [validate_background_reference(grant, ref) for ref in references]
++        except (OSError, ValueError) as exc:
++            return tool_error(str(exc))
++    # Every configured provider still uses the existing terminal/media confinement.
++    image_url, references, confine_error = _confine_source_images(image_url, references, task_id)
+     if confine_error is not None:
+         return confine_error
+-    # Order matters: explicit plugin provider, then the model-driven managed gateways (Krea /
+-    # Portal — only under the "nous"/unset selection, so BYO/direct FAL stays untouched), then FAL.
+-    sources = dict(image_url=image_url, reference_image_urls=reference_image_urls,
+-                   upscale=upscale if isinstance(upscale, bool) else None)
+-    controls = {name: args[name] for name in _CREATIVE_CONTROL_PARAMS if name in args}
+-    raw = _dispatch_to_plugin_provider(prompt, aspect_ratio, controls=controls or None, **sources)
+-    if raw is None:
+-        raw = _maybe_route_managed_model(prompt, aspect_ratio, controls=controls or None, **sources)
+-        if raw is not None:
+-            raw = _fall_back_to_fal(raw, prompt, aspect_ratio, sources)
+-    if raw is None:
+-        raw = image_generate_tool(prompt, aspect_ratio, **sources)
+-    return _postprocess_image_generate_result(raw, task_id=task_id)
++    work = ImageWork(
++        prompt, aspect_ratio, upscale if isinstance(upscale, bool) else None, image_url,
++        tuple(references or ()), {name: args[name] for name in _CREATIVE_CONTROL_PARAMS if name in args},
++    )
++    if grant is not None:
++        return submit_background_image(
++            grant, work, call_id=kw.get("tool_call_id") or "", turn_id=kw.get("turn_id") or "",
++        )
++    return generate_image_work(work, task_id=task_id)
+ 
+ 
+ def _fall_back_to_fal(raw: str, prompt: str, aspect_ratio: str, sources: dict[str, Any]) -> str:

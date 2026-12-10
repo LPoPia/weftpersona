@@ -3,26 +3,31 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum, auto
 from pathlib import Path
-from typing import Callable, Literal, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, TypeAlias, cast
 
-from ..storage.event_store import gist_provenance
-from .read_helpers import _without_known_meme_notes
+from ..storage.event_store import EventStore, gist_provenance
+from ..storage.retrieval import Retrieval
+from ..infra.event_fields import _without_known_meme_notes
 from .group_scope import GroupGrant, member_impression_owner, member_impression_read_owners
 from ..infra.host_bridge import HostConfigParseError, is_test_isolated_turn
-from ..infra.status_store import StatusMutation, StatusPayload
-from .impression_view import render_impression
-from ..storage.impression_store import read_impression
+from ..infra.status_store import StatusScope, StatusStore, StatusPayload
+from .prompt_presenter import render_impression
+from ..storage.impression_store import Impression, ImpressionRead, read_impression_snapshot
 from .memory_guard import builtin_memory_flags
-from ..infra.words import _BUSY_WORDS, _EXPLICIT_PAST_WORDS, _GAP_INJECT_MAX_CHARS, _TRIVIAL_MESSAGES
+from ..infra.textutil import _BUSY_WORDS, _EXPLICIT_PAST_WORDS, _GAP_INJECT_MAX_CHARS, _TRIVIAL_MESSAGES
 from .source_context import current_chat_scope, in_public_interaction, source_notice
-from .resident_store import ENTRY_DELIMITER
+from .resident_store import ENTRY_DELIMITER, ResidentStore
 from .shared_memory import SHARED_TOPIC_LABEL, is_other_person_source
 
 from ..storage.sqlite_facade import SqliteFacade
+
+if TYPE_CHECKING:
+    from ..domains.commitments import Commitments
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +54,35 @@ class RecallResult:
 
 
 @dataclass(frozen=True)
+class ReadRecallOutcome:
+    """Pure Step-3 recall result (zero DB/status mutations performed during read)."""
+
+    context: str = ""
+    recalled_event_ids: tuple[int, ...] = ()
+    recall_via: str = ""
+    gap_continuation: bool = False
+    scheduled_attempt: bool = False
+    scheduled_ask: bool = False
+    is_group: bool = False
+
+
+@dataclass(frozen=True)
+class GroupSnapshotParts:
+    """Read-only group turn pieces for TurnStateSnapshot collection."""
+
+    recalled_events_text: str = ""
+    recalled_event_ids: tuple[int, ...] = ()
+    impression: Impression | None = None
+    pending_commitments: tuple[str, ...] = ()
+    # Write baseline: the member write owner's OWN head (0 if none), independent of which
+    # owner's row (bound account / parent group) ended up displayed.
+    impression_write_owner: str = ""
+    impression_write_head_revision: int = 0
+
+
+
+
+@dataclass(frozen=True)
 class ReadGateOptions:
     scheduled: bool
     inject_max_chars: int
@@ -58,48 +92,44 @@ class ReadGateOptions:
     partner_name: str
 
 
-class ReadGateStatus(Protocol):
-    def read(self) -> StatusPayload: ...
-    def mutate(self, change: StatusMutation) -> None: ...
-    def roll_date(self, payload: StatusPayload, today: str) -> None: ...
+class ReadGateScope(StatusScope, Protocol):
+    @property
+    def daily_profile_key(self) -> str: ...
+
+    @property
+    def owner_key(self) -> str: ...
+
+    def home_path(self) -> Path: ...
+    def shadow_enabled(self) -> bool: ...
+    def is_cron(self) -> bool: ...
+    def group_scene_active(self) -> bool: ...
+    def group_scope_grant(self) -> GroupGrant | None: ...
+    def private_chat_owner(self) -> str: ...
+    def authorized_personal_cron_owner(self, session_id: str = "") -> str: ...
+    def is_configured_private_owner(self) -> bool: ...
+    def association_read_owner(self) -> str: ...
 
 
-class ResidentCapacity(Protocol):
-    def target_enabled(self, target: str) -> bool: ...
-    def entries(self, target: str) -> list[str]: ...
-    def char_limit(self, target: str) -> int: ...
+class _RecallAssociator(Protocol):
+    def associate_current_turn(
+        self, query: str, *, purpose: str, session_id: str, max_chars: int,
+        gap_continuation: bool, hot_path: bool,
+    ) -> dict: ...
 
 
 @dataclass(frozen=True)
 class ReadGateDependencies:
-    home: Callable[[], Path]
-    data_dir: Callable[[], Path]
-    profile_key: Callable[[], str]
-    session_id: Callable[[], str]
-    shadow_enabled: Callable[[], bool]
-    is_cron: Callable[[], bool]
-    in_group_scene: Callable[[], bool]
-    group_grant: Callable[[], GroupGrant | None]
-    private_chat_owner: Callable[[], str]
-    free_think_owner: Callable[[], str]
-    is_configured_private_owner: Callable[[], bool]
-    can_write_private_events: Callable[[], bool]
-    provenance_owner: Callable[[], str]
-    read_owner_keys: Callable[[str], list[str]]
-    group_events: Callable[[str], list[ReadItem]]
-    scheduled_events: Callable[[str], list[ReadItem]]
-    reset_asked: Callable[[str | None], int]
-    mark_asked: Callable[[list[int], str, str], int]
-    reinforce_recall: Callable[[list[int], str, str], int]
-    resident_capacity: Callable[[], ResidentCapacity]
+    scope: ReadGateScope
+    events: EventStore
+    retrieval: Retrieval
+    commitments: Commitments
     curiosity_threads: Callable[[], list[str]]
-    pending_group_commitments: Callable[[], str]
-    associate: Callable[[str, RecallPurpose, str, int, bool], RecallResult]
+    association: _RecallAssociator
 
 
 class ReadGate:
         def __init__(
-            self, sqlite: SqliteFacade, status: ReadGateStatus,
+            self, sqlite: SqliteFacade, status: StatusStore,
             options: ReadGateOptions, dependencies: ReadGateDependencies,
         ) -> None:
             self._sqlite = sqlite
@@ -108,22 +138,15 @@ class ReadGate:
             self._dependencies = dependencies
             self._seen_session_ids: set[str] = set()
             self._resumed_session_ids: set[str] = set()
-            self._group_context_delivered: tuple[str, str, str] | None = None
-            self._behavior_probe_at: datetime | None = None
             self._last_good_behavior_chars = 0
 
         def reset_home(self) -> None:
             self._seen_session_ids.clear()
             self._resumed_session_ids.clear()
-            self._behavior_probe_at = None
             self._last_good_behavior_chars = 0
-            self.reset_group_delivery()
 
         def reconfigure(self, options: ReadGateOptions) -> None:
             self._options = options
-
-        def reset_group_delivery(self) -> None:
-            self._group_context_delivered = None
 
         def begin_hook_recall(self, query: str, session_id: str) -> bool:
             gap = (
@@ -137,6 +160,16 @@ class ReadGate:
             )
             self._is_fresh_session_turn(session_id)
             return gap
+
+        def _associate(
+            self, query: str, purpose: RecallPurpose, session_id: str,
+            max_chars: int, gap_continuation: bool,
+        ) -> RecallResult:
+            result = self._dependencies.association.associate_current_turn(
+                query, purpose=purpose, session_id=session_id, max_chars=max_chars,
+                gap_continuation=gap_continuation, hot_path=True,
+            )
+            return RecallResult(result["status"], result["context"], result["items"])
 
         def record_gap_delivery(self, session_id: str) -> None:
             self._resumed_session_ids.add(session_id)
@@ -176,14 +209,6 @@ class ReadGate:
                 return current - last_active > timedelta(hours=self._options.gap_threshold_hours)
             except (TypeError, ValueError):
                 return False
-
-        def record_user_active(self, now: datetime | None = None) -> None:
-            def record(status: StatusPayload) -> StatusPayload:
-                status["last_user_active_at"] = (
-                    now or datetime.now().astimezone()).isoformat()
-                return status
-
-            self._status.mutate(record)
 
         @staticmethod
         def relative_date(value: str, now: datetime | None = None) -> str:
@@ -233,9 +258,12 @@ class ReadGate:
                 if when:
                     parts.append(when)
                 return "〔%s〕" % "，".join(parts)
-            current_owner = self._dependencies.provenance_owner()
+            try:
+                current_owner = self._dependencies.scope.association_read_owner()
+            except PermissionError:
+                current_owner = self._dependencies.scope.owner_key
             fact_subject = str(item.get("fact_subject") or "")
-            read_owners = self._dependencies.read_owner_keys(current_owner) if current_owner else ()
+            read_owners = self._dependencies.events.read_owner_keys_for(current_owner) if current_owner else ()
             if is_other_person_source(source, fact_subject, current_owner, read_owners=read_owners):
                 return SHARED_TOPIC_LABEL
             attribution = {
@@ -265,8 +293,17 @@ class ReadGate:
                 return ""
             return "%s｜%s〕" % (self._PROV_PREFIX, "，".join(bits))
 
+        def scheduled_allowed_readonly(self) -> bool:
+            """Check scheduled recall quota without writing status.json or events."""
+            if not self._options.scheduled or self._dependencies.scope.group_scene_active() or in_public_interaction():
+                return False
+            today = datetime.now().astimezone().date().isoformat()
+            status = self._status.read()
+            used = int(status.get("daily_scheduled_asks", 0)) if status.get("date") == today else 0
+            return used < self._options.daily_scheduled_asks
+
         def scheduled_allowed(self) -> bool:
-            if not self._options.scheduled or self._dependencies.in_group_scene() or in_public_interaction():
+            if not self._options.scheduled or self._dependencies.scope.group_scene_active() or in_public_interaction():
                 return False
             today = datetime.now().astimezone().date().isoformat()
             self.daily_rollover(today)
@@ -284,11 +321,11 @@ class ReadGate:
             return used[0] < self._options.daily_scheduled_asks
 
         def daily_rollover(self, today: str) -> None:
-            if not self._sqlite.is_open or self._dependencies.in_group_scene() or in_public_interaction():
+            if not self._sqlite.is_open or self._dependencies.scope.group_scene_active() or in_public_interaction():
                 return
-            if is_test_isolated_turn(self._dependencies.session_id()):
+            if is_test_isolated_turn(self._dependencies.scope.session_id):
                 return
-            if not self._dependencies.can_write_private_events():
+            if self._dependencies.events.private_owner_write_clause() is None:
                 return
             prior_reset = []
 
@@ -302,9 +339,9 @@ class ReadGate:
                 return
             prior = prior_reset[0]
             if prior and prior < today:
-                self._dependencies.reset_asked(None)
+                self._dependencies.events.reset_asked_all()
             else:
-                self._dependencies.reset_asked(today)
+                self._dependencies.events.reset_asked_all(before_date=today)
             if prior != today:
                 def record_reset(status: StatusPayload) -> StatusPayload:
                     status["last_asked_reset_date"] = today
@@ -312,32 +349,29 @@ class ReadGate:
 
                 self._status.mutate(record_reset)
 
+        def _bump_scheduled(
+            self, status: StatusPayload, now: datetime, *, attempt: bool, ask: bool,
+        ) -> StatusPayload:
+            self._status.roll_date(status, now.date().isoformat())
+            if attempt:
+                status["daily_scheduled_attempts"] = int(status.get("daily_scheduled_attempts", 0)) + 1
+                status["last_scheduled_attempt_at"] = now.isoformat()
+            if ask:
+                status["daily_scheduled_asks"] = int(status.get("daily_scheduled_asks", 0)) + 1
+                status["last_scheduled_ask_at"] = now.isoformat()
+            return status
+
         def _record_scheduled_attempt(self) -> None:
             now = datetime.now().astimezone()
-
-            def record(status: StatusPayload) -> StatusPayload:
-                self._status.roll_date(status, now.date().isoformat())
-                status["daily_scheduled_attempts"] = int(
-                    status.get("daily_scheduled_attempts", 0)) + 1
-                status["last_scheduled_attempt_at"] = now.isoformat()
-                return status
-
-            self._status.mutate(record)
+            self._status.mutate(lambda status: self._bump_scheduled(status, now, attempt=True, ask=False))
 
         def record_scheduled_ask(self) -> None:
             now = datetime.now().astimezone()
-
-            def record(status: StatusPayload) -> StatusPayload:
-                self._status.roll_date(status, now.date().isoformat())
-                status["daily_scheduled_asks"] = int(status.get("daily_scheduled_asks", 0)) + 1
-                status["last_scheduled_ask_at"] = now.isoformat()
-                return status
-
-            self._status.mutate(record)
+            self._status.mutate(lambda status: self._bump_scheduled(status, now, attempt=False, ask=True))
 
         def mark_asked(self, results: list[ReadItem], via: str = "", session_id: str = "") -> None:
             assert self._sqlite.is_open
-            if self._dependencies.in_group_scene() or in_public_interaction():
+            if self._dependencies.scope.group_scene_active() or in_public_interaction():
                 return
             ids = [
                 event_id for item in results
@@ -347,9 +381,69 @@ class ReadGate:
             ]
             if not ids:
                 return
-            self._dependencies.mark_asked(ids, via, session_id or self._dependencies.session_id())
-            if via in {"chat", "explicit_past"}:
-                self._dependencies.reinforce_recall(ids, via, session_id or self._dependencies.session_id())
+            self._dependencies.events.mark_asked(ids, via, session_id or self._dependencies.scope.session_id)
+
+        @staticmethod
+        def extract_recalled_event_ids(
+            items: Sequence[ReadItem], *, exclude_shared: bool = True,
+        ) -> tuple[int, ...]:
+            ids: list[int] = []
+            for item in items:
+                if exclude_shared and item.get("attribution") == "shared_experience":
+                    continue
+                if item.get("source_table", "event") != "event":
+                    continue
+                event_id = item.get("id")
+                if type(event_id) is int and event_id > 0:
+                    ids.append(event_id)
+            return tuple(dict.fromkeys(ids))
+
+        def settle_delivered_recall(
+            self,
+            *,
+            event_ids: Sequence[int],
+            via: str,
+            session_id: str,
+            gap_continuation: bool = False,
+            scheduled_attempt: bool = False,
+            scheduled_ask: bool = False,
+        ) -> frozenset[str]:
+            """Settle recall after verified delivery and report which writes failed."""
+            if not self._sqlite.is_open:
+                return frozenset()
+            if self._dependencies.scope.group_scene_active() or in_public_interaction():
+                return frozenset()
+            failed: set[str] = set()
+            effective_session = session_id or self._dependencies.scope.session_id
+            scheduled = scheduled_attempt or scheduled_ask
+            if event_ids or scheduled:
+                try:
+                    if scheduled:
+                        self.daily_rollover(datetime.now().astimezone().date().isoformat())
+                    clean_ids = [int(eid) for eid in event_ids if type(eid) is int and eid > 0]
+                    if clean_ids:
+                        with self._sqlite.transaction():
+                            self._dependencies.events.mark_asked(clean_ids, via, effective_session)
+                            if via and not scheduled_ask:
+                                self._dependencies.events.reinforce_on_recall(clean_ids, via=via, session_id=effective_session)
+                except (OSError, sqlite3.Error) as exc:
+                    logger.warning("sanae_mem: Step-5 recall rows failed (%s)", type(exc).__name__)
+                    failed.add("recall_rows")
+            if gap_continuation or scheduled:
+                try:
+                    if scheduled:
+                        now = datetime.now().astimezone()
+                        self._status.mutate(
+                            lambda status: self._bump_scheduled(
+                                status, now, attempt=scheduled_attempt, ask=scheduled_ask,
+                            )
+                        )
+                    if gap_continuation and effective_session:
+                        self.record_gap_delivery(effective_session)
+                except OSError as exc:
+                    logger.warning("sanae_mem: Step-5 recall status failed (%s)", type(exc).__name__)
+                    failed.add("recall_status")
+            return frozenset(failed)
 
         def record_false_trigger(self, now: datetime | None = None) -> int:
             """Record operator/user feedback about an actual bad recall injection.
@@ -377,7 +471,7 @@ class ReadGate:
                 previous = (int(status.get("weekly_false_triggers", 0))
                             if status.get("false_trigger_week") == week else 0)
                 recorded_count.append(previous + 1)
-            with (self._dependencies.data_dir() / "safety.log").open("a", encoding="utf-8") as handle:
+            with (self._dependencies.scope.data_dir / "safety.log").open("a", encoding="utf-8") as handle:
                 handle.write(f"{now.isoformat()} false-trigger={recorded_count[0]} action=counted\n")
             return recorded_count[0]
 
@@ -388,7 +482,7 @@ class ReadGate:
         _BEHAVIOR_CIRCLES_FALLBACK = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿⓪❶㊐"
         def _behavior_alphabet(self) -> str:
             try:
-                text = (self._dependencies.home() / "BEHAVIOR.md").read_text(encoding="utf-8")
+                text = (self._dependencies.scope.home_path() / "BEHAVIOR.md").read_text(encoding="utf-8")
                 for line in text.split("\n"):
                     if "**编号字母表**：" in line:
                         tail = line.split("**编号字母表**：", 1)[1]
@@ -421,7 +515,7 @@ class ReadGate:
 
         def memory_capacity_snapshot(self) -> CapacitySnapshot:
             try:
-                store = self._dependencies.resident_capacity()
+                store = ResidentStore(self._dependencies.scope.home_path() / "memories")
                 snapshot: CapacitySnapshot = {}
                 for target in ("memory", "user"):
                     if not store.target_enabled(target):
@@ -439,7 +533,7 @@ class ReadGate:
 
         def _read_behavior_zone(self) -> tuple[str, int, str]:
             try:
-                home = self._dependencies.home()
+                home = self._dependencies.scope.home_path()
                 path = home / "BEHAVIOR.md"
                 if not path.exists():
                     return "", 0, "missing_file"
@@ -467,18 +561,6 @@ class ReadGate:
                 )
                 return "", 0, "read_error"
 
-        def _probe_behavior(self) -> None:
-            now = datetime.now().astimezone()
-            last = self._behavior_probe_at
-            if last is not None and (now - last).total_seconds() < 2:
-                return
-            self._behavior_probe_at = now
-            zone, _, reason = self._read_behavior_zone()
-            ok = reason == "ok"
-            if ok:
-                self._last_good_behavior_chars = len(zone)
-            self._record_behavior_block_status(ok, len(zone), reason, extra=self.memory_capacity_snapshot())
-
         def _behavior_block(self) -> str:
             zone, _, reason = self._read_behavior_zone()
             ok = reason == "ok"
@@ -498,7 +580,7 @@ class ReadGate:
 
         def _notebook_text(self, name: str) -> str:
             try:
-                path = self._dependencies.home() / "memories" / name
+                path = self._dependencies.scope.home_path() / "memories" / name
                 return path.read_text(encoding="utf-8-sig").strip()
             except (OSError, UnicodeDecodeError):
                 return ""
@@ -515,10 +597,10 @@ class ReadGate:
             )
 
         def system_prompt_block(self) -> str:
-            free_think_owner = self._dependencies.free_think_owner()
-            if in_public_interaction() and not free_think_owner:
+            personal_cron_owner = self._dependencies.scope.authorized_personal_cron_owner()
+            if in_public_interaction() and not personal_cron_owner:
                 return self._behavior_block()
-            if not self._dependencies.shadow_enabled():
+            if not self._dependencies.scope.shadow_enabled():
                 base = (
                     "我记着的小事：需要回想过去或自然提起时可用 sanae_mem_search；"
                     "顺着话头自然带出，查到了也不必硬提，每轮最多带一处；可用 sanae_mem_forget 忘掉。"
@@ -530,7 +612,7 @@ class ReadGate:
                 )
             behavior = self._behavior_block()
             block = base + "\n\n" + (behavior if behavior else self._BEHAVIOR_FALLBACK)
-            if self._dependencies.is_configured_private_owner() or free_think_owner:
+            if self._dependencies.scope.is_configured_private_owner() or personal_cron_owner:
                 memory_enabled, user_enabled = builtin_memory_flags()
                 user_prefix = "" if user_enabled else self._user_prefix_block()
                 notebook = "" if memory_enabled else self._notebook_text("MEMORY.md")
@@ -538,175 +620,175 @@ class ReadGate:
                     block = f"## MEMORY.md\n{notebook}\n\n{block}"
                 if user_prefix:
                     block = user_prefix + "\n\n" + block
-            if free_think_owner:
-                try:
-                    threads = self._dependencies.curiosity_threads()
-                except sqlite3.OperationalError as exc:
-                    logger.warning("sanae_mem: curiosity threads skipped (%s)", type(exc).__name__)
-                    threads = []
-                if threads:
-                    lines = "\n".join(f"- {item}" for item in threads)
-                    block += (
-                        "\n\n[我留着心眼想顺手了解的事]\n"
-                        f"{lines}\n"
-                        "（如果这会儿正好是自由放空时间且有兴致，可以顺手搜一搜或琢磨一下；要是眼下有别的正事或没兴致就不用管。）"
-                    )
             return block
+
+        def sanae_wake_resident_and_behavior(self) -> str:
+            """Assemble USER.md, MEMORY.md, search guidance and BEHAVIOR.md for unified wake bases."""
+            parts: list[str] = []
+            user_prefix = self._user_prefix_block()
+            if user_prefix:
+                parts.append(user_prefix)
+            notebook = self._notebook_text("MEMORY.md")
+            if notebook:
+                parts.append(f"## MEMORY.md\n{notebook}")
+            parts.append(
+                "我记着的小事与共享梗：需要回想过去、查自己经历或看之前攒下的梗与见闻时，可用只读工具 "
+                "sanae_mem_search 和 sanae_meme_search。"
+            )
+            behavior = self._behavior_block()
+            parts.append(behavior if behavior else self._BEHAVIOR_FALLBACK)
+            return "\n\n".join(part for part in parts if part.strip())
 
         _GROUP_EVENT_HEADER = "## 小事记忆"
 
         def _group_turn_session_ok(self, session_id: str = "") -> bool:
             """This call is the bound session of the current group turn, not a replay of another."""
             scope = current_chat_scope()
-            binding = str(session_id or self._dependencies.session_id())
-            return bool(binding) and str(scope.session_id or "") == binding == str(self._dependencies.session_id())
-
-        def _group_context_once(self, query: str, session_id: str, *, turn_id: str = "") -> bool:
-            """True the first time this group turn asks: hook and prefetch share it."""
-            norm_query = str(query or "")
-            norm_sid = str(session_id or self._dependencies.session_id())
-            norm_tid = str(turn_id or "")
-            prev = self._group_context_delivered
-            if prev is not None:
-                prev_query, prev_sid, prev_tid = prev
-                if prev_query == norm_query and prev_sid == norm_sid:
-                    if not norm_tid or not prev_tid or norm_tid == prev_tid:
-                        return False
-            self._group_context_delivered = (norm_query, norm_sid, norm_tid)
-            return True
-
-        def _group_event_lines(self, query: str) -> list[str]:
-            """Matching events of this group scene through the existing search path."""
-            try:
-                rows = self._dependencies.group_events(query)
-            except sqlite3.OperationalError as exc:
-                logger.warning("sanae_mem: group recall skipped (%s)", type(exc).__name__)
-                return []
-            lines: list[str] = []
-            for item in rows:
-                if item.get("shared") or not isinstance(item.get("id"), int):
-                    continue
-                body = str(item.get("summary") or item.get("raw") or "").strip()
-                if not body:
-                    continue
-                lines.append("- %s%s" % (self._prov_line(item), body))
-            return lines
-
-        def _group_impression_block(self, grant: GroupGrant) -> str:
-            """This member's impression inside this scene, if it was ever written."""
-            owner = member_impression_owner(grant)
-            if not owner:
-                return ""
-            target = (self._dependencies.data_dir(), self._dependencies.profile_key(), owner)
-            state = read_impression(target, owners=member_impression_read_owners(grant)[1:])
-            if state is None:
-                return ""
-            return render_impression(state, is_maintainer=False)
+            binding = str(session_id or self._dependencies.scope.session_id)
+            return bool(binding) and str(scope.session_id or "") == binding == str(self._dependencies.scope.session_id)
 
         def _group_commitment_block(self) -> str:
             try:
                 # No single owner: every owner this scene's grant may read is rendered, so an
                 # inherited thread still shows the exact-era promise and a narrower one shows
                 # the parent's shared promise (readable there, not resolvable).
-                return self._dependencies.pending_group_commitments().strip()
+                return self._dependencies.commitments.render_pending_commitments("").strip()
             except sqlite3.OperationalError as exc:
                 logger.warning("sanae_mem: group commitments skipped (%s)", type(exc).__name__)
                 return ""
 
-        def group_turn_context(self, query: str, *, session_id: str = "", turn_id: str = "") -> str:
-            """This trusted group turn's own events, member impression and pending promises.
-
-            Only the current grant's owners are read, through the existing search/provenance
-            path; no private heart, daily context, inner state or USER/MEMORY block is loaded.
-            A switched-off or foreign group yields nothing, and the same exact turn is delivered
-            once even though the host hook and the memory prefetch both ask for it. When ``query``
-            is empty (e.g. a pure-image turn), event search is skipped while impression and
-            pending promises still load.
-            """
+        def group_snapshot_parts(self, query: str, *, session_id: str = "") -> GroupSnapshotParts | None:
+            """Read-only group scene slices for Step-3 TurnStateSnapshot (no per-turn latch)."""
             query = str(query or "").strip()
-            if self._dependencies.shadow_enabled() or not self._sqlite.is_open:
-                return ""
-            if not self._dependencies.in_group_scene() or not self._group_turn_session_ok(session_id):
-                return ""
-            grant = self._dependencies.group_grant()
+            if self._dependencies.scope.shadow_enabled() or not self._sqlite.is_open:
+                return None
+            if not self._dependencies.scope.group_scene_active() or not self._group_turn_session_ok(session_id):
+                return None
+            grant = self._dependencies.scope.group_scope_grant()
             if grant is None:
-                return ""
-            if not self._group_context_once(query, session_id, turn_id=turn_id):
-                return ""
-            parts: list[str] = []
+                return None
+            recalled_text = ""
+            recalled_ids: tuple[int, ...] = ()
             if query:
-                lines = self._group_event_lines(query)
+                try:
+                    rows = self._dependencies.retrieval.search({"query": query}, with_source=True)
+                except sqlite3.OperationalError as exc:
+                    logger.warning("sanae_mem: group recall skipped (%s)", type(exc).__name__)
+                    rows = []
+                lines: list[str] = []
+                ids: list[int] = []
+                for item in rows:
+                    raw_id = item.get("id")
+                    if item.get("shared") or not isinstance(raw_id, int):
+                        continue
+                    body = str(item.get("summary") or item.get("raw") or "").strip()
+                    if not body:
+                        continue
+                    ids.append(raw_id)
+                    lines.append("- %s%s" % (self._prov_line(item), body))
+                recalled_ids = tuple(dict.fromkeys(ids))
                 if lines:
-                    parts.append(self._GROUP_EVENT_HEADER + "\n" + "\n".join(lines))
-            impression = self._group_impression_block(grant)
-            if impression:
-                parts.append(impression)
-            promises = self._group_commitment_block()
-            if promises:
-                parts.append(promises)
-            return "\n\n".join(parts)
+                    recalled_text = self._GROUP_EVENT_HEADER + "\n" + "\n".join(lines)
+            write_owner = member_impression_owner(grant)
+            impression = (
+                read_impression_snapshot(
+                    (self._dependencies.scope.data_dir, self._dependencies.scope.daily_profile_key, write_owner),
+                    owners=member_impression_read_owners(grant)[1:],
+                )
+                if write_owner else ImpressionRead(None)
+            )
+            promises_raw = self._group_commitment_block()
+            promises = tuple(line for line in promises_raw.splitlines() if line.strip()) if promises_raw else ()
+            return GroupSnapshotParts(
+                recalled_events_text=recalled_text,
+                recalled_event_ids=recalled_ids,
+                impression=impression.impression,
+                pending_commitments=promises,
+                impression_write_owner=write_owner,
+                impression_write_head_revision=impression.write_head_revision,
+            )
 
-        def prefetch(
+        def group_turn_context(self, query: str, *, session_id: str = "", turn_id: str = "") -> str:
+            """Render this trusted group turn's events, member impression, and pending promises."""
+            del turn_id
+            parts = self.group_snapshot_parts(query, session_id=session_id)
+            if parts is None:
+                return ""
+            blocks: list[str] = []
+            if parts.recalled_events_text:
+                blocks.append(parts.recalled_events_text)
+            if parts.impression is not None:
+                imp = render_impression(parts.impression, is_maintainer=False)
+                if imp:
+                    blocks.append(imp)
+            if parts.pending_commitments:
+                blocks.append("\n".join(parts.pending_commitments))
+            if not blocks:
+                return ""
+            return "[我眼中的世界]\n" + "\n\n".join(blocks)
+
+        def prefetch_outcome(
             self,
             query: str,
             *,
             check_hook_recall: Callable[[str, str, bool], HookRecall],
             session_id: str = "",
             scheduled: bool = False,
-        ) -> str:
-            if not in_public_interaction():
-                self._probe_behavior()
+        ) -> ReadRecallOutcome:
+            """Read-only recall evaluation returning structured recall facts without DB/status writes."""
             query = _without_known_meme_notes(query)
-            if self._dependencies.shadow_enabled() or not self._sqlite.is_open:
-                return ""
+            if self._dependencies.scope.shadow_enabled() or not self._sqlite.is_open:
+                return ReadRecallOutcome()
             scope = current_chat_scope()
             if scope.visibility == "unknown" or (
-                scope.visibility == "private" and not self._dependencies.private_chat_owner()
+                scope.visibility == "private" and not self._dependencies.scope.private_chat_owner()
             ):
-                return ""
+                return ReadRecallOutcome()
             public = scope.visibility == "public"
             if not str(query or "").strip() and not (
-                not scheduled and public and self._dependencies.group_grant() is not None
+                not scheduled and public and self._dependencies.scope.group_scope_grant() is not None
             ):
-                return ""
-            current_session_id = session_id or self._dependencies.session_id()
+                return ReadRecallOutcome()
+            current_session_id = session_id or self._dependencies.scope.session_id
 
             if scheduled:
-                if in_public_interaction() or not self.scheduled_allowed():
-                    return ""
-                self._record_scheduled_attempt()
+                if in_public_interaction() or not self.scheduled_allowed_readonly():
+                    return ReadRecallOutcome()
                 try:
                     results = sorted(
-                        self._dependencies.scheduled_events(query),
+                        self._dependencies.retrieval.search(
+                            {"query": query, "top_k": 10}, for_injection=True, with_source=True,
+                        ),
                         key=lambda item: cast(float, item["importance"]), reverse=True,
                     )
                     results = results[:1]
                     if not results:
-                        return ""
+                        return ReadRecallOutcome(scheduled_attempt=True)
                     prefix = "## 小事记忆\n"
                     top = results[0]
                     body = (str(top.get("shared_view") or "") if top.get("shared")
                             else str(top.get("summary") or top.get("raw") or ""))
                     line = "- %s%s" % (self._prov_line(top, current_session_id), body)
                     if len(prefix) + len(line) > self._options.inject_max_chars:
-                        return ""
-                    self.mark_asked(
-                        [item for item in results
-                         if item.get("attribution") != "shared_experience"],
-                        "scheduled", current_session_id)
-                    self.record_scheduled_ask()
-                    return prefix + line
+                        return ReadRecallOutcome(scheduled_attempt=True)
+                    recalled_ids = self.extract_recalled_event_ids(results, exclude_shared=True)
+                    return ReadRecallOutcome(
+                        context=prefix + line,
+                        recalled_event_ids=recalled_ids,
+                        recall_via="scheduled",
+                        scheduled_attempt=True,
+                        scheduled_ask=True,
+                    )
                 except (OSError, sqlite3.OperationalError) as exc:
                     logger.warning("sanae_mem: scheduled prefetch failed (%s)", type(exc).__name__)
-                    return ""
+                    return ReadRecallOutcome(scheduled_attempt=True)
 
-            if not public and self._dependencies.is_cron():
-                return ""
+            if not public and self._dependencies.scope.is_cron():
+                return ReadRecallOutcome()
 
             hook_recall = check_hook_recall(str(query), current_session_id, public)
-            # A revoked cache falls through to the normal read and its current authorization.
             if hook_recall not in (HookRecall.MISS, HookRecall.REVOKED):
-                return ""
+                return ReadRecallOutcome()
 
             fresh_session = self._is_fresh_session_turn(current_session_id)
             explicit_past = self.triggers_explicit_past(query)
@@ -721,26 +803,44 @@ class ReadGate:
                 )
 
             if public:
-                if self._dependencies.group_grant() is not None:
-                    # An enabled trusted group reads its own scene only: no private association
-                    # and no plain public-excerpt fallback. Switched off, this yields nothing.
-                    return self.group_turn_context(query, session_id=current_session_id)
-                result = self._dependencies.associate(
+                if self._dependencies.scope.group_scope_grant() is not None:
+                    return ReadRecallOutcome(is_group=True)
+                result = self._associate(
                     query, "public", current_session_id, self._options.inject_max_chars, False)
-                return result.context if result.status == "ok" else ""
+                return ReadRecallOutcome(
+                    context=result.context if result.status == "ok" else "",
+                    recall_via="public" if result.status == "ok" and result.context else "",
+                )
 
             limit = self._options.inject_max_chars
             if gap_continuation:
                 limit = min(limit, _GAP_INJECT_MAX_CHARS)
 
-            result = self._dependencies.associate(query, "chat", current_session_id, limit, gap_continuation)
+            result = self._associate(query, "chat", current_session_id, limit, gap_continuation)
             if result.status != "ok" or not result.context:
-                return ""
+                return ReadRecallOutcome()
             via = "gap" if gap_continuation else "explicit_past" if explicit_past else "chat"
-            self.mark_asked(
-                [item for item in result.items
-                 if item.get("attribution") != "shared_experience"],
-                via, current_session_id)
-            if gap_continuation:
-                self.record_gap_delivery(current_session_id)
-            return result.context
+            return ReadRecallOutcome(
+                context=result.context,
+                recalled_event_ids=self.extract_recalled_event_ids(result.items, exclude_shared=True),
+                recall_via=via,
+                gap_continuation=gap_continuation,
+            )
+
+        def prefetch(
+            self,
+            query: str,
+            *,
+            check_hook_recall: Callable[[str, str, bool], HookRecall],
+            session_id: str = "",
+            scheduled: bool = False,
+        ) -> str:
+            outcome = self.prefetch_outcome(
+                query,
+                check_hook_recall=check_hook_recall,
+                session_id=session_id,
+                scheduled=scheduled,
+            )
+            if outcome.is_group:
+                return self.group_turn_context(query, session_id=session_id)
+            return outcome.context

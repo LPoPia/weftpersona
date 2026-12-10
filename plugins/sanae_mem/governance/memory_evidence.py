@@ -8,8 +8,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..infra.chat_scope import ChatScope
 from ..infra.contracts import freeze_mapping, freeze_value
-from ..infra.host_bridge import current_turn_envelope, is_delegated_child_turn
+from ..infra.host_bridge import current_chat_fields
 from ..infra.source_descriptors import is_non_conversation_source
+from ..infra.textutil import is_compaction_summary_text
 from .source_context import (
     ChatIdentity, current_source_record, is_maintainer_source, parse_source,
 )
@@ -37,13 +38,9 @@ def normalize_user_text(text: str) -> str:
 
 _UNTRUSTED_ORIGINS = frozenset({"background_review"})
 
-_MAX_EVIDENCE_MESSAGES = 16
-_MAX_EVIDENCE_CHARS = 6000
-
-
 @dataclass(frozen=True)
 class EvidenceMessage:
-    """有界窗口里的一条消息；``index`` 是它在实时会话消息表里的位置（用于判顺序）。"""
+    """可信会话里的一条消息；``index`` 是它在实时会话消息表里的位置（用于判顺序）。"""
 
     index: int
     role: str
@@ -96,17 +93,17 @@ def capture_private_turn(
     platform: str, scope: ChatScope, identity: ChatIdentity, author_id: str,
 ) -> Optional[UserEvidence]:
     """Bind original turn text to the actual private gateway message and resolved identity."""
-    envelope = current_turn_envelope()
+    envelope = current_chat_fields()
     if (not identity.private_owner_key or not identity.maintainer or scope.platform != platform
             or not session_id or scope.session_id != session_id
             or not scope.session_key or envelope is None
-            or str(getattr(envelope, "session_key", "") or "") != scope.session_key
-            or is_delegated_child_turn()
-            or str(getattr(envelope, "write_origin", "") or "") != "foreground"):
+            or envelope.session_key != scope.session_key
+            or envelope.is_delegated_child
+            or envelope.write_origin != "foreground"):
         return None
     if author_id and author_id not in (scope.actor, scope.actor_alt):
         return None
-    if not isinstance(text, str) or not text.strip() or len(text) > _MAX_EVIDENCE_CHARS:
+    if not isinstance(text, str) or not text.strip():
         return None
     if (not isinstance(current_message, dict) or current_message.get("role") != "user"
             or current_message.get("display_kind") or current_message.get("tool_call_id")
@@ -136,14 +133,8 @@ def _resolve_summary_predicate():
         if (message.get("_compressed_summary")
                 or message.get("display_kind") in {"hidden", "failed_turn", "summary"}):
             return True
-        text = _message_text(message.get("content")).lstrip()
-        if text.startswith(("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]")):
-            return True
-        delimiter = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
-        if delimiter in text:
-            tail = text.split(delimiter, 1)[1].lstrip()
-            return tail.startswith(("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]"))
-        return False
+        text = _message_text(message.get("content"))
+        return is_compaction_summary_text(text)
 
     return is_summary
 
@@ -169,12 +160,10 @@ def build_user_evidence(
     origin: str = "foreground",
     unattended: bool = False,
     turn: str = "",
-    max_messages: int = _MAX_EVIDENCE_MESSAGES,
-    max_chars: int = _MAX_EVIDENCE_CHARS,
     is_synthetic=None,
     source_context: Optional[Mapping[str, str]] = None,
 ) -> UserEvidence:
-    """From the live conversation messages, build a bounded, host-trusted user-source window.
+    """From the live conversation messages, build host-trusted evidence.
 
     Only ``role == "user"`` rows count as the user's own words, and only when the row is not a
     tool result and not a compaction summary. Assistant rows are kept solely so the host can check
@@ -229,9 +218,7 @@ def build_user_evidence(
             return _refuse(f"summary guard unavailable: {type(e).__name__}: {e}")
 
     kept: List[EvidenceMessage] = []
-    budget = max_chars
-    for idx in range(len(messages) - 1, -1, -1):
-        msg = messages[idx]
+    for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
@@ -260,7 +247,7 @@ def build_user_evidence(
             )):
                 continue
         text = _message_text(msg.get("content"))
-        if not text.strip() or len(text) > max_chars:
+        if not text.strip():
             continue
         try:
             if is_synthetic(msg):
@@ -268,10 +255,6 @@ def build_user_evidence(
         except Exception:
             continue
         kept.append(EvidenceMessage(idx, role, text))
-        budget -= len(text)
-        if len(kept) >= max_messages or budget <= 0:
-            break
-    kept.reverse()
     if not any(m.role == "user" for m in kept):
         return _refuse("no user-authored message in the trusted window")
     return UserEvidence(True, session, user, turn, total, tuple(kept), "", **_ctx_flags,
@@ -305,17 +288,17 @@ def snapshot_source_evidence(evidence: Optional["UserEvidence"]) -> Dict[str, An
                 "reason": "no host-built source context", "source_messages": []}
     return {
         "version": SOURCE_SNAPSHOT_VERSION,
-        "available": bool(getattr(evidence, "available", False)),  # 仅诊断
-        "session": str(getattr(evidence, "session", "") or ""),
-        "user": str(getattr(evidence, "user", "") or ""),
-        "turn": str(getattr(evidence, "turn", "") or ""),
-        "total_messages": int(getattr(evidence, "total_messages", 0) or 0),
-        "origin": str(getattr(evidence, "origin", "") or ""),
-        "unattended": bool(getattr(evidence, "unattended", False)),
-        "platform": str(getattr(evidence, "platform", "") or ""),
-        "source_context": _json_safe(getattr(evidence, "source_context", None)),
-        "reason": str(getattr(evidence, "reason", "") or ""),
-        "source_messages": [_json_safe(m) for m in (getattr(evidence, "source_messages", ()) or ())],
+        "available": evidence.available,
+        "session": evidence.session,
+        "user": evidence.user,
+        "turn": evidence.turn,
+        "total_messages": evidence.total_messages,
+        "origin": evidence.origin,
+        "unattended": evidence.unattended,
+        "platform": evidence.platform,
+        "source_context": _json_safe(evidence.source_context),
+        "reason": evidence.reason,
+        "source_messages": [_json_safe(m) for m in evidence.source_messages],
     }
 
 

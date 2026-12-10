@@ -1,0 +1,51 @@
+diff --git a/gateway/detached_delivery.py b/gateway/detached_delivery.py
+index 6801b6458..19b7b607b 100644
+--- a/gateway/detached_delivery.py
++++ b/gateway/detached_delivery.py
+@@ -19,6 +19,7 @@ from urllib.parse import unquote
+ from agent.detached_delivery_message import DETACHED_DELIVERY_KIND
+ from agent.redact import redact_sensitive_text
+ from hermes_host_contracts import (
++    AuthoredLine as AuthoredLine,
+     BackgroundImageTask,
+     BoundDeliveryResult as BoundDeliveryResult,
+     ConversationSnapshot as ConversationSnapshot,
+@@ -91,7 +92,12 @@ def _snapshot(authority: Any, route: DirectConversationRoute) -> ConversationSna
+         and not message["content"].startswith("[Cron delivery:")
+     ]
+     history = tuple({"role": row["role"], "content": row["content"]} for row in safe_rows[-12:])
+-    return ConversationSnapshot(route, (revision, last_admission), history)
++    authored = tuple(
++        AuthoredLine(row["role"], row["content"], str(row["message_id"]), float(row["timestamp"]))
++        for row in safe_rows[-30:]
++        if row.get("message_id") and isinstance(row.get("timestamp"), (int, float))
++    )
++    return ConversationSnapshot(route, (revision, last_admission), history, authored)
+ 
+ 
+ def capture_bound_conversation(home: Path, route: DirectConversationRoute) -> ConversationSnapshot:
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index e3bc03988..3e5485842 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -64,11 +64,20 @@ class DirectConversationRoute:
+     session_id: str
+ 
+ 
++@dataclass(frozen=True)
++class AuthoredLine:
++    role: Literal["user", "assistant"]
++    text: str
++    message_id: str
++    timestamp: float
++
++
+ @dataclass(frozen=True)
+ class ConversationSnapshot:
+     route: DirectConversationRoute
+     watermark: tuple[tuple, int]
+     history: tuple[Mapping[str, Any], ...]
++    authored_lines: tuple[AuthoredLine, ...] = ()
+ 
+ 
+ DeliveryStatus = Literal["delivered", "stale", "failed", "unknown"]

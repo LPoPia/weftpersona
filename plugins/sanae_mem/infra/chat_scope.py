@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple, Optional
+import hashlib
+from typing import Any, NamedTuple, Optional
 
-from .host_bridge import current_turn_envelope, host_chat_fields
-from .textutil import _owner_key
+from .host_bridge import current_chat_fields, host_chat_fields
 
 PRIVATE_CHAT_TYPES = frozenset({"dm", "private", "direct"})
 # Platform-stated multi-person scenes (Task 01). A group-context scope must be one of these.
 PUBLIC_CHAT_TYPES = frozenset({"group", "channel", "thread", "guild", "public"})
+
+
+def _owner_key(platform: Any, **identity: Any) -> str:
+    primary = str(identity.get("user_id") or "").strip()
+    alternate = str(identity.get("user_id_alt") or "").strip()
+    participant = alternate or primary
+    if not participant:
+        return ""
+    label = f"{str(platform or '').strip()}:{participant}"
+    # A caller that knows the platform scope (Slack workspace, …) gets that scope in the namespace:
+    # the same participant ID in another scope is a different person, never the same owner.
+    scope = str(identity.get("scope_id") or "").strip()
+    if scope:
+        label = f"{label}:{scope}"
+    return hashlib.sha256(label.encode("utf-8")).hexdigest()[:16]
 
 
 class ChatScope(NamedTuple):
@@ -51,7 +66,7 @@ def _visibility(value: object) -> str:
     return text if text in {"narrower", "inherited"} else "unknown"
 
 
-def chat_scope_for(envelope: object | None) -> ChatScope:
+def chat_scope_for(envelope: object | None, *, require_session_key: bool = True) -> ChatScope:
     """Resolve a ChatScope from one trusted turn envelope.
 
     The scene comes from the envelope's platform-stated ``chat_type``; the id prefix is never a
@@ -61,7 +76,8 @@ def chat_scope_for(envelope: object | None) -> ChatScope:
     if envelope is None:
         return ChatScope("unknown")
     fields = host_chat_fields(envelope)
-    platform, chat_type, chat_id = fields.platform, fields.chat_type, fields.chat_id
+    platform, chat_id = fields.platform, fields.chat_id
+    chat_type = fields.scene_chat_type or fields.chat_type
     sender_id, sender_alt = fields.sender_id, fields.sender_id_alt
     scope = ChatScope(
         "unknown", platform, sender_id, sender_alt, fields.message_id, chat_type, chat_id,
@@ -88,7 +104,7 @@ def chat_scope_for(envelope: object | None) -> ChatScope:
     if chat_type in {*PRIVATE_CHAT_TYPES, "c2c"}:
         actor = sender_id or sender_alt
         alternate = sender_alt if sender_id and actor == sender_id else ""
-        if platform and chat_id and actor and fields.session_key:
+        if platform and chat_id and actor and (fields.session_key or not require_session_key):
             # Slack states the private scope as a workspace; without it the private owner would key
             # on an ID that is only unique inside a workspace, so the scope stays unknown.
             visibility = "unknown" if platform == "slack" and not scope.scope_id else "private"
@@ -101,7 +117,7 @@ def chat_scope_for(envelope: object | None) -> ChatScope:
 
 def current_chat_scope() -> ChatScope:
     """Resolve identity from the trusted host envelope, never ambient environment."""
-    return chat_scope_for(current_turn_envelope())
+    return chat_scope_for(current_chat_fields())
 
 
 def scope_from_source_facts(source: object) -> ChatScope:

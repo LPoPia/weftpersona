@@ -1,0 +1,567 @@
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+index 071c2c9b4cf658f35d7d4c009efa57870046a672..35a8f85e294bf33b3987304381f9e51119ae0c4c 100644
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -1651,6 +1651,7 @@ def _run_conversation_turn(
+     moa_config: Optional[dict[str, Any]] = None,
+     title_user_message: Optional[str] = None,
+     prelude: Optional[Prelude] = None,
++    *, authored_user_message: str | None = None,
+ ) -> dict[str, Any]:
+     """Run a complete conversation with tool calling until completion; returns the result dict.
+ 
+@@ -1695,6 +1696,7 @@ def _run_conversation_turn(
+             persist_user_display_metadata=persist_user_display_metadata,
+             persist_user_platform_id=persist_user_platform_id,
+             turn_author=turn_author,
++            authored_user_message=authored_user_message,
+             restore_or_build_system_prompt=_restore_or_build_system_prompt,
+             install_safe_stdio=_install_safe_stdio,
+             sanitize_surrogates=_sanitize_surrogates,
+@@ -1840,6 +1842,7 @@ def run_conversation(
+     turn_author: Optional[dict[str, Any]] = None,
+     title_user_message: Optional[str] = None,
+     prelude: Optional[Prelude] = None,
++    *, authored_user_message: str | None = None,
+ ) -> dict[str, Any]:
+     """Run one turn (see ``_run_conversation_turn``) and export the current-turn boundary.
+ 
+@@ -1874,6 +1877,7 @@ def run_conversation(
+                 persist_user_platform_id=persist_user_platform_id,
+                 moa_config=moa_config,
+                 turn_author=turn_author,
++                authored_user_message=authored_user_message,
+                 title_user_message=title_user_message,
+                 prelude=prelude,
+             )
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index 62092500327dd17c03e7e3d0e5bde6372b70fbc7..e5e549f8de47896219b18b481fb0318576f8d357 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -835,6 +835,7 @@ def _maybe_spill_hook_context(
+ def _collect_pre_llm_call_contexts(
+     agent: Any, *, effective_task_id: str, turn_id: str, original_user_message: Any,
+     messages: list[Any], conversation_history: Optional[list[Any]],
++    authored_user_message: str | None = None,
+ ) -> tuple[str, str]:
+     """Run ``pre_llm_call`` plugins and separate durable vs. wire-only ephemeral context.
+ 
+@@ -850,6 +851,7 @@ def _collect_pre_llm_call_contexts(
+             task_id=effective_task_id,
+             turn_id=turn_id,
+             user_message=original_user_message,
++            authored_user_message=authored_user_message,
+             conversation_history=list(messages),
+             is_first_turn=(not bool(conversation_history)),
+             model=agent.model,
+@@ -1114,6 +1116,7 @@ def build_turn_context(
+     install_safe_stdio, sanitize_surrogates, summarize_user_message_for_log, set_session_context,
+     set_current_write_origin, ra, moa_active: bool=False,
+     title_user_message: Optional[str]=None,
++    authored_user_message: str | None = None,
+ ) -> TurnContext:
+     """Run the once-per-turn setup and return the loop's input context.
+ 
+@@ -1260,6 +1263,7 @@ def build_turn_context(
+         agent, effective_task_id=effective_task_id, turn_id=turn_id,
+         original_user_message=original_user_message, messages=messages,
+         conversation_history=conversation_history,
++        authored_user_message=authored_user_message,
+     )
+     # Every turn, not only on a prompt restore: a long-lived agent (CLI, TUI, Desktop) keeps its
+     # prompt in memory for the whole conversation and would never re-check its skills index.
+diff --git a/agent/turn_facade.py b/agent/turn_facade.py
+index 3830058dce47b13f1846a6805e994f0a468a02de..a13014955fcc73a60c98e4a5103a820d6b29ea5b 100644
+--- a/agent/turn_facade.py
++++ b/agent/turn_facade.py
+@@ -30,6 +30,7 @@ class TurnFacadeMixin:
+         relay_metadata: Optional[dict[str, Any]] = None,
+         title_user_message: Optional[str]=None,
+         prelude: Optional[Generator]=None,
++        *, authored_user_message: str | None = None,
+     ) -> dict[str, Any]:
+         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
+         # A review shares this session_id for cache parity: fence review startup or interrupt
+@@ -153,6 +154,7 @@ class TurnFacadeMixin:
+                         persist_user_display_metadata=persist_user_display_metadata,
+                         persist_user_platform_id=persist_user_platform_id, moa_config=moa_config,
+                         turn_author=turn_author,
++                        authored_user_message=authored_user_message,
+                         title_user_message=title_user_message,
+                         prelude=prelude,
+                     )
+diff --git a/gateway/group_reply_control.py b/gateway/group_reply_control.py
+index 6b27b4c994ac790a8a04d38957327a9f83ddd57b..62c0274f05651c3271f916d682994096d3cf04b7 100644
+--- a/gateway/group_reply_control.py
++++ b/gateway/group_reply_control.py
+@@ -300,6 +300,11 @@ def final_delivery_source(event: Any, source: Any) -> Any:
+     body answers: the terminal turn's own source is carried in ``_final_delivery_source`` so the
+     anchor, the frozen trigger and the discard fact are that turn's, not the first message's.
+     """
++    from gateway.platforms.event import MessageEvent
++
++    if isinstance(event, MessageEvent) and event.completed_delivery_event is not None:
++        event = event.delivery_event
++        source = event.source
+     terminal = getattr(event, "_final_delivery_source", None)
+     return terminal if terminal is not None else source
+ 
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index 116d13ff0f8f7e3d8e65d3c6b06ffeb2ef714d64..b9e135bddf4b99ac9c3c72d3c1506110bb4dddfe 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -4237,11 +4237,12 @@ class BasePlatformAdapter(ABC):
+             if not await asyncio.to_thread(ledger_enabled):
+                 return None
+             source = event.source
++            executed = event.delivery_event
+             # ``ledger_message_id`` wins when set: a queued chain's final answers the last message
+             # of the chain, not the event that opened it (see ``MessageEvent.ledger_message_id``).
+-            _ledger_id = getattr(event, "ledger_message_id", None)
++            _ledger_id = executed.ledger_message_id
+             if _ledger_id is None:
+-                _ledger_id = getattr(event, "message_id", "")
++                _ledger_id = executed.message_id
+             obligation_id = compute_obligation_id(
+                 session_key, str(_ledger_id or ""), text_content)
+             receipt_fields, runtime_home = self._build_delivery_receipt_fields(
+@@ -4466,10 +4467,11 @@ class BasePlatformAdapter(ABC):
+         # override the reply anchor, so the anchor must come from the event bound to that turn
+         # (along the ordinary reply rule, platform off/thread/override semantics included) rather
+         # than from the first event that opened the chain.
+-        _terminal_source = getattr(event, "_final_delivery_source", None)
++        executed = event.delivery_event
++        _terminal_source = getattr(executed, "_final_delivery_source", None)
+         _anchor_event = (inbound_event(_terminal_source) if _terminal_source is not None else None)
+         _reply_anchor = _reply_anchor_for_event(
+-            _anchor_event if _anchor_event is not None else event)
++            _anchor_event if _anchor_event is not None else executed)
+         pieces = None if _is_machinery_turn(event) else self.final_text_pieces(text_content)
+         result, delivery_adapter = await self.send_final_ledgered(
+             event, session_key, text_content, metadata,
+@@ -4564,6 +4566,7 @@ class BasePlatformAdapter(ABC):
+         from gateway.session_identity import identity_of
+         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+ 
++        event = event.delivery_event
+         src = final_delivery_source(event, event.source)
+         asked = inbound_event(src)
+         if asked is None:
+@@ -4625,6 +4628,7 @@ class BasePlatformAdapter(ABC):
+                     or ""
+                 ),
+                 "user_message": user_message,
++                "authored_user_message": asked.authored_user_message,
+                 "reasoning": str(
+                     getattr(event, "_last_reasoning", "")
+                     or getattr(asked, "_last_reasoning", "")
+@@ -4930,6 +4934,7 @@ class BasePlatformAdapter(ABC):
+                 raise
+         finally:
+             await self._release_turn_marker(event)
++            event.completed_delivery_event = None
+             event._turn_marker_handoff = False  # a later run of this object clears its own marker
+             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it
+             # alive.
+diff --git a/gateway/platforms/event.py b/gateway/platforms/event.py
+index 8b6705302ea67eb4c31413ea5f3992b0b8cfc9cf..b4538eb9c575ad988ad2e251e70fdf60887dce74 100644
+--- a/gateway/platforms/event.py
++++ b/gateway/platforms/event.py
+@@ -163,6 +163,12 @@ class MessageEvent:
+     # info, Slack app context, Discord empty-text placeholder). None means ``text`` itself is raw.
+     authored_text: Optional[str] = None
+ 
++    # Gateway-prepared text, including the speaker's voice transcript, for this turn only.
++    authored_user_message: str | None = field(default=None, init=False, repr=False, compare=False)
++    _turn_id: str = field(default="", init=False, repr=False, compare=False)
++    # Set by the native admission drain only after the executed result has settled.
++    completed_delivery_event: Optional["MessageEvent"] = field(default=None, init=False, repr=False, compare=False)
++
+     # Process-local admission receipt, never routing metadata or execution acknowledgement.
+     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
+     # Set when ``admit_internal_event`` hands its producer a receipt before any drain began. The
+@@ -172,6 +178,11 @@ class MessageEvent:
+     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
+     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
+ 
++    @property
++    def delivery_event(self) -> "MessageEvent":
++        """Use the event which executed the turn for final delivery facts."""
++        return self.completed_delivery_event if self.completed_delivery_event is not None else self
++
+     def absorb_reply_expected(self, other: "MessageEvent") -> None:
+         """One turn now answers *other* too: an addressed message wins, then an unknown one."""
+         if self.reply_expected is not True and other.reply_expected is not False:
+@@ -188,7 +199,7 @@ class MessageEvent:
+         self.media_urls.extend(other.media_urls)
+         self.media_types.extend(other.media_types)
+ 
+-    def _command_text(self) -> str:
++    def _command_text(self, text: str | None = None) -> str:
+         """Return the message text with leading Desktop attachment refs stripped.
+ 
+         Desktop's buildContextText prepends ``@image:<path>``, ``@file:<path>``,
+@@ -196,7 +207,7 @@ class MessageEvent:
+         lets is_command / get_command / get_command_args work correctly even
+         when the payload is prefixed with one or more media refs.
+         """
+-        return _ATTACHMENT_REF_RE.sub("", (self.text or "").lstrip()).lstrip()
++        return _ATTACHMENT_REF_RE.sub("", (text if text is not None else self.text or "").lstrip()).lstrip()
+ 
+     def is_command(self) -> bool:
+         """Check if this is a command message (e.g., /new, /reset)."""
+@@ -210,6 +221,11 @@ class MessageEvent:
+         # Reject file paths: valid command names never contain /
+         return None if "/" in raw else raw
+ 
++    def get_authored_command_args(self) -> str:
++        """Return the literal arguments of an already-dispatched inbound command."""
++        parts = self._command_text(raw_authored_text(self)).split(maxsplit=1)
++        return parts[1] if len(parts) > 1 else ""
++
+     def get_command_args(self) -> str:
+         """Get the arguments after a command."""
+         if not self.is_command():
+diff --git a/gateway/run_busy.py b/gateway/run_busy.py
+index c18a6196426f73443ccba4fea1996fbc461476cf..978d4a54173ea39c3640708d59f456e688da01e1 100644
+--- a/gateway/run_busy.py
++++ b/gateway/run_busy.py
+@@ -21,7 +21,7 @@ from agent.session_activity import format_iteration_progress
+ from gateway.config import Platform
+ from gateway.platforms.base import EphemeralReply
+ from gateway.platforms.event import EVENT_SECURITY_METADATA_KEYS, MessageEvent, MessageType
+-from gateway.session import SessionSource
++from gateway.session import SessionSource, resolved_scene_chat_type
+ from gateway.whatsapp_identity import canonical_whatsapp_identifier
+ from typing import Any, Dict, List, Optional, Tuple, Union
+ 
+@@ -171,7 +171,10 @@ class GatewayBusySessionMixin:
+         if leftover_steer:
+             steer_prompt, steer_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
+             self._session_state(session_key).conversation.queued_events.insert(0, pending_event)
+-            pending_event = MessageEvent(text=leftover_steer, source=steer_source, channel_prompt=steer_prompt)
++            pending_event = MessageEvent(
++                text=leftover_steer, source=steer_source, channel_prompt=steer_prompt,
++                authored_text="" if resolved_scene_chat_type(steer_source) in {"dm", "private", "direct"} else None,
++            )
+         adapter._pending_messages[session_key] = pending_event
+         logger.info("Deferring queued follow-up for session %s until after its compression-exhausted reset", session_key)
+ 
+@@ -218,6 +221,7 @@ class GatewayBusySessionMixin:
+                 )
+                 steer_event = MessageEvent(
+                     text=leftover_steer, source=steer_source, channel_prompt=steer_prompt,
++                    authored_text="" if resolved_scene_chat_type(steer_source) in {"dm", "private", "direct"} else None,
+                 )
+                 if session_key:
+                     self._enqueue_fifo(session_key, steer_event, adapter)
+@@ -769,6 +773,11 @@ class GatewayBusySessionMixin:
+         turn = self._session_state(session_key).turn
+         if turn.agent is not running_agent:
+             return None
++        from gateway.group_reply_control import inbound_event
++        asked = inbound_event(turn.ctx.source) if turn.ctx is not None else turn.event
++        if asked is not None and asked is not event:
++            # Busy steering and redirection bypass the next turn's pre-model hook.
++            asked.authored_user_message = None
+         if turn.event is not None and turn.event is not event:
+             turn.event.absorb_reply_expected(event)
+             if turn.ctx is not None:
+@@ -1185,6 +1194,8 @@ class GatewayBusySessionMixin:
+                 reply_to_is_own_message=event.reply_to_is_own_message, auto_skill=event.auto_skill,
+                 channel_prompt=event.channel_prompt, channel_context=event.channel_context,
+                 internal=event.internal, timestamp=event.timestamp,
++                authored_text=(event.get_authored_command_args()
++                               if resolved_scene_chat_type(source) in {"dm", "private", "direct"} else None),
+             )
+             if await self._queue_command_turn(quick_key, event, queued, adapter, t("gateway.queue.queued")):
+                 return None  # its commit sends the ack
+@@ -1209,6 +1220,8 @@ class GatewayBusySessionMixin:
+                 text=steer_text, message_type=MessageType.TEXT, source=event.source,
+                 message_id=event.message_id, channel_prompt=event.channel_prompt,
+                 channel_context=event.channel_context,
++                authored_text=(event.get_authored_command_args()
++                               if resolved_scene_chat_type(source) in {"dm", "private", "direct"} else None),
+             ), adapter, reply):
+                 return None  # its commit sends the reply
+             return reply
+diff --git a/gateway/run_inbound.py b/gateway/run_inbound.py
+index 931a34cdf01f0bf0d9179967e36db33a6291b4c8..dfbcb73e2922809490770ade74b81aa7b2de95f2 100644
+--- a/gateway/run_inbound.py
++++ b/gateway/run_inbound.py
+@@ -1720,9 +1720,8 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
+         if not _pending_stt_prepared:
+             event._gateway_inbound_stt_transcripts = []
+         raw_authored = raw_authored_text(event)
+-        if raw_authored.strip() == self._EMPTY_TEXT_PLACEHOLDER:
+-            raw_authored = ""
+-        authored_base = raw_authored
++        # The legacy group receipt historically normalizes the empty-text display label.
++        authored_base = "" if raw_authored.strip() == self._EMPTY_TEXT_PLACEHOLDER else raw_authored
+         message_text = (event._gateway_pending_stt_text if _pending_stt_prepared else event.text) or ""
+         # Prefer the caller's resolved session key so this write key matches the consume key at the
+         # run_conversation site; derive it here only for tests and legacy standalone callers.
+@@ -1785,7 +1784,13 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
+             joined_transcripts = "\n".join(str(tx) for tx in stt_transcripts if str(tx or "").strip())
+             if joined_transcripts:
+                 authored_base = f"{authored_base}\n{joined_transcripts}" if authored_base else joined_transcripts
++                raw_authored = f"{raw_authored}\n{joined_transcripts}" if raw_authored else joined_transcripts
+         event._authored_user_message = authored_base
++        from gateway.response_filters import display_kind_for_event, is_machinery_display_kind
++
++        synthetic = (event.internal or event.inherit_channel_pin
++                     or is_machinery_display_kind(display_kind_for_event(event)))
++        event.authored_user_message = None if synthetic else raw_authored
+         # After expansion: the quoted reply is someone else's text and stays literal — an
+         # ``@file:`` inside it must never read a local file on the replier's behalf.
+         return self._prepend_inbound_reply_context(event, source, message_text)
+diff --git a/gateway/run_startup.py b/gateway/run_startup.py
+index 48849d3babb4c004c811207524c233adc0e45e3f..9af43c23054aa13fbd56e47d04091d76007a8e8e 100644
+--- a/gateway/run_startup.py
++++ b/gateway/run_startup.py
+@@ -608,6 +608,7 @@ class GatewayStartupMixin:
+                         inbound_coverage=str(ctx.get("inbound_coverage") or "unknown"),
+                         synthetic_reply_thread=bool(ctx.get("synthetic_reply_thread", False)),
+                         user_message_authored=bool(ctx.get("user_message_authored", False)),
++                        authored_user_message=ctx.get("authored_user_message"),
+                     )
+                 )
+             finally:
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+index 135b1cc0d92699094a6b675d120155e81d8df2f1..e7fe92ccef38a0f90119701d8e6a79e488b193d1 100644
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -315,6 +315,7 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
+                 channel_prompt=_turn_channel_prompt, moa_config=getattr(event, "_moa_config", None),
+                 title_user_message=prepared.title_user_message,
+                 persist_user_message=prepared.persist_user_message,
++                authored_user_message=event.authored_user_message,
+                 persist_user_timestamp=prepared.persist_user_timestamp,
+                 persist_user_display_kind=prepared.persist_user_display_kind,
+                 reply_expected=event.reply_expected,
+@@ -1991,6 +1992,10 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
+                 await self._persist_prompt_pins(next_session_key, session_id)
+             next_message_type = getattr(pending_event, "message_type", None)
+         else:
++            from gateway.group_reply_control import inbound_event
++            asked = inbound_event(next_source)
++            if asked is not None:
++                asked.authored_user_message = None
+             # Event-less interrupt/steer follow-ups continue the effective prompt
+             # of the turn they are recursively following.
+             next_channel_prompt = turn_ctx.channel_prompt
+@@ -2052,6 +2057,7 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
+                 event_message_id=next_message_id, inbound_message_id=next_inbound_id,
+                 channel_prompt=next_channel_prompt, message_type=next_message_type,
+                 persist_user_message=next_persist_message,
++                authored_user_message=pending_event.authored_user_message if pending_event is not None else None,
+                 persist_user_display_kind=next_display_kind,
+                 reply_expected=next_reply_expected,
+                 persist_user_display_metadata={
+@@ -2403,6 +2409,7 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
+         reply_expected: Optional[bool] = None,
+         scheduled_heartbeat: bool = False,
+         title_user_message: Optional[str] = None,
++        authored_user_message: str | None = None,
+     ) -> dict[str, Any]:
+         """Run the agent; returns the full run_conversation result dict.
+ 
+@@ -2449,6 +2456,7 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
+             channel_prompt=channel_prompt, moa_config=moa_config,
+             title_user_message=title_user_message,
+             persist_user_message=persist_user_message,
++            authored_user_message=authored_user_message,
+             persist_user_timestamp=persist_user_timestamp,
+             persist_user_display_kind=persist_user_display_kind,
+             reply_expected=reply_expected,
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index 8eafb1862f432fb8ad6dbf140b07705c108df0dd..83b7947cc5fab6b23fb263ce9fa55e62a0077dc0 100644
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -991,6 +991,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+                 kwargs["turn_author"] = (api.get('turn_author') if api is not None else
+                     admission_author.get() or {"id": ctx.source.user_id or None, "name": ctx.source.user_name or None,
+                                                "is_bot": bool(getattr(ctx.source, "is_bot", False))})
++            if ctx.authored_user_message is not None and _accepts_keyword(agent.run_conversation, "authored_user_message"):
++                kwargs["authored_user_message"] = ctx.authored_user_message
+             if ctx.title_user_message is not None:
+                 kwargs["title_user_message"] = ctx.title_user_message
+             if persist_user_message_override is not None:
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index f16a5bd814f7e19136ff4cf7264b3934a45f0f43..2e906f5959a5d4cb27ab9bd155144daf3b2cb716 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -1404,8 +1404,8 @@ class SessionAuthority:
+                     # Uncommitted (unknown or discarded): the user is not told an answer the FIFO lost.
+                     self.pending_deliveries.pop(admission_id, None)
+                     drop_producer_turn(self, admission_id)
+-                from gateway.session_ingress import waiter_replies
+-                waiter_replies(self).pop(admission_id, None)
++                from gateway.session_ingress import finish_waiter_delivery
++                finish_waiter_delivery(self, admission_id, settled_reply=settled is not None and bool(response))
+                 # Taken on every exit, so a turn that never settled leaves no reset for a later one.
+                 reset = self.deferred_resets.pop(live.route, None)
+             await self._run_deferred_reset(live.route, reset)
+diff --git a/gateway/session_ingress.py b/gateway/session_ingress.py
+index ce934649a6d70b6cf5999d7411c0e86769834272..e2c0192c52c6380abe7bf225b6ffc963f3b7d433 100644
+--- a/gateway/session_ingress.py
++++ b/gateway/session_ingress.py
+@@ -4,12 +4,16 @@ import logging
+ from contextvars import ContextVar
+ from contextlib import asynccontextmanager, nullcontext
+ from dataclasses import replace
++from typing import TYPE_CHECKING
+ 
+ from gateway.platforms.event import MessageEvent, ProcessingOutcome
+ from gateway.session_envelope import restore_native
+ from gateway.session_producer_lifecycle import close_producer_turn, producer_turn
+ from hermes_state_runtime import RuntimeStoreError
+ 
++if TYPE_CHECKING:
++    from gateway.session_authority import SessionAuthority
++
+ logger = logging.getLogger(__name__)
+ 
+ admission_author = ContextVar('admission_author', default=None)
+@@ -154,6 +158,16 @@ def waiter_replies(authority):
+     return _registry(authority, 'waiter_replies')
+ 
+ 
++def finish_waiter_delivery(authority: "SessionAuthority", admission_id: str, *, settled_reply: bool) -> None:
++    """Hand delivery facts to the transport event waiting on this now-settled admission."""
++    delivery = waiter_replies(authority).pop(admission_id, None)
++    adopter = _marker_adopters(authority).get(admission_id)
++    if settled_reply and adopter is not None and delivery is not None:
++        _, executed, _, _, _ = delivery
++        if executed._turn_id:
++            adopter.completed_delivery_event = executed
++
++
+ def retain_unsettled_delivery(authority, admission_id):
+     """Settlement could not commit and the turn is fenced ``unknown``, but this owner keeps its
+     captured answer for Discard (``resolve_unknown``). The reply stays owed to its destination,
+diff --git a/gateway/slash_commands_goals.py b/gateway/slash_commands_goals.py
+index e7391067b368316bf535915bdef43f37764d450c..cbd54d13acad5358f8bc2ec9912d93028a5fc911 100644
+--- a/gateway/slash_commands_goals.py
++++ b/gateway/slash_commands_goals.py
+@@ -7,6 +7,7 @@ import logging
+ 
+ from agent.i18n import t
+ from gateway.platforms.event import MessageEvent, MessageType
++from gateway.session import resolved_scene_chat_type
+ 
+ # Log-record parity with gateway/run.py and the origin module.
+ logger = logging.getLogger("gateway.run")
+@@ -100,6 +101,9 @@ class GatewayGoalCommandsMixin:
+                     channel_prompt=event.channel_prompt if kickoff else None,
+                     auto_skill=event.auto_skill if kickoff else None,
+                     inherit_channel_pin=not kickoff,
++                    authored_text=(event.get_authored_command_args()
++                                   if kickoff and resolved_scene_chat_type(event.source) in {"dm", "private", "direct"}
++                                   else None),
+                 )
+                 self._enqueue_fifo(quick_key, turn, adapter)
+         except Exception as exc:
+diff --git a/gateway/turn_context.py b/gateway/turn_context.py
+index 805acf1035642c3c329a192dbd4d998dccd32ded..9ab1914a13def34ce4b7edc65b878c23eec027bc 100644
+--- a/gateway/turn_context.py
++++ b/gateway/turn_context.py
+@@ -61,6 +61,7 @@ class TurnContext:
+     moa_config: Optional[dict] = None
+     title_user_message: Optional[str] = None
+     persist_user_message: Optional[Any] = None
++    authored_user_message: str | None = None
+     persist_user_timestamp: Optional[float] = None
+     # display_kind of the persisted user row for a self-injected turn; DB-only, never sent.
+     # "internal_notification" for async-delegation/background notifications (#82888).
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index 99f0b660de3e1701a46d92f28fe14cd0065a1dc2..b4236586fa8859263d1b691af20065201d963fed 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -1491,6 +1491,8 @@ class DeliveryReceipt:
+     # True when the host preserved the speaker's pre-decoration authored text in ``user_message``
+     # so downstream consumers never strip user-typed bracketed text.
+     user_message_authored: bool = False
++    # Trusted turn input before transport decoration. Empty means a message had no authored text.
++    authored_user_message: str | None = None
+ 
+ 
+ DeliveryReceiptHandler = Callable[[DeliveryReceipt], None]
+diff --git a/tests/gateway/test_queued_final_ledger.py b/tests/gateway/test_queued_final_ledger.py
+index 9764ce25abb0b2a7639ddb53dda5afa996c8a1c2..e313cbd89d9b11eb9e8ebf51c6af36154be2f851 100644
+--- a/tests/gateway/test_queued_final_ledger.py
++++ b/tests/gateway/test_queued_final_ledger.py
+@@ -31,6 +31,8 @@ import pytest
+ from gateway import delivery_ledger as dl
+ from gateway.config import Platform, PlatformConfig
+ from gateway.platforms.base import BasePlatformAdapter, SendResult
++from gateway.platforms.event import MessageEvent
++from gateway.session import SessionSource
+ 
+ SESSION_KEY = "agent:main:telegram:dm:5230977008"
+ TOPIC_SESSION_KEY = "agent:main:telegram:group:-1001:topic:7"
+@@ -60,10 +62,8 @@ def _rows():
+ 
+ 
+ def _source(*, chat_id=CHAT, thread_id=None, chat_type="dm"):
+-    # parent_chat_id is a real SessionSource field; the queued-followup path reads it to pin the
+-    # channel inputs, so the stub carries it like every real source does.
+-    return SimpleNamespace(platform=Platform.TELEGRAM, chat_id=chat_id, thread_id=thread_id,
+-                           chat_type=chat_type, parent_chat_id=None)
++    return SessionSource(platform=Platform.TELEGRAM, chat_id=chat_id, thread_id=thread_id,
++                         chat_type=chat_type)
+ 
+ 
+ def _telegram_adapter(send_result=None):
+@@ -211,9 +211,7 @@ def _chain_runner_and_ctx(followup_return):
+         source=topic, session_id="sid", session_key=TOPIC_SESSION_KEY, run_generation=1,
+         _interrupt_depth=0, history=[], _status_thread_metadata={"thread_id": "7"},
+         context_prompt=None, result_holder=[None])
+-    pending_event = SimpleNamespace(
+-        source=topic, message_id="6002", channel_prompt=None, message_type=None,
+-        internal=False, metadata={}, reply_expected=None)
++    pending_event = MessageEvent(text="hi again", source=topic, message_id="6002")
+     return GatewayRunner, runner, turn_ctx, pending_event
+ 
+ 
+@@ -239,9 +237,7 @@ async def test_a_chained_queued_turn_carries_its_own_inbound_id():
+         source=topic, session_id="sid", session_key=TOPIC_SESSION_KEY, run_generation=1,
+         _interrupt_depth=0, history=[], _status_thread_metadata={"thread_id": "7"},
+         context_prompt=None, result_holder=[None])
+-    pending_event = SimpleNamespace(
+-        source=topic, message_id="6002", channel_prompt=None, message_type=None,
+-        internal=False, metadata={}, reply_expected=None)
++    pending_event = MessageEvent(text="hi again", source=topic, message_id="6002")
+ 
+     await GatewayRunner._run_agent_queued_followup(
+         runner, turn_ctx, adapter=None, pending="hi again", pending_event=pending_event,
+@@ -267,8 +263,6 @@ async def test_the_terminal_turn_of_a_chain_is_ledgered_under_its_own_inbound_id
+     turn's own inbound id so the rows stay distinct. ``_send_with_retry`` is stubbed here because
+     the retry ladder is covered elsewhere and this pins the ledger identity only.
+     """
+-    from gateway.platforms.base import MessageEvent
+-
+     same_text = "Done."
+     adapter = _telegram_adapter()
+     # Turn A (inbound 101): its queued final is refused by flood control and stays outstanding.
+@@ -317,8 +311,6 @@ async def test_a_deeper_chain_keeps_the_innermost_inbound_id():
+ async def test_ephemeral_delete_targets_the_adapter_that_sent_the_final(tmp_path, monkeypatch):
+     """A reconnect between the send and the delete swaps the runner's live adapter; the delete
+     must still go to the transport that produced ``result.message_id``."""
+-    from gateway.platforms.event import MessageEvent
+-
+     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+     sender = _telegram_adapter()
+     replacement = _telegram_adapter()
+diff --git a/website/docs/user-guide/features/hooks.md b/website/docs/user-guide/features/hooks.md
+index dfb103090c5961d1d6d956774a3519db6fde783c..557d09cf77283a908afa2c8df020378753663089 100644
+--- a/website/docs/user-guide/features/hooks.md
++++ b/website/docs/user-guide/features/hooks.md
+@@ -690,6 +690,7 @@ def my_callback(session_id: str, user_message: str, conversation_history: list,
+ |-----------|------|-------------|
+ | `session_id` | `str` | Unique identifier for the current session |
+ | `user_message` | `str \| list` | The user's original message for this turn (before any skill injection). A multimodal turn (image or other attachment) is the list of content parts, exactly as sent |
++| `authored_user_message` | `str \| None` | The gateway's admitted speaker text before reply context and attachment descriptions are added. Includes voice transcription when available. An empty string means the message contained no authored text. `None` means no separate authored input is available. |
+ | `conversation_history` | `list` | Copy of the full message list (OpenAI format: `[{"role": "user", "content": "..."}]`) |
+ | `is_first_turn` | `bool` | `True` if this is the first turn of a new session, `False` on subsequent turns |
+ | `model` | `str` | The model identifier (e.g. `"anthropic/claude-sonnet-4.6"`) |

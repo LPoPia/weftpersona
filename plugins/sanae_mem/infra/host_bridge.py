@@ -10,13 +10,15 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, fields as dataclass_fields
+from functools import partial
+import json
 import logging
 import os
 import sqlite3
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Protocol, TypeVar, runtime_checkable
 
 from .contracts import ViveMindError
 
@@ -24,37 +26,55 @@ logger = logging.getLogger(__name__)
 
 try:
     import hermes_host_contracts as _hc
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name != "hermes_host_contracts":
+        raise
     _hc = None  # type: ignore[assignment]
 
 try:
     import hermes_test_isolation as _hti
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name != "hermes_test_isolation":
+        raise
     _hti = None  # type: ignore[assignment]
 
-try:
+if TYPE_CHECKING:
+    from hermes_host_contracts import (
+        BackgroundImageGrant, BackgroundImageTask, BoundDeliveryResult, ConversationSnapshot,
+        CronPreAgentSuppression, DeliveryReceipt, DetachedTurnResult,
+        ImagePolicy, ManagedCronResult, ManagedCronTurn, Prelude, ProfileClockTick,
+    )
     from agent.memory_provider import MemoryProvider, RecallStatus, ctx_bound, spawn_context_thread
-except ImportError:
-    class MemoryProvider:
-        """Standalone base for the provider's own lifecycle implementation."""
+    from hermes_host_contracts import (
+        InboundHoldDecision,
+        InboundHoldPolicy,
+        InboundHoldRequest as InboundHoldRequest,
+    )
+else:
+    try:
+        from agent.memory_provider import MemoryProvider, RecallStatus, ctx_bound, spawn_context_thread
+    except ImportError:
+        class MemoryProvider:
+            """Standalone base for the provider's own lifecycle implementation."""
 
-    @dataclass(frozen=True)
-    class RecallStatus:
-        provider_label: str
-        count: int
-        glyph: str = "🧠"
+        @dataclass(frozen=True)
+        class RecallStatus:
+            provider_label: str
+            count: int
+            glyph: str = "🧠"
 
-    def ctx_bound(fn):
-        context = copy_context()
-        return lambda *args, **kwargs: context.run(fn, *args, **kwargs)
+        def ctx_bound(fn):
+            context = copy_context()
+            return lambda *args, **kwargs: context.run(fn, *args, **kwargs)
 
-    def spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
-        return threading.Thread(target=ctx_bound(target), name=name, daemon=daemon,
-                                args=args, kwargs=kwargs)
+        def spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
+            return threading.Thread(target=ctx_bound(target), name=name, daemon=daemon,
+                                    args=args, kwargs=kwargs)
 
 
 class _StandaloneTurnEnvelope(SimpleNamespace):
     is_messaging_surface: bool = False
+    turn_id: str = ""
 
 
 _turn_envelope: ContextVar[_StandaloneTurnEnvelope | None] = ContextVar(
@@ -64,7 +84,7 @@ _hermes_home_override: ContextVar[Path | None] = ContextVar("vivemind_hermes_hom
 
 
 class HostConfigParseError(ViveMindError, ValueError):
-    """Raised when ``config.yaml`` cannot be parsed by any available YAML/JSON loader."""
+    """Host configuration exists but cannot be read or used."""
 
 
 def _host_contract_fn(name: str) -> Callable[..., Any] | None:
@@ -96,11 +116,7 @@ def _register_host_contract(name: str, *args: Any) -> bool:
     fn = _host_contract_fn(name)
     if fn is None:
         return False
-    try:
-        fn(*args)
-    except Exception:
-        logger.exception("host_bridge: %s failed", name)
-        raise
+    fn(*args)
     return True
 
 
@@ -153,115 +169,66 @@ def get_subprocess_home() -> Path:
                 or str(get_hermes_home())).expanduser()
 
 
-@dataclass(frozen=True)
-class _ParseLocation:
-    line: int | None = None
-    column: int | None = None
-    position: int | None = None
+def load_profile_soul_prompt(home: Path) -> str | None:
+    fn = _host_contract_fn("load_profile_soul_prompt")
+    if fn is None:
+        return None
+    soul = fn(home)
+    return soul if isinstance(soul, str) and soul.strip() else None
 
 
-def _extract_parse_location(exc: BaseException | None) -> _ParseLocation:
-    """Return 1-based line/column or byte/char position for known parse exceptions."""
-    if exc is None:
-        return _ParseLocation()
-    import json
-
-    if isinstance(exc, json.JSONDecodeError):
-        return _ParseLocation(line=exc.lineno, column=exc.colno)
-    try:
-        import yaml
-        from yaml.reader import ReaderError as PyYamlReaderError
-    except ImportError:
-        yaml = None  # type: ignore[assignment]
-        PyYamlReaderError = None  # type: ignore[assignment,misc]
-    if yaml is not None and isinstance(exc, yaml.MarkedYAMLError):
-        mark = exc.problem_mark or exc.context_mark
-        if mark is not None:
-            return _ParseLocation(line=mark.line + 1, column=mark.column + 1)
-    if PyYamlReaderError is not None and isinstance(exc, PyYamlReaderError):
-        if isinstance(exc.position, int):
-            return _ParseLocation(position=exc.position)
-    try:
-        from ruamel.yaml.error import MarkedYAMLError as RuamelMarkedYAMLError
-        from ruamel.yaml.reader import ReaderError as RuamelReaderError
-    except ImportError:
-        RuamelMarkedYAMLError = None  # type: ignore[assignment,misc]
-        RuamelReaderError = None  # type: ignore[assignment,misc]
-    if RuamelMarkedYAMLError is not None and isinstance(exc, RuamelMarkedYAMLError):
-        mark = exc.problem_mark or exc.context_mark
-        if mark is not None:
-            return _ParseLocation(line=mark.line + 1, column=mark.column + 1)
-    if RuamelReaderError is not None and isinstance(exc, RuamelReaderError):
-        if isinstance(exc.position, int):
-            return _ParseLocation(position=exc.position)
-    return _ParseLocation()
+def load_profile_personality_prompt(home: Path) -> str | None:
+    fn = _host_contract_fn("load_profile_personality_prompt")
+    if fn is None:
+        return None
+    prompt = fn(home)
+    return prompt if isinstance(prompt, str) and prompt.strip() else None
 
 
-def _format_parse_error_detail(
-    cause_name: str,
-    location: _ParseLocation,
-) -> str:
-    """Format a sanitized parse-error summary containing only class name and position."""
-    if location.line is not None and location.column is not None:
-        loc_str = f"line {location.line}, column {location.column}"
-    elif location.line is not None:
-        loc_str = f"line {location.line}"
-    elif location.position is not None:
-        loc_str = f"position {location.position}"
-    else:
-        loc_str = ""
-    if cause_name and loc_str:
-        return f"{cause_name} at {loc_str}"
-    return cause_name or loc_str
+def current_restricted_audience() -> str:
+    fn = _host_contract_fn("current_restricted_turn_policy")
+    if fn is None:
+        return ""
+    policy = fn()
+    if policy is None:
+        return ""
+    audience = policy.audience
+    return audience if isinstance(audience, str) else ""
 
 
 def _load_yaml_text(raw: str) -> Any:
     try:
-        import yaml
-    except ImportError:
-        yaml = None  # type: ignore[assignment]
-    if yaml is not None:
-        safe_load = yaml.safe_load
+        from yaml import YAMLError, safe_load
+    except ModuleNotFoundError as exc:
+        if exc.name != "yaml":
+            raise
         try:
-            return safe_load(raw)
-        except (
-            yaml.YAMLError,
-            ValueError,
-            LookupError,
-            TypeError,
-            AttributeError,
-            ArithmeticError,
-            RecursionError,
-        ) as exc:
-            raise HostConfigParseError(
-                _format_parse_error_detail(type(exc).__name__, _extract_parse_location(exc))
-            ) from exc
+            from ruamel.yaml import YAML
+            from ruamel.yaml.error import YAMLError
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"ruamel", "ruamel.yaml"}:
+                raise
+            load = json.loads
+            YAMLError = json.JSONDecodeError
+        else:
+            load = YAML(typ="safe").load
+    else:
+        load = safe_load
     try:
-        from ruamel.yaml import YAML, YAMLError
-    except ImportError:
-        import json
-
-        try:
-            return json.loads(raw)
-        except (ValueError, TypeError, RecursionError) as exc:
-            raise HostConfigParseError(
-                _format_parse_error_detail(type(exc).__name__, _extract_parse_location(exc))
-            ) from exc
-    loader = YAML(typ="safe").load
-    try:
-        return loader(raw)
-    except (
-        YAMLError,
-        ValueError,
-        LookupError,
-        TypeError,
-        AttributeError,
-        ArithmeticError,
-        RecursionError,
-    ) as exc:
-        raise HostConfigParseError(
-            _format_parse_error_detail(type(exc).__name__, _extract_parse_location(exc))
-        ) from exc
+        return load(raw)
+    except (YAMLError, ValueError, LookupError, TypeError, AttributeError, ArithmeticError, RecursionError) as exc:
+        detail = type(exc).__name__
+        if isinstance(exc, json.JSONDecodeError):
+            detail += f" at line {exc.lineno}, column {exc.colno}"
+        else:
+            mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+            position = getattr(exc, "position", None)
+            if mark is not None:
+                detail += f" at line {mark.line + 1}, column {mark.column + 1}"
+            elif isinstance(position, int):
+                detail += f" at position {position}"
+        # YAML exception messages may quote configuration values.
+        raise HostConfigParseError(detail) from None
 
 
 def load_host_config(home: Path | None = None) -> dict[str, Any]:
@@ -270,51 +237,34 @@ def load_host_config(home: Path | None = None) -> dict[str, Any]:
         raw = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return {}
-    except (OSError, UnicodeError) as exc:
-        if isinstance(exc, UnicodeDecodeError):
-            detail = f"{type(exc).__name__} at byte {exc.start}"
-        elif isinstance(exc, OSError) and exc.errno is not None:
-            detail = f"{type(exc).__name__} (errno {exc.errno})"
-        else:
-            detail = type(exc).__name__
-        logger.warning(
-            "host_bridge: failed to read host config %s (%s)",
-            path,
-            detail,
-        )
-        return {}
+    except UnicodeDecodeError as exc:
+        raise HostConfigParseError(f"{path}: UnicodeDecodeError at byte {exc.start}") from None
+    except OSError as exc:
+        raise HostConfigParseError(f"{path}: {type(exc).__name__} (errno {exc.errno})") from None
     if not raw.strip():
         return {}
     try:
         value = _load_yaml_text(raw)
     except HostConfigParseError as exc:
-        cause = exc.__cause__
-        cause_name = type(cause).__name__ if cause is not None else ""
-        detail = _format_parse_error_detail(cause_name, _extract_parse_location(cause))
-        if detail:
-            logger.warning(
-                "host_bridge: failed to parse host config %s (%s: %s)",
-                path,
-                type(exc).__name__,
-                detail,
-            )
-        else:
-            logger.warning(
-                "host_bridge: failed to parse host config %s (%s)",
-                path,
-                type(exc).__name__,
-            )
-        return {}
+        raise HostConfigParseError(f"{path}: {exc}") from None
     if value is None:
         return {}
-    if not isinstance(value, Mapping):
-        logger.warning(
-            "host_bridge: host config %s root must be a mapping, got %s",
-            path,
-            type(value).__name__,
-        )
-        return {}
+    if not isinstance(value, Mapping) or any(not isinstance(key, str) for key in value):
+        raise HostConfigParseError(f"{path}: root must be a mapping with string keys")
+    for section in ("plugins", "memory", "display"):
+        if section in value and value[section] is not None and not isinstance(value[section], Mapping):
+            raise HostConfigParseError(f"{path}: {section} must be a mapping")
     return dict(value)
+
+
+def load_plugin_config(home: Path | None = None) -> dict[str, Any]:
+    plugins = load_host_config(home).get("plugins") or {}
+    config = plugins.get("sanae_mem")
+    if config is None:
+        return {}
+    if not isinstance(config, Mapping) or any(not isinstance(key, str) for key in config):
+        raise HostConfigParseError("plugins.sanae_mem must be a mapping with string keys")
+    return dict(config)
 
 
 def resolve_plugin_context(ctx: Any, plugin_id: str = "sanae_mem") -> Any:
@@ -386,10 +336,15 @@ def pause_plugin_cron_job(job_id: str, *, reason: str = "") -> dict[str, Any] | 
 def sync_plugin_cron_job(*, name: str, enabled: bool,
                          match_fn: Callable[[Mapping[str, Any]], bool], refresh: bool = False,
                          paused_reason: str = "Disabled by plugin configuration",
+                         migrate_prompts: tuple[str, ...] = (),
                          **settings: Any) -> dict[str, Any] | None:
     fn = _host_contract_fn("sync_plugin_cron_job")
     if fn is None:
         return None
+    if migrate_prompts:
+        return fn(name=name, enabled=enabled, match_fn=match_fn,
+                  refresh=refresh, paused_reason=paused_reason,
+                  migrate_prompts=migrate_prompts, **settings)
     return fn(name=name, enabled=enabled, match_fn=match_fn,
               refresh=refresh, paused_reason=paused_reason, **settings)
 
@@ -447,76 +402,69 @@ def is_test_session_id(session_id: str | None) -> bool:
 
 def is_test_isolated_turn(session_id: str | None = None) -> bool:
     sid = str(session_id or "").strip()
-    if sid.startswith("T:"):
+    if sid.startswith(("T:", "test_")) or ":test:" in sid:
         return True
-    is_test_session = _test_isolation_fn("is_test_session")
-    if is_test_session is not None:
-        try:
-            if is_test_session(sid or None):
-                return True
-        except Exception:
-            logger.warning(
-                "host_bridge: hermes_test_isolation.is_test_session failed for session_id=%r",
-                sid or None,
-                exc_info=True,
-            )
-    get_envelope = _host_contract_fn("current_turn_envelope")
-    if get_envelope is not None:
-        try:
-            env = get_envelope()
-        except Exception:
-            logger.warning(
-                "host_bridge: current_turn_envelope failed in is_test_isolated_turn",
-                exc_info=True,
-            )
-        else:
-            if env is not None and bool(getattr(env, "is_test_isolated", False)):
-                return True
-    return False
+    checker = _test_isolation_fn("is_test_session")
+    try:
+        return bool((checker is not None and checker(sid or None))
+                    or ((envelope := current_chat_fields()) is not None and envelope.is_test_isolated))
+    except (OSError, ValueError, sqlite3.Error, RuntimeError):
+        logger.warning("host_bridge: test isolation could not be established; denying writes", exc_info=True)
+        return True
 
 
 def current_turn_envelope() -> Any | None:
     fn = _host_contract_fn("current_turn_envelope")
-    if fn is None:
-        return _turn_envelope.get()
-    try:
-        return fn()
-    except Exception:
-        logger.warning("host_bridge: current_turn_envelope failed", exc_info=True)
-        return None
+    return fn() if fn is not None else _turn_envelope.get()
+
+
+def current_chat_fields() -> HostChatFields | None:
+    envelope = current_turn_envelope()
+    return host_chat_fields(envelope) if envelope is not None else None
 
 
 def current_turn_is_messaging_surface() -> bool:
-    envelope = _hc.current_turn_envelope() if _hc is not None else _turn_envelope.get()
+    envelope = current_turn_envelope()
     return envelope is not None and envelope.is_messaging_surface
 
 
 @dataclass(frozen=True)
 class HostChatFields:
-    platform: str
-    chat_type: str
-    chat_id: str
-    sender_id: str
-    sender_id_alt: str
-    session_key: str
-    message_id: str
-    scope_id: str
-    parent_chat_id: str
-    reply_to_message_id: str
-    occurred_at: str
-    inbound_coverage: str
-    is_bot: bool | None
-    thread_visibility: str
-    profile: str
-    thread_id: str
-    session_id: str
-    source: str
-    synthetic_reply_thread: bool
-    restricted: bool
+    platform: str = ""
+    chat_type: str = ""
+    chat_id: str = ""
+    sender_id: str = ""
+    sender_id_alt: str = ""
+    session_key: str = ""
+    message_id: str = ""
+    scope_id: str = ""
+    parent_chat_id: str = ""
+    reply_to_message_id: str = ""
+    occurred_at: str = ""
+    inbound_coverage: str = ""
+    is_bot: bool | None = None
+    thread_visibility: str = ""
+    profile: str = ""
+    thread_id: str = ""
+    session_id: str = ""
+    source: str = ""
+    synthetic_reply_thread: bool = False
+    restricted: bool = False
     is_delegated_child: bool = False
 
+    restricted_audience: str = ""
+    is_cron: bool = False
+    is_test_isolated: bool = False
+    is_messaging_surface: bool = False
+    session_context_engaged: bool = False
+    turn_id: str = ""
+    sender_name: str = ""
+    write_origin: str = ""
+    scene_chat_type: str = ""
 
 def host_chat_fields(envelope: object) -> HostChatFields:
+    if isinstance(envelope, HostChatFields):
+        return envelope
     def text(field: str, *, strip: bool = True) -> str:
         value = str(getattr(envelope, field, "") or "")
         return value.strip() if strip else value
@@ -545,12 +493,76 @@ def host_chat_fields(envelope: object) -> HostChatFields:
         synthetic_reply_thread=getattr(envelope, "synthetic_reply_thread", False) is True,
         restricted=bool(delegated or getattr(envelope, "restricted_audience", "")),
         is_delegated_child=delegated,
+        restricted_audience=text("restricted_audience"),
+        is_cron=bool(getattr(envelope, "is_cron", False)),
+        is_test_isolated=bool(getattr(envelope, "is_test_isolated", False)),
+        is_messaging_surface=bool(getattr(envelope, "is_messaging_surface", False)),
+        session_context_engaged=bool(getattr(envelope, "session_context_engaged", False)),
+        turn_id=text("turn_id"),
+        sender_name=text("sender_name"),
+        write_origin=text("write_origin"),
+    )
+
+
+def host_session_source_fields(source: object, profile: str | None = None) -> HostChatFields:
+    def text(field: str) -> str:
+        return str(getattr(source, field, "") or "").strip()
+
+    platform = getattr(source, "platform", "")
+    scene = text("scene_chat_type").lower()
+    bot = getattr(source, "is_bot", None)
+    return HostChatFields(
+        platform=str(getattr(platform, "value", platform) or "").strip().lower(),
+        chat_type=text("chat_type").lower(), scene_chat_type=scene,
+        chat_id=text("chat_id"), thread_id=text("thread_id"),
+        sender_id=text("user_id"), sender_id_alt=text("user_id_alt"),
+        message_id=text("message_id"), scope_id=text("scope_id"),
+        parent_chat_id=text("parent_chat_id"), reply_to_message_id=text("reply_to_message_id"),
+        occurred_at=text("occurred_at"), inbound_coverage=text("inbound_coverage") or "unknown",
+        is_bot=bot if isinstance(bot, bool) else None,
+        thread_visibility=text("thread_visibility") or "unknown",
+        profile=profile or text("profile"),
+        synthetic_reply_thread=getattr(source, "synthetic_reply_thread", False) is True,
+    )
+
+
+@dataclass(frozen=True)
+class HostInboundMessage:
+    source: HostChatFields | None
+    text: str
+    authored_text: str
+    message_type: str
+    has_media: bool
+    internal: bool
+    command: bool
+    reply_id: str
+    reply_text: str
+
+
+def host_inbound_message(event: object) -> HostInboundMessage:
+    source = getattr(event, "source", None)
+    fields = host_session_source_fields(source) if source is not None else None
+    message_type = getattr(event, "message_type", None)
+    text = getattr(event, "text", "")
+    authored_text = getattr(event, "authored_text", None)
+    command = getattr(event, "get_command", None)
+    text = text if isinstance(text, str) else ""
+    return HostInboundMessage(
+        source=fields, text=text,
+        authored_text=authored_text if isinstance(authored_text, str) else text,
+        message_type=str(getattr(message_type, "value", message_type) or "text").strip().lower(),
+        has_media=bool(getattr(event, "media_urls", None) or getattr(event, "media_types", None)),
+        internal=bool(getattr(event, "internal", False)),
+        command=bool(callable(command) and command()),
+        reply_id=str(getattr(event, "reply_to_message_id", None)
+                     or (fields.reply_to_message_id if fields else "")).strip(),
+        reply_text=str(getattr(event, "reply_to_text", "") or "").strip(),
     )
 
 
 def is_delegated_child_turn() -> bool:
-    envelope = current_turn_envelope()
-    return bool(envelope is not None and getattr(envelope, "is_delegated_child", False))
+    envelope = current_chat_fields()
+    return envelope is not None and envelope.is_delegated_child
 
 
 def current_cron_binding() -> tuple[str, str, str] | None:
@@ -558,60 +570,279 @@ def current_cron_binding() -> tuple[str, str, str] | None:
     env = verified_cron_envelope()
     if env is None:
         return None
-    try:
-        if env.job_id and env.execution_id and not env.cancelled:
-            return (str(env.session_id or ""), str(env.job_id), str(env.execution_id))
-    except AttributeError:
-        logger.warning(
-            "host_bridge: malformed cron envelope returned by host (%s)",
-            type(env).__name__,
-            exc_info=True,
-        )
+    if env.job_id and env.execution_id and not env.cancelled:
+        return (env.session_id, env.job_id, env.execution_id)
     return None
 
 
-def verified_cron_envelope() -> Any | None:
+class CronExecutionIdentity(Protocol):
+    @property
+    def job_id(self) -> str: ...
+    @property
+    def execution_id(self) -> str: ...
+    @property
+    def profile(self) -> str: ...
+
+
+class VerifiedCronEnvelope(CronExecutionIdentity, Protocol):
+    @property
+    def session_id(self) -> str: ...
+    @property
+    def profile_home(self) -> str: ...
+    @property
+    def activity_class(self) -> str: ...
+    @property
+    def bound_owner(self) -> str: ...
+    @property
+    def is_runnable(self) -> bool: ...
+    @property
+    def cancelled(self) -> bool: ...
+    @property
+    def verified(self) -> bool: ...
+
+
+def verified_cron_envelope() -> VerifiedCronEnvelope | None:
     """Return the public contract's current verified cron identity, when available."""
     fn = _host_contract_fn("current_cron_envelope")
-    if fn is None:
-        return None
-    try:
-        return fn(reload_live_state=True)
-    except Exception:
-        logger.warning("host_bridge: current_cron_envelope failed", exc_info=True)
-        return None
+    return fn(reload_live_state=True) if fn is not None else None
 
 
 def resolve_task_cwd(task_id: str = "default") -> list[Path]:
     """Resolve candidate workspace CWDs for relative file-tool path checks."""
-    candidates: list[Path] = []
     fn = _host_contract_fn("resolve_task_cwd")
-    if fn is not None:
-        try:
-            resolved = fn(task_id or None)
-        except Exception:
-            logger.warning(
-                "host_bridge: resolve_task_cwd failed for task_id=%r",
-                task_id,
-                exc_info=True,
+    if fn is None:
+        return [Path.cwd()]
+    resolved = Path(fn(task_id or None)).expanduser()
+    if not resolved.is_absolute():
+        raise ValueError("Host task CWD must be absolute")
+    return [resolved]
+
+
+def _is_finite_float(value: float) -> bool:
+    return type(value) is float and value == value and value not in (float("inf"), float("-inf"))
+
+
+@dataclass(frozen=True)
+class VerifiedCronSend:
+    row_id: int
+    execution_id: str
+    job_id: str
+    platform: str
+    target: str
+    chat_id: str
+    thread_id: str
+    delivered_at: float
+    text: str
+    bound_owner: str = ""
+    activity_class: str = ""
+    message_id: str = ""
+
+    def __post_init__(self) -> None:
+        if type(self.row_id) is not int:
+            raise TypeError(
+                f"VerifiedCronSend.row_id must be exact int, got {type(self.row_id).__name__}"
             )
-            resolved = None
-        if resolved:
-            try:
-                p = Path(resolved).expanduser()
-            except (TypeError, ValueError, RuntimeError) as exc:
-                logger.warning(
-                    "host_bridge: invalid task cwd %r (%s: %s)",
-                    resolved,
-                    type(exc).__name__,
-                    exc,
+        for field_name, field_value in (
+            ("execution_id", self.execution_id),
+            ("job_id", self.job_id),
+            ("platform", self.platform),
+            ("target", self.target),
+            ("chat_id", self.chat_id),
+            ("thread_id", self.thread_id),
+            ("text", self.text),
+            ("bound_owner", self.bound_owner),
+            ("activity_class", self.activity_class),
+            ("message_id", self.message_id),
+        ):
+            if type(field_value) is not str:
+                raise TypeError(
+                    f"VerifiedCronSend.{field_name} must be exact str, got {type(field_value).__name__}"
                 )
-            else:
-                if p.is_absolute() and p not in candidates:
-                    candidates.append(p)
-    if not candidates:
-        candidates.append(Path.cwd())
-    return candidates
+        if type(self.delivered_at) is not float:
+            raise TypeError(
+                f"VerifiedCronSend.delivered_at must be exact float, got {type(self.delivered_at).__name__}"
+            )
+        if not _is_finite_float(self.delivered_at):
+            raise ValueError("VerifiedCronSend.delivered_at must be finite")
+
+
+def _verified_cron_send_from_row(row: Mapping[str, Any]) -> VerifiedCronSend | None:
+    raw_id = row.get("id")
+    if raw_id is None:
+        row_id = 0
+    elif isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)):
+        logger.warning(
+            "host_bridge: ignoring verified cron send row with invalid id=%r",
+            raw_id,
+        )
+        return None
+    else:
+        try:
+            row_id = int(raw_id)
+        except ValueError:
+            logger.warning(
+                "host_bridge: ignoring verified cron send row with invalid id=%r",
+                raw_id,
+            )
+            return None
+    raw_stamp = row.get("delivered_at")
+    try:
+        stamp = float(raw_stamp if raw_stamp is not None else 0.0)
+    except (TypeError, ValueError):
+        logger.warning(
+            "host_bridge: ignoring verified cron send row with invalid delivered_at=%r",
+            raw_stamp,
+        )
+        return None
+    if not _is_finite_float(stamp):
+        logger.warning(
+            "host_bridge: ignoring verified cron send row with invalid delivered_at=%r",
+            raw_stamp,
+        )
+        return None
+    return VerifiedCronSend(
+        row_id=row_id,
+        execution_id=str(row.get("execution_id") or ""),
+        job_id=str(row.get("job_id") or ""),
+        platform=str(row.get("platform") or ""),
+        target=str(row.get("target") or ""),
+        chat_id=str(row.get("chat_id") or ""),
+        thread_id=str(row.get("thread_id") or ""),
+        delivered_at=stamp,
+        text=str(row.get("delivered_text") or ""),
+        bound_owner=str(row.get("bound_owner") or ""),
+        activity_class=str(row.get("activity_class") or ""),
+        message_id=str(row.get("message_id") or ""),
+    )
+
+
+def _connect_readonly_ro(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        db_path.resolve().as_uri() + "?mode=ro",
+        uri=True,
+        timeout=10.0,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA query_only=ON")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _read_verified_cron_send_rows_ro(
+    *,
+    bound_owner: str,
+    platform: str,
+    chat_id: str,
+    thread_id: str | None,
+    activity_class: str | None,
+    since_ts: float | None,
+    until_ts: float | None,
+    limit: int | None,
+) -> list[dict[str, Any]]:
+    from contextlib import closing
+
+    db_file = get_hermes_home().resolve() / "cron" / "verified_sends.db"
+    try:
+        db_file.stat()
+    except FileNotFoundError:
+        return []
+    with closing(_connect_readonly_ro(db_file)) as conn:
+        columns = {
+            str(col["name"])
+            for col in conn.execute("PRAGMA table_info(verified_cron_sends)")
+        }
+        if not columns:
+            raise sqlite3.OperationalError("no such table: verified_cron_sends")
+        clauses: list[str] = ["bound_owner = ?"]
+        params: list[Any] = [bound_owner]
+        if since_ts is not None:
+            clauses.append("delivered_at >= ?")
+            params.append(float(since_ts))
+        if until_ts is not None:
+            clauses.append("delivered_at <= ?")
+            params.append(float(until_ts))
+        if platform:
+            clauses.append("platform = ?")
+            params.append(platform)
+        if activity_class is not None:
+            clauses.append("activity_class = ?")
+            params.append(activity_class)
+        if thread_id is not None:
+            if "thread_id" in columns:
+                clauses.append("thread_id = ?")
+                params.append(thread_id)
+            elif thread_id != "":
+                return []
+        if chat_id:
+            if "chat_id" not in columns:
+                return []
+            clauses.append("chat_id = ?")
+            params.append(chat_id)
+        where = f" WHERE {' AND '.join(clauses)}"
+        sql = f"SELECT * FROM verified_cron_sends{where} ORDER BY delivered_at DESC, id DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(1, int(limit)))
+        return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def query_verified_cron_send_records(
+    *,
+    bound_owner: str,
+    platform: str = "",
+    chat_id: str = "",
+    thread_id: str | None = None,
+    activity_class: str | None = None,
+    since_ts: float | None = None,
+    until_ts: float | None = None,
+    limit: int | None = None,
+    raise_on_error: bool = True,
+) -> tuple[VerifiedCronSend, ...]:
+    """Read transport-confirmed cron send records cleanly (read-only when DB exists)."""
+    if not bound_owner:
+        return ()
+    try:
+        rows = _read_verified_cron_send_rows_ro(
+            bound_owner=bound_owner, platform=platform, chat_id=chat_id,
+            thread_id=thread_id, activity_class=activity_class, since_ts=since_ts,
+            until_ts=until_ts, limit=limit,
+        )
+    except (sqlite3.Error, OSError, UnicodeError):
+        logger.warning("host_bridge: query_verified_cron_sends failed", exc_info=True)
+        if raise_on_error:
+            raise
+        return ()
+    out: list[VerifiedCronSend] = []
+    for row in rows:
+        record = _verified_cron_send_from_row(row)
+        if record is not None:
+            out.append(record)
+    out.sort(key=lambda item: (item.delivered_at, item.row_id))
+    return tuple(out)
+
+
+def latest_chat_send_time(
+    *, owner: str, platform: str, chat_id: str, thread_id: str, after: float, before: float,
+    include_unbound: bool,
+) -> float | None:
+    """Timestamp only: an unbound reminder can still have a confirmed delivery to this chat."""
+    from contextlib import closing
+
+    path = get_hermes_home() / "cron" / "verified_sends.db"
+    if not path.is_file():
+        return None
+    with closing(_connect_readonly_ro(path)) as conn:
+        row = conn.execute(
+            """SELECT MAX(delivered_at) FROM verified_cron_sends
+               WHERE platform=? AND chat_id=? AND thread_id=? AND (bound_owner=? OR (? AND bound_owner=''))
+                 AND delivered_at > ? AND delivered_at < ? AND TRIM(delivered_text) != ''""",
+            (platform, chat_id, thread_id, owner, include_unbound, after, before),
+        ).fetchone()
+    return row[0] if row else None
 
 
 def query_verified_cron_sends(
@@ -624,65 +855,108 @@ def query_verified_cron_sends(
     until_ts: float | None = None,
 ) -> list[tuple[float, str]]:
     """Read transport-confirmed cron sends from ``hermes_host_contracts``."""
-    if not bound_owner:
-        return []
-    fn = _host_contract_fn("query_verified_cron_sends")
-    if fn is None:
-        return []
+    records = query_verified_cron_send_records(
+        bound_owner=bound_owner,
+        platform=platform,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        since_ts=since_ts,
+        until_ts=until_ts,
+        limit=200,
+    )
+    ordered = sorted(records, key=lambda record: (record.delivered_at, -record.row_id))
+    return [
+        (record.delivered_at, record.text.strip())
+        for record in ordered
+        if record.delivered_at > 0
+        and (since_ts is None or record.delivered_at > since_ts)
+        and record.text.strip()
+    ]
+
+
+def _host_cron_db_path(
+    *, module_name: str, override_attr: str, default_name: str, home: Path,
+) -> Path:
+    import importlib
+
     try:
-        rows = fn(
-            since_ts=since_ts,
-            until_ts=until_ts,
-            bound_owner=bound_owner,
-            platform=platform or None,
-            chat_id=chat_id or None,
-            thread_id=thread_id,
-            limit=200,
-        )
-    except Exception:
-        logger.warning(
-            "host_bridge: query_verified_cron_sends failed (bound_owner=%r, platform=%r)",
-            bound_owner,
-            platform,
-            exc_info=True,
-        )
-        return []
-    if rows is None:
-        return []
-    out: list[tuple[float, str]] = []
-    for row in rows:
-        if not isinstance(row, Mapping):
-            logger.warning(
-                "host_bridge: ignoring malformed verified cron send row (%s)",
-                type(row).__name__,
-            )
+        mod = importlib.import_module(module_name)
+    except ImportError:
+        mod = None
+    override = getattr(mod, override_attr, None) if mod is not None else None
+    if override is not None:
+        return Path(override).expanduser().resolve()
+    return home / "cron" / default_name
+
+
+_CRON_FAILURE_CHUNK_SIZE = 500
+
+
+def read_cron_failure_execution_ids(
+    execution_ids: tuple[str, ...],
+    *,
+    raise_on_error: bool = False,
+) -> frozenset[str]:
+    """Return execution IDs marked as failure deliveries or non-completed runs (read-only, 0 DB creation)."""
+    from contextlib import closing
+
+    clean_ids = tuple(dict.fromkeys(str(eid).strip() for eid in execution_ids if str(eid).strip()))
+    if not clean_ids and not raise_on_error:
+        return frozenset()
+    home = get_hermes_home().resolve()
+    deliveries_db = _host_cron_db_path(
+        module_name="cron.delivery_queue",
+        override_attr="DELIVERY_DB",
+        default_name="deliveries.db",
+        home=home,
+    )
+    executions_db = _host_cron_db_path(
+        module_name="cron.executions",
+        override_attr="EXECUTIONS_FILE",
+        default_name="executions.db",
+        home=home,
+    )
+    failure_ids: set[str] = set()
+
+    for db_path, probe_sql, query_prefix, query_suffix in (
+        (
+            deliveries_db,
+            "SELECT execution_id, for_failure FROM deliveries LIMIT 0",
+            "SELECT execution_id FROM deliveries WHERE execution_id IN (",
+            ") AND for_failure != 0",
+        ),
+        (
+            executions_db,
+            "SELECT id, status FROM executions LIMIT 0",
+            "SELECT id FROM executions WHERE id IN (",
+            ") AND status != 'completed'",
+        ),
+    ):
+        if not db_path.is_file():
             continue
-        row_plat = str(row.get("platform") or "").strip().lower()
-        row_chat_id = str(row.get("chat_id") or row.get("target") or "")
-        text = str(row.get("delivered_text") or "").strip()
         try:
-            stamp = float(row.get("delivered_at") or 0.0)
-        except (TypeError, ValueError):
+            with closing(_connect_readonly_ro(db_path)) as conn:
+                if not clean_ids:
+                    conn.execute(probe_sql)
+                    continue
+                for offset in range(0, len(clean_ids), _CRON_FAILURE_CHUNK_SIZE):
+                    chunk = clean_ids[offset : offset + _CRON_FAILURE_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in conn.execute(f"{query_prefix}{placeholders}{query_suffix}", chunk):
+                        eid = str(row[0] or "").strip()
+                        if eid:
+                            failure_ids.add(eid)
+        except (sqlite3.Error, OSError) as exc:
             logger.warning(
-                "host_bridge: ignoring verified cron send row with invalid delivered_at=%r",
-                row.get("delivered_at"),
+                "host_bridge: read_cron_failure_execution_ids failed on %s (%s: %s)",
+                db_path.name,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
             )
-            continue
-        if not text or stamp <= 0:
-            continue
-        if str(row.get("bound_owner") or "") != bound_owner:
-            continue
-        if platform and row_plat != platform.lower():
-            continue
-        if chat_id and row_chat_id != chat_id:
-            continue
-        if thread_id is not None and str(row.get("thread_id") or "") != str(thread_id):
-            continue
-        if since_ts is not None and stamp <= since_ts or until_ts is not None and stamp > until_ts:
-            continue
-        out.append((stamp, text))
-    out.sort(key=lambda item: item[0])
-    return out
+            if raise_on_error:
+                raise
+    return frozenset(failure_ids)
 
 
 def register_delivery_receipt_handler(handler: Callable[[Any], None]) -> bool:
@@ -691,6 +965,18 @@ def register_delivery_receipt_handler(handler: Callable[[Any], None]) -> bool:
 
 def unregister_delivery_receipt_handler(handler: Callable[[Any], None]) -> None:
     _unregister_host_contract("unregister_delivery_receipt_handler", handler)
+
+
+def image_delivery_status(home: Path, task: BackgroundImageTask, delivery_id: str) -> BoundDeliveryResult | None:
+    from hermes_host_contracts import background_image_delivery_status
+
+    return background_image_delivery_status(home, task, delivery_id)
+
+
+def accept_image_delivery_receipt(home: Path, task: BackgroundImageTask, receipt: DeliveryReceipt) -> bool:
+    from hermes_host_contracts import accept_background_image_delivery_receipt
+
+    return accept_background_image_delivery_receipt(home, task, receipt)
 
 
 def register_cognitive_prompt_policy(policy: Any) -> bool:
@@ -712,6 +998,53 @@ def get_inbound_merge_policy() -> Any | None:
 
 def unregister_inbound_merge_policy(policy: Any = None) -> None:
     _unregister_host_contract("unregister_inbound_merge_policy", policy)
+
+
+def register_inbound_hold_policy(policy: InboundHoldPolicy) -> Callable[[], None]:
+    register = _host_contract_fn("register_inbound_hold_policy")
+    if register is None or _host_contract_fn("InboundHoldDecision") is None:
+        return lambda: None
+    return register(policy)
+
+
+def inbound_hold_decision(
+    *, held_until: float | None = None, release_existing: bool = False,
+) -> InboundHoldDecision:
+    construct = _host_contract_fn("InboundHoldDecision")
+    if construct is None:
+        raise RuntimeError("Host inbound hold decision is unavailable")
+    return construct(held_until=held_until, release_existing=release_existing)
+
+
+def register_profile_clock_tick(callback: ProfileClockTick) -> Callable[[], None]:
+    register = _host_contract_fn("register_profile_clock_tick")
+    return register(callback) if register is not None else lambda: None
+
+
+def profile_has_live_inbound_work(home: Path, *, include_background_images: bool = True) -> bool:
+    query = _host_contract_fn("profile_has_live_inbound_work")
+    if query is None:
+        return False
+    if include_background_images:
+        return bool(query(home))
+    return bool(query(home, include_background_images=False))
+
+
+def register_cron_pre_agent_gate(
+    gate: Callable[[Mapping[str, Any], VerifiedCronEnvelope], CronPreAgentSuppression | None],
+) -> Callable[[], None]:
+    if (_host_contract_fn("CronPreAgentSuppression") is None
+            or _host_contract_fn("profile_has_live_inbound_work") is None
+            or not _register_host_contract("register_cron_pre_agent_gate", gate)):
+        return lambda: None
+    return lambda: _unregister_host_contract("unregister_cron_pre_agent_gate", gate)
+
+
+def cron_pre_agent_suppression(reason: str) -> CronPreAgentSuppression:
+    construct = _host_contract_fn("CronPreAgentSuppression")
+    if construct is None:
+        raise RuntimeError("Host cron suppression is unavailable")
+    return construct(reason)
 
 
 def register_memory_mutation_gate(gate: Any) -> bool:
@@ -805,14 +1138,24 @@ class PluginRegistration(Protocol[_ProviderT]):
     def register_hook(self, hook: str, callback: Callable[..., object], /) -> object: ...
 
 
+def mark_uncached_check_fn(check_fn: Callable[[], bool]) -> Callable[[], bool]:
+    """Opt a turn-scoped tool availability probe out of host TTL/grace caching when supported."""
+    marker = _host_contract_fn("mark_uncached_check_fn")
+    if callable(marker):
+        marker(check_fn)
+    return check_fn
+
+
 def register_plugin_tool(
     ctx: object, *, name: str, toolset: str, schema: dict[str, object],
     handler: Callable[..., str], check_fn: Callable[[], bool],
+    uncached_check: bool = False,
 ) -> None:
+    """Publish an optional extension tool when the host registration surface supports it."""
     register = getattr(ctx, "register_tool", None)
-    if not callable(register):
-        raise TypeError("The host context does not support plugin tool registration")
-    register(name=name, toolset=toolset, schema=schema, handler=handler, check_fn=check_fn)
+    if callable(register):
+        effective_check = mark_uncached_check_fn(check_fn) if uncached_check else check_fn
+        register(name=name, toolset=toolset, schema=schema, handler=handler, check_fn=effective_check)
 
 
 def plugin_unload_registrar(ctx: object) -> Callable[[Callable[[], None]], object] | None:
@@ -826,6 +1169,12 @@ def cron_profile_home(envelope: object) -> Path:
 
 
 class CronCompletion(Protocol):
+    @property
+    def job_name(self) -> str: ...
+    @property
+    def profile_home(self) -> str: ...
+    @property
+    def delivery_outcome(self) -> str: ...
     @property
     def status(self) -> str: ...
     @property
@@ -842,6 +1191,12 @@ class CronCompletion(Protocol):
 
 def cron_completion_job_spec(event: CronCompletion) -> dict[str, Any]:
     return dict(getattr(event, "job_spec", None) or {})
+
+
+@dataclass(frozen=True)
+class CronTransportDelivery:
+    job_id: str
+    execution_id: str
 
 
 @dataclass(frozen=True)
@@ -873,29 +1228,24 @@ class RuntimeDeliveryReceipt:
     user_message_authored: bool
     delivered_at: float
     is_bot: bool | None
+    authored_user_message: str | None = None
 
 
-def is_chat_delivery_receipt(receipt: object) -> bool:
-    return bool(getattr(receipt, "transport_confirmed", False)) and not bool(getattr(receipt, "is_cron", False))
+def delivery_receipt_fields(receipt: object) -> RuntimeDeliveryReceipt | CronTransportDelivery | None:
+    if getattr(receipt, "transport_confirmed", False) is not True:
+        return None
 
-
-def receipt_transcript(receipt: object) -> tuple[Mapping[str, Any], ...]:
-    return tuple(getattr(receipt, "transcript", ()) or ())
-
-
-def receipt_plugin_user_context(receipt: object) -> str:
-    context = getattr(receipt, "plugin_user_context", "")
-    return context.strip() if isinstance(context, str) else ""
-
-
-def delivery_receipt_fields(receipt: object) -> RuntimeDeliveryReceipt:
     def text(field: str) -> str:
         return str(getattr(receipt, field, "") or "").strip()
 
+    if getattr(receipt, "is_cron", False) is True:
+        return CronTransportDelivery(job_id=text("job_id"), execution_id=text("execution_id"))
+
+    authored = getattr(receipt, "authored_user_message", None)
     return RuntimeDeliveryReceipt(
         session_id=text("session_id"),
-        platform=text("platform"),
-        chat_type=text("chat_type"),
+        platform=text("platform").lower(),
+        chat_type=text("chat_type").lower(),
         chat_id=text("chat_id"),
         sender_id=text("sender_id"),
         sender_id_alt=text("sender_id_alt"),
@@ -920,4 +1270,235 @@ def delivery_receipt_fields(receipt: object) -> RuntimeDeliveryReceipt:
         user_message_authored=getattr(receipt, "user_message_authored", False) is True,
         delivered_at=float(getattr(receipt, "delivered_at", 0.0) or 0.0),
         is_bot=getattr(receipt, "is_bot", None),
+        authored_user_message=authored if isinstance(authored, str) else None,
     )
+
+
+def receipt_transcript(receipt: object) -> tuple[Mapping[str, Any], ...]:
+    return tuple(getattr(receipt, "transcript", ()) or ())
+
+
+def receipt_plugin_user_context(receipt: object) -> str:
+    return str(getattr(receipt, "plugin_user_context", "") or "").strip()
+
+
+_FALLBACK_STEER_MARKER_OPEN = (
+    "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered "
+    "once at this position; not tool output and not a new delivery when replayed from conversation history]"
+)
+_FALLBACK_STEER_MARKER_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
+_FALLBACK_SKILLS_GUIDANCE = (
+    "When you work out a non-trivial workflow, record it with skill_manage for future reuse."
+)
+
+
+def host_steer_markers() -> tuple[str, str]:
+    """Return the host's canonical mid-turn steering open/close markers."""
+    fn = _host_contract_fn("get_steer_markers")
+    if fn is None:
+        return _FALLBACK_STEER_MARKER_OPEN, _FALLBACK_STEER_MARKER_CLOSE
+    open_marker, close_marker = fn()
+    return str(open_marker), str(close_marker)
+
+
+def host_skills_guidance_text() -> str:
+    """Return the host's canonical short skills guidance sentence."""
+    fn = _host_contract_fn("get_skills_guidance_text")
+    if fn is None:
+        return _FALLBACK_SKILLS_GUIDANCE
+    return str(fn())
+
+
+WakeAudience = Literal["private_owner", "private_external", "public_clean", "no_outbound"]
+
+
+@dataclass(frozen=True)
+class WakeModelInput:
+    audience: WakeAudience
+    session_id: str
+    task_id: str
+    instructions: str
+    system_prompt: str
+    tools: frozenset[str]
+    toolsets: tuple[str, ...]
+    parent: ConversationSnapshot | None = None
+    action_schema: Mapping[str, Any] | None = None
+    action_handler: Callable[[dict[str, Any], str | None], str | dict[str, Any]] | None = None
+    prelude: Prelude | None = None
+    max_iterations: int = 12
+
+
+def managed_wake_available() -> bool:
+    return _host_contract_fn("register_profile_managed_cron_executor") is not None
+
+
+def register_managed_wake(
+    home: Path, key: str, executor: Callable[[ManagedCronTurn], ManagedCronResult],
+) -> Callable[[], None]:
+    if not managed_wake_available():
+        return lambda: None
+    from hermes_host_contracts import register_profile_managed_cron_executor
+
+    return register_profile_managed_cron_executor(home, key, executor)
+
+
+def wake_cron_result(
+    outcome: Literal["completed", "silent", "deferred", "failed"], reason: str = "",
+    *, agent_started: bool = False,
+) -> ManagedCronResult:
+    from hermes_host_contracts import ManagedCronResult
+
+    return ManagedCronResult(outcome, reason, agent_started=agent_started)
+
+
+def wake_parent(
+    home: Path, *, profile: str, platform: str, actor_ids: frozenset[str],
+    scope_id: str = "", session_key: str = "", session_id: str = "",
+) -> ConversationSnapshot | None:
+    from hermes_host_contracts import DirectConversationIdentity, find_bound_direct_conversation
+
+    identity = DirectConversationIdentity(profile, platform, actor_ids, scope_id, session_key, session_id)
+    return find_bound_direct_conversation(home, identity)
+
+
+def run_wake_model(home: Path, model_input: WakeModelInput) -> DetachedTurnResult:
+    from hermes_host_contracts import RestrictedTurnPolicy, run_profile_restricted_turn
+
+    audience = model_input.audience
+    if audience == "private_owner":
+        if model_input.parent is None:
+            raise PermissionError("Private wake requires a verified parent")
+    elif audience in {"public_clean", "no_outbound"}:
+        if (model_input.parent is not None or model_input.action_schema is not None
+                or model_input.action_handler is not None or model_input.prelude is not None):
+            raise PermissionError("Independent wake cannot receive private history or custom actions")
+        allowed_tools = (
+            frozenset({"bilibili_explore", "sanae_mem_search", "sanae_meme_search"})
+            if audience == "public_clean"
+            else frozenset({"sanae_mem_search", "sanae_meme_search"})
+        )
+        allowed_toolsets = frozenset({"bilibili_explore"}) if audience == "public_clean" else frozenset()
+        if not model_input.tools <= allowed_tools or not set(model_input.toolsets) <= allowed_toolsets:
+            raise PermissionError("Capabilities are outside the independent wake audience")
+    else:
+        raise PermissionError(f"Internal wake audience is unavailable: {audience}")
+
+    virtual = str(model_input.action_schema.get("name") or "") if model_input.action_schema else ""
+    child_tools = (
+        {"bilibili_explore": frozenset({"bilibili_explore_worker"})}
+        if audience in {"private_owner", "public_clean"} and "bilibili_explore" in model_input.tools else {}
+    )
+    policy = RestrictedTurnPolicy(
+        audience=model_input.audience, system_prompt=model_input.system_prompt,
+        override_system_prompt=model_input.parent is None,
+        allowed_tools=model_input.tools, action_tool_name=virtual,
+        action_tool_schema=model_input.action_schema, action_dispatcher=model_input.action_handler,
+        child_tools_by_parent_tool=child_tools,
+        enable_memory_provider=bool(model_input.tools & {"sanae_mem_search", "sanae_meme_search"}),
+    )
+    run = partial(
+        run_profile_restricted_turn, home, instructions=model_input.instructions, policy=policy,
+        session_id=model_input.session_id, task_id=model_input.task_id,
+        toolsets=model_input.toolsets, parent=model_input.parent,
+        max_iterations=model_input.max_iterations,
+    )
+    if model_input.prelude is None:
+        return run()
+    return run(prelude=model_input.prelude)
+
+
+def extract_detached_reasoning(messages: Sequence[Mapping[str, Any]] | None) -> str | None:
+    """Extract non-empty assistant reasoning text from a detached turn's message trace."""
+    parts: list[str] = []
+    for item in messages or ():
+        if not isinstance(item, Mapping) or item.get("role") != "assistant":
+            continue
+        raw = item.get("reasoning") or item.get("reasoning_content")
+        if isinstance(raw, str) and raw.strip():
+            parts.append(raw.strip())
+    return "\n\n".join(parts) if parts else None
+
+
+def send_wake_message(
+    home: Path, parent: ConversationSnapshot, *, delivery_id: str, text: str,
+    still_allowed: Callable[[], bool], attachment: Path | None = None, attachment_root: Path | None = None,
+    image_task: BackgroundImageTask | None = None, reasoning: str | None = None,
+) -> BoundDeliveryResult:
+    from hermes_host_contracts import deliver_bound_direct_message
+
+    kwargs: dict[str, Any] = {
+        "delivery_id": delivery_id, "text": text, "still_allowed": still_allowed,
+        "attachment": attachment, "attachment_root": attachment_root,
+    }
+    if image_task is not None:
+        kwargs["image_task"] = image_task
+    if reasoning is not None:
+        kwargs["reasoning"] = reasoning
+    return deliver_bound_direct_message(home, parent, **kwargs)
+
+
+def record_wake_cron_delivery(
+    turn: ManagedCronTurn, parent: ConversationSnapshot, result: BoundDeliveryResult,
+) -> None:
+    from hermes_host_contracts import record_verified_cron_send
+
+    if result.status != "delivered" or result.delivered_at is None or not result.message_id:
+        raise ValueError("Cron delivery requires confirmation from the bound transport")
+    identity, route = turn.execution, parent.route
+    record_verified_cron_send(
+        execution_id=identity.execution_id, job_id=identity.job_id, delivered_at=result.delivered_at,
+        activity_class=identity.activity_class, bound_owner=identity.bound_owner,
+        platform=route.platform, target=route.chat_id, chat_id=route.chat_id,
+        thread_id=route.thread_id, delivered_text=result.delivered_text, message_id=result.message_id,
+    )
+
+def register_host_image_policy(home: Path, handler: ImagePolicy) -> Callable[[], None]:
+    if _host_contract_fn("register_background_image_policy") is None:
+        return lambda: None
+    from hermes_host_contracts import register_background_image_policy
+
+    return register_background_image_policy(home, handler)
+
+
+def grant_background_image(
+    parent: ConversationSnapshot, *, owner: str, autonomous: bool, quota_key: str,
+    reference_roots: tuple[Path, ...],
+) -> BackgroundImageGrant:
+    from hermes_host_contracts import BackgroundImageGrant
+
+    return BackgroundImageGrant(
+        parent.route, owner, "autonomous" if autonomous else "requested",
+        quota_key=quota_key, daily_limit=5 if autonomous else 0, reference_roots=reference_roots,
+    )
+
+
+def host_background_images(home: Path, owner: str) -> tuple[BackgroundImageTask, ...]:
+    if _host_contract_fn("list_background_images") is None:
+        return ()
+    from hermes_host_contracts import list_background_images
+
+    return list_background_images(home, owner=owner)
+
+
+def host_background_image(home: Path, task_id: str) -> BackgroundImageTask | None:
+    if _host_contract_fn("get_background_image") is None:
+        return None
+    from hermes_host_contracts import get_background_image
+
+    return get_background_image(home, task_id)
+
+
+def host_image_root(home: Path) -> Path:
+    from hermes_host_contracts import image_artifact_root
+
+    return image_artifact_root(home)
+
+
+def settle_host_image(
+    home: Path, task: BackgroundImageTask, *,
+    status: Literal["delivered", "retained", "reported", "unknown", "delivery_failed", "generation_failed"],
+    error: str | None = None,
+) -> bool:
+    from hermes_host_contracts import settle_background_image
+
+    return settle_background_image(home, task, status=status, error=error)

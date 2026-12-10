@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Optional, Set
 
-from ..infra.model_output import _load_braced_json
+from ..infra.auxiliary import _load_braced_json
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +68,12 @@ def parse_candidate_result(raw: Any) -> Optional[Dict[str, Any]]:
     if duty not in CANDIDATE_DUTIES or not isinstance(long_term, bool):
         return None
     if duty == "none":
-        if long_term or covered_by:
+        if long_term:
             return None
+        covered_by = ""
+    elif not long_term and not summary:
+        duty = "none"
+        covered_by = ""
     elif not summary:
         return None
     if source_kind not in SOURCE_KINDS:
@@ -78,43 +82,6 @@ def parse_candidate_result(raw: Any) -> Optional[Dict[str, Any]]:
         "summary": summary, "duty": duty, "source_kind": source_kind,
         "long_term": long_term, "covered_by": covered_by, "significance": significance,
     }
-
-
-def parse_grounded_user_result(raw: Any) -> Optional[Dict[str, Any]]:
-    """Strict scoped response: 'none' is a valid refusal, not a malformed model result.
-
-    Do not truncate covered_by: doing so silently changes an exact existing entry
-    reference into a substring and breaks USER's non-duplication/revision contract.
-    """
-    if isinstance(raw, dict):
-        item = raw
-    else:
-        text = str(raw or "").strip()
-        if not text:
-            return None
-        try:
-            item = _load_braced_json(text)
-        except (TypeError, ValueError):
-            return None
-    if not isinstance(item, dict):
-        return None
-    if (not isinstance(item.get("summary"), str)
-            or not isinstance(item.get("covered_by"), str)
-            or not isinstance(item.get("significance"), str)
-            or not isinstance(item.get("long_term"), bool)
-            or item.get("duty") not in ("user", "none")
-            or item.get("source_kind") != "user_statement"):
-        return None
-    if (len(item["summary"]) > 6000 or len(item["covered_by"]) > 6000
-            or len(item["significance"]) > 600):
-        return None
-    if item["duty"] == "none":
-        if item["long_term"] or item["covered_by"]:
-            return None
-    elif not item["summary"].strip() or not item["long_term"]:
-        return None
-    return {key: item[key] for key in
-            ("summary", "duty", "source_kind", "long_term", "covered_by", "significance")}
 
 
 def review(event: Dict[str, Any], candidate: Optional[Dict[str, Any]], *,
@@ -149,43 +116,15 @@ def review(event: Dict[str, Any], candidate: Optional[Dict[str, Any]], *,
             "background": background, "significance": candidate.get("significance", "")}
 
 
-def build_model_context(*, event_raw: str, source_kind: str, resident_user: str = "",
-                        resident_memory: str = "", summaries: Optional[List[str]] = None,
-                        budget_chars: int = 12000) -> Dict[str, Any]:
-    """组装辅助槽上下文，原文与常驻正文均由调用方实读传入。
-
-    事件原文完整保留；预算只截辅助材料。截断时返回 truncated=True 和 truncated_parts，
-    调用方不得将其视为完整审核。"""
-    event_body = str(event_raw or "")
-    head = [f"【来源】{source_kind or 'unknown'}", f"【事件原文】{event_body}"]
-    tail_parts: List[str] = []
+def build_model_context(*, event_raw: str, source_kind: str,
+                        resident_user: str, resident_memory: str) -> str:
+    """Review the full event alongside the exact resident baseline."""
+    parts = [f"【来源】{source_kind}", f"【事件原文】{event_raw}"]
     if resident_user:
-        tail_parts.append(f"【当前 USER 常驻】{resident_user}")
+        parts.append(f"【当前 USER 常驻】{resident_user}")
     if resident_memory:
-        tail_parts.append(f"【当前 MEMORY 常驻】{resident_memory}")
-    for summary in (summaries or []):
-        if str(summary).strip():
-            tail_parts.append(f"【更高层概括】{str(summary).strip()}")
-    head_text = "\n".join(head)
-    room = max(0, int(budget_chars) - len(head_text))
-    kept: List[str] = []
-    truncated_parts: List[str] = []
-    for part in tail_parts:
-        label = part.split("】", 1)[0] + "】"
-        if room <= 0:
-            truncated_parts.append(label)
-            continue
-        if len(part) <= room:
-            kept.append(part)
-            room -= len(part) + 1
-        else:
-            kept.append(part[:room])
-            truncated_parts.append(label)
-            room = 0
-    text = "\n".join(head + kept)
-    return {"text": text, "truncated": bool(truncated_parts), "truncated_parts": truncated_parts,
-            "event_chars": len(event_body), "source_kind": source_kind,
-            "budget_chars": int(budget_chars)}
+        parts.append(f"【当前 MEMORY 常驻】{resident_memory}")
+    return "\n".join(parts)
 
 
 def parse_user_demote_result(

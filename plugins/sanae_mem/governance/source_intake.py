@@ -1,16 +1,13 @@
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import json
 import logging
-import os
 from pathlib import Path
 import sqlite3
-import threading
-from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NamedTuple, Protocol, cast, runtime_checkable
 
 if TYPE_CHECKING:
     from ..storage.sqlite_facade import SqliteFacade
@@ -23,83 +20,22 @@ from sanae_mem.governance.runtime_registry import (
     unregister_explicit_source_sink,
 )
 
-from ..infra.atomic_io import file_lock
 from ..infra.contracts import EMPTY_MAPPING, empty_mapping, freeze_mapping, thaw_json
-from ..infra.host_bridge import get_hermes_home, hermes_home_scope
-
 from ..infra.host_bridge import (
-    current_cron_binding,
-    current_turn_envelope,
+    current_chat_fields,
+    get_hermes_home,
+    hermes_home_scope,
     is_test_isolated_turn,
+    load_plugin_config,
     verified_cron_envelope,
 )
 from ..infra.source_descriptors import source_descriptor, web_locator
+from ..infra.status_store import write_component_status
 from .source_context import current_chat_scope, self_attribution
-from ..infra.textutil import _bool, _load_plugin_config, hermes_home
+from ..infra.textutil import _bool, hermes_home
 
 logger = logging.getLogger(__name__)
 
-class _CrossProcessIntakeLock:
-    def __init__(self, lock_file: Path | None) -> None:
-        self._thread_lock = threading.RLock()
-        self._lock_file = lock_file
-        self._depth = 0
-        self._file_cm: contextlib.AbstractContextManager[Any] | None = None
-
-    def __enter__(self) -> _CrossProcessIntakeLock:
-        self._thread_lock.acquire()
-        if self._depth == 0 and self._lock_file is not None:
-            cm = file_lock(self._lock_file)
-            try:
-                cm.__enter__()
-            except BaseException:
-                self._thread_lock.release()
-                raise
-            self._file_cm = cm
-        self._depth += 1
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self._depth -= 1
-        try:
-            if self._depth == 0 and self._file_cm is not None:
-                cm = self._file_cm
-                self._file_cm = None
-                cm.__exit__(exc_type, exc, tb)
-        finally:
-            self._thread_lock.release()
-
-
-_INTAKE_LOCKS_GUARD = threading.Lock()
-_INTAKE_LOCKS: dict[str, _CrossProcessIntakeLock] = {}
-
-
-def _intake_lock_key(db_path: Path | str) -> str:
-    raw = os.path.abspath(os.fspath(db_path))
-    if raw.startswith("\\\\?\\UNC\\"):
-        raw = "\\\\" + raw[8:]
-    elif raw.startswith("\\\\?\\"):
-        raw = raw[4:]
-    return os.path.normcase(os.path.normpath(raw))
-
-
-def _intake_lock_for_db(db_path: Path | str | None) -> contextlib.AbstractContextManager[Any]:
-    if db_path is None:
-        return contextlib.nullcontext()
-    raw_str = os.fspath(db_path)
-    if str(raw_str).strip() == ":memory:":
-        key = ":memory:"
-        lock_file: Path | None = None
-    else:
-        key = _intake_lock_key(db_path)
-        resolved = Path(key)
-        lock_file = resolved.parent / f".{resolved.name}.intake.lock"
-    with _INTAKE_LOCKS_GUARD:
-        lock = _INTAKE_LOCKS.get(key)
-        if lock is None:
-            lock = _CrossProcessIntakeLock(lock_file)
-            _INTAKE_LOCKS[key] = lock
-        return lock
 
 VALID_MATERIAL_KINDS = frozenset({"raw", "processed"})
 VALID_PRIVACY_SCOPES = frozenset({"private", "restricted", "public"})
@@ -174,6 +110,17 @@ class SourceMaterial:
             extra_metadata=extra_raw if extra_raw is not None else EMPTY_MAPPING,
         )
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_plugin": self.source_plugin, "platform": self.platform,
+            "material_kind": self.material_kind, "content": self.content,
+            "privacy_scope": self.privacy_scope, "source_object_id": self.source_object_id,
+            "author": self.author, "occurred_at": self.occurred_at, "collected_at": self.collected_at,
+            "processing_type": self.processing_type, "processing_version": self.processing_version,
+            "raw_locator": self.raw_locator, "title": self.title,
+            "extra_metadata": self.extra_metadata,
+        }
+
     def validate(self) -> tuple[bool, str]:
         if not self.source_plugin or not str(self.source_plugin).strip():
             return False, "missing_source_plugin"
@@ -190,6 +137,12 @@ class SourceMaterial:
         return True, ""
 
 
+@runtime_checkable
+class SourceMaterialPacket(Protocol):
+    """Wire form shared by independently loaded copies of the plugin."""
+    def to_dict(self) -> Mapping[str, Any]: ...
+
+
 @dataclass(frozen=True)
 class SourceIntakeVerdict:
     ok: bool
@@ -200,6 +153,7 @@ class SourceIntakeVerdict:
     user_md_eligible: bool = False
     verbatim_eligible: bool = False
     linked_event_id: int | None = None
+    curiosity: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -211,6 +165,7 @@ class SourceIntakeVerdict:
             "user_md_eligible": self.user_md_eligible,
             "verbatim_eligible": self.verbatim_eligible,
             "linked_event_id": self.linked_event_id,
+            **({"curiosity": self.curiosity} if self.curiosity else {}),
         }
 
 
@@ -302,19 +257,19 @@ class SourceIntakeContext:
 class SourceEventWriter(Protocol):
     def write_event(
         self,
-        raw: str,
-        session_id: str = ...,
+        text: str,
+        session_id: str,
+        /,
         *,
-        importance: float = ...,
-        owner_key: str | None = ...,
-        source: str = ...,
-        source_evidence: object = ...,
-        source_context: Mapping[str, object] | None = ...,
-        experience_subject: str = ...,
-        fact_subject: str = ...,
-        involved_owner_keys: str = ...,
-        read_scope: str = ...,
-        defer_post_commit: list[Callable[[], None]] | None = ...,
+        importance: float,
+        owner_key: str,
+        source: str,
+        source_context: Mapping[str, object],
+        experience_subject: str,
+        fact_subject: str,
+        involved_owner_keys: str,
+        read_scope: str,
+        defer_post_commit: list[Callable[[], None]],
     ) -> int | None: ...
 
 
@@ -332,18 +287,15 @@ def _resolve_intake_owner(
     provider: SourceIntakeProvider | None,
     *,
     allow_configured_owner_fallback: bool = False,
+    trusted_background_plugin: str | None = None,
 ) -> str:
     if provider is None or not provider.sqlite.is_open:
         return ""
     ctx = provider.source_intake_context()
     if ctx.shadow:
         return ""
-    envelope = current_turn_envelope()
-    if envelope is not None and (
-        getattr(envelope, "is_delegated_child", False)
-        or getattr(envelope, "restricted_audience", "")
-        or getattr(envelope, "is_test_isolated", False)
-    ):
+    envelope = current_chat_fields()
+    if envelope is not None and (envelope.restricted or envelope.is_test_isolated):
         return ""
     scope = current_chat_scope()
     configured_owner = ctx.daily_owner_key
@@ -365,54 +317,45 @@ def _resolve_intake_owner(
     if ctx.agent_context == "cron":
         cron = verified_cron_envelope()
         if (
-            current_cron_binding() is not None
-            and cron is not None
-            and getattr(cron, "verified", False)
-            and not getattr(cron, "cancelled", True)
-            and str(getattr(cron, "bound_owner", "") or "") == configured_owner
+            cron is not None and cron.verified and not cron.cancelled
+            and cron.job_id and cron.execution_id and cron.bound_owner == configured_owner
         ):
             return configured_owner
     if allow_configured_owner_fallback and owner_matches_scope:
         return configured_owner
+    if trusted_background_plugin:
+        if envelope is not None and (
+            envelope.is_delegated_child
+            or (envelope.chat_type or "").strip().lower() not in ("", "dm", "direct", "private")
+            or bool((envelope.sender_id or "").strip())
+            or bool((envelope.chat_id or "").strip())
+        ):
+            return ""
+        if not scope.owner and not scope.session_id and configured_owner:
+            return configured_owner
     return ""
 
 
 def ingest_source_material(
     provider: SourceIntakeProvider | None,
-    material: SourceMaterial | Mapping[str, Any],
+    material: SourceMaterialPacket | Mapping[str, Any],
     *,
     create_memory_event: bool = False,
     importance: float | None = None,
     allow_configured_owner_fallback: bool = False,
     authorized_source_plugin: str | None = None,
+    trusted_background_plugin: str | None = None,
 ) -> SourceIntakeVerdict:
     """Validate, govern, and persist one ``SourceMaterial`` inside ``provider``."""
-    if isinstance(material, Mapping):
+    if not isinstance(material, SourceMaterial):
         try:
+            if not isinstance(material, Mapping):
+                if not isinstance(material, SourceMaterialPacket):
+                    return SourceIntakeVerdict(False, reason="invalid_material_type")
+                material = material.to_dict()
             material = SourceMaterial.from_mapping(material)
-        except Exception as exc:
+        except (TypeError, ValueError) as exc:
             return SourceIntakeVerdict(False, reason=f"invalid_payload:{type(exc).__name__}")
-    elif not isinstance(material, SourceMaterial):
-        if callable(getattr(material, "to_dict", None)):
-            try:
-                material = SourceMaterial.from_mapping(material.to_dict())
-            except Exception as exc:
-                return SourceIntakeVerdict(False, reason=f"invalid_payload:{type(exc).__name__}")
-        elif type(material).__name__ == "SourceMaterial" and hasattr(material, "source_plugin"):
-            try:
-                material = SourceMaterial.from_mapping({
-                    field_name: getattr(material, field_name, None)
-                    for field_name in (
-                        "source_plugin", "platform", "material_kind", "content",
-                        "privacy_scope", "source_object_id", "author", "occurred_at",
-                        "collected_at", "processing_type", "processing_version",
-                        "raw_locator", "title", "extra_metadata",
-                    )
-                })
-            except Exception as exc:
-                return SourceIntakeVerdict(False, reason=f"invalid_payload:{type(exc).__name__}")
-        else:
-            return SourceIntakeVerdict(False, reason="invalid_material_type")
 
     valid, err = material.validate()
     if not valid:
@@ -431,9 +374,17 @@ def ingest_source_material(
     if ctx.shadow:
         return SourceIntakeVerdict(False, reason="provider_shadow_mode")
 
+    if trusted_background_plugin is not None:
+        clean_plugin = trusted_background_plugin.strip()
+        if not clean_plugin or material.source_plugin.strip() != clean_plugin or create_memory_event:
+            return SourceIntakeVerdict(False, reason="untrusted_intake_route")
+        if material.processing_type == "video_meme_evidence":
+            return SourceIntakeVerdict(False, reason="untrusted_video_meme_route")
+
     owner_key = _resolve_intake_owner(
         provider,
         allow_configured_owner_fallback=allow_configured_owner_fallback,
+        trusted_background_plugin=trusted_background_plugin,
     )
     if not owner_key:
         return SourceIntakeVerdict(False, reason="untrusted_intake_route")
@@ -524,7 +475,7 @@ def ingest_source_material(
         )
 
     post_commit_actions: list[Callable[[], None]] = []
-    with _intake_lock_for_db(provider.sqlite.db_path), provider.sqlite.locked():
+    with provider.sqlite.locked():
         with provider.sqlite.transaction() as conn:
             existing = conn.execute(existing_sql, existing_params).fetchone()
             if existing is not None:
@@ -550,7 +501,6 @@ def ingest_source_material(
                     importance=importance if importance is not None else 0.55,
                     owner_key=owner_key,
                     source="explicit",
-                    source_evidence=None,
                     source_context=src_ctx,
                     experience_subject=exp_subj,
                     fact_subject=fact_subj,
@@ -616,16 +566,17 @@ def ingest_source_material(
         for action in post_commit_actions:
             action()
 
+    curiosity = ""
     curiosity_hint = str((material.extra_metadata or {}).get("curiosity_candidate") or "").strip()
-    if curiosity_hint and owner_key == ctx.daily_owner_key:
+    if curiosity_hint and owner_key == ctx.daily_owner_key and trusted_background_plugin is None:
         open_daily = ctx.open_daily_entry
         profile_key = ctx.daily_profile_key
         if open_daily is not None and profile_key:
             try:
                 from ..infra.clock import sleep_day_iso
-                from .read_helpers import KIND_THREAD
+                from ..infra.event_fields import KIND_THREAD
                 slot_seed = material.source_object_id or content_sha[:12]
-                open_daily(
+                entry_id = open_daily(
                     owner_key=owner_key,
                     profile_key=profile_key,
                     kind=KIND_THREAD,
@@ -634,8 +585,16 @@ def ingest_source_material(
                     opened_on=sleep_day_iso(),
                     now=ingested_at,
                 )
-            except Exception:
-                logger.debug("sanae_mem: optional curiosity intake skipped", exc_info=True)
+            except (OSError, sqlite3.Error) as exc:
+                curiosity = "failed"
+                logger.warning("sanae_mem: source curiosity write failed (%s)", type(exc).__name__)
+                if (db_path := provider.sqlite.db_path) is not None:
+                    write_component_status(
+                        db_path.parent, "source_curiosity", ok=False, stage="write",
+                        error=type(exc).__name__, session_id=session_id,
+                    )
+            else:
+                curiosity = "stored" if entry_id is not None else "skipped"
 
     return SourceIntakeVerdict(
         ok=True,
@@ -646,6 +605,7 @@ def ingest_source_material(
         user_md_eligible=False,
         verbatim_eligible=verbatim_eligible,
         linked_event_id=linked_event_id,
+        curiosity=curiosity,
     )
 
 
@@ -679,7 +639,7 @@ def unregister_source_intake_sink(
 
 
 def submit_source_material(
-    material: SourceMaterial | Mapping[str, Any],
+    material: SourceMaterialPacket | Mapping[str, Any],
     *,
     session_id: str = "",
     create_memory_event: bool = False,
@@ -718,7 +678,7 @@ def submit_source_material(
                 importance=importance,
             )
 
-        cfg = _load_plugin_config()
+        cfg = load_plugin_config()
         if not cfg:
             return SourceIntakeVerdict(False, reason="vivemind_unavailable").to_dict()
         if _bool(cfg.get("shadow"), False):
@@ -740,5 +700,46 @@ def submit_source_material(
                 allow_configured_owner_fallback=True,
             )
             return verdict.to_dict()
+        finally:
+            worker.shutdown()
+
+
+def ingest_trusted_plugin_material(
+    material: SourceMaterialPacket | Mapping[str, Any],
+    *,
+    plugin_id: str,
+    hermes_home_path: Path,
+) -> dict[str, Any]:
+    """Archive-only source intake for a host-registered background plugin handle."""
+    clean_plugin = str(plugin_id or "").strip()
+    if not clean_plugin:
+        return SourceIntakeVerdict(False, reason="untrusted_intake_route").to_dict()
+    if is_test_isolated_turn(None):
+        return SourceIntakeVerdict(False, reason="test_session_isolated").to_dict()
+
+    resolved_home = Path(hermes_home_path).resolve()
+    with hermes_home_scope(resolved_home):
+        cfg = load_plugin_config()
+        if not cfg:
+            return SourceIntakeVerdict(False, reason="vivemind_unavailable").to_dict()
+        if _bool(cfg.get("shadow"), False):
+            return SourceIntakeVerdict(False, reason="provider_shadow_mode").to_dict()
+        worker = _source_intake_worker_factory(cfg)
+        try:
+            worker.initialize(
+                f"plugin-intake:{clean_plugin}",
+                hermes_home=str(resolved_home),
+                platform="background",
+                agent_context="background",
+                hook_worker=True,
+            )
+            return ingest_source_material(
+                worker,
+                material,
+                create_memory_event=False,
+                importance=None,
+                authorized_source_plugin=clean_plugin,
+                trusted_background_plugin=clean_plugin,
+            ).to_dict()
         finally:
             worker.shutdown()

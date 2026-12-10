@@ -1,14 +1,22 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from json import JSONDecodeError
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence
 
 from ..infra import auxiliary
+from ..infra.contracts import empty_mapping, freeze_mapping
 from ..infra.defaults import DEFAULT_PERSONA_NAME
-from ..infra.model_output import _load_braced_json
-from .daily_semantic_validation import (
-    MAX_ITEMS, MAX_TEXT_CHARS, SemanticItem, Sources,
-    _strip_copied_target_date, validate_items,
+from ..infra.auxiliary import TextReply, _load_braced_json
+from ..infra.host_bridge import load_plugin_config
+from .daily_inputs import (
+    KIND_CONSTRAINT, KIND_FACT, KIND_THREAD, THREAD_TTL_DAYS,
+    _CHAT_META, _ROUTINE, _is_system_injection, _looks_secret, _norm_text, _quoted_clauses,
 )
+from .daily_state import KIND_PRIVATE_NOTE, PRIVATE_CUE_TTL_DAYS, private_topics
 
 
 PROMPT_SYSTEM = (
@@ -54,16 +62,29 @@ PROMPT_SYSTEM = (
     "4. **严禁把不同话题硬塞进同一个 target_slot 用分号拼接**。如果是另一件新事，用 action=set"
     "（target_slot 留空，event_key 填简短英文/拼音主题词）。\n"
     "5. 如果用户本轮用短句回答【最近对话】里{persona_name}的提问，或连发多条短消息补充同一件事，"
-    "结合【最近对话】把指代对象补全成完整可懂的 text。一轮最多输出 4 条。\n"
+    "结合【最近对话】把指代对象补全成完整可懂的 text。\n"
     "6. 【{persona_name}本轮送达的回复】与【梗图含义】只帮助解释用户话，"
     "不可替用户作证，也不可从中摘出 items 的 quote。\n"
+)
+
+
+_PRIVATE_NOTE_INSTRUCTIONS = (
+    "如果有【本轮用户逐字正文】，items 也可用 kind=PRIVATE_NOTE。"
+    "本人亲口提到自己还没说完的具体事情，或被岔开、值得回头向本人了解的一件小事。"
+    "只在原话留下明确可追问的空白时记一条。别替他揣测事实，别把可以自己查的事项再存一遍。"
+    "计划里确实还有一个想知道的结果时可以留作便签；已在这轮问完、已经解决、只是别人说的话、没有可追问处的陈述均不建便签。"
+    "新增需 event_key（英文或拼音短主题）和 topics 数组（1–3 个自然话题词）。"
+    "把本人原话里拆掉颜色、新旧或动作后仍能独立叫出对象的常用短称放在 topics 第一项。"
+    "需要时再加该对象的全称。泛指进度、结果或后续的词无法指到那件事，不用作话题词。"
+    "同一件事由原话交代了部分进展时 update（保留还没说完的部分，也给 topics），本人讲完、办完、取消时 close。"
+    "update 和 close 照抄对应 PRIVATE_NOTE 的 target_slot；PRIVATE_NOTE 的 quote 始终逐字摘自【本轮用户逐字正文】。"
 )
 
 
 def build_messages(
     *, message: str, recent: str, known_items: Sequence[str],
     assistant: str = "", elsewhere: str = "", meme: str = "",
-    persona_name: str = DEFAULT_PERSONA_NAME,
+    persona_name: str = DEFAULT_PERSONA_NAME, authored: str = "",
 ) -> List[Dict[str, str]]:
     actor = str(persona_name or "").strip() or DEFAULT_PERSONA_NAME
     known = "\n".join(known_items) if known_items else "（无）"
@@ -77,8 +98,12 @@ def build_messages(
         % (message or "（无）", recent or "（无）", known,
            assistant or "（无）", elsewhere or "（无）", meme or "（无）")
     )
+    system = PROMPT_SYSTEM.replace("{persona_name}", actor)
+    if authored:
+        user += f"\n【本轮用户逐字正文】（仅给 PRIVATE_NOTE 摘录 quote）\n{authored}"
+        system += "\n" + _PRIVATE_NOTE_INSTRUCTIONS
     return [
-        {"role": "system", "content": PROMPT_SYSTEM.replace("{persona_name}", actor)},
+        {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
 
@@ -87,7 +112,7 @@ def call_llm(
     llm: Any, *, message: str, recent: str, known_items: Sequence[str],
     timeout: float = 15.0, max_tokens: int = 320,
     assistant: str = "", elsewhere: str = "", meme: str = "",
-    persona_name: str = DEFAULT_PERSONA_NAME,
+    persona_name: str = DEFAULT_PERSONA_NAME, authored: str = "",
 ) -> Optional[Any]:
     """通过每日专用 Flash 辅助槽抽取当日记忆，任何异常/不可用都返回 None（fail-closed）。"""
     if llm is None:
@@ -95,7 +120,7 @@ def call_llm(
     return auxiliary.complete_simple(
         llm, build_messages(message=message, recent=recent, known_items=known_items,
                             assistant=assistant, elsewhere=elsewhere, meme=meme,
-                            persona_name=persona_name),
+                            persona_name=persona_name, authored=authored),
         temperature=0.0, max_tokens=max_tokens, timeout=timeout,
         purpose="daily_context_extract", failure_message="daily semantics call skipped",
     )
@@ -134,18 +159,20 @@ def call_video_curiosity_llm(
     )
 
 
-def _parse_payload(raw: Any) -> Optional[dict]:
-    text = str(getattr(raw, "text", raw) or "").strip()
+def _parse_payload(raw: object) -> Optional[dict]:
+    if isinstance(raw, TextReply):
+        raw = raw.text
+    text = raw.strip() if isinstance(raw, str) else ""
     if not text:
         return None
     try:
         payload = _load_braced_json(text)
-    except Exception:
+    except JSONDecodeError:
         return None
     return payload if isinstance(payload, dict) else None
 
 
-def parse_items(raw: Any) -> Optional[List[dict]]:
+def parse_items(raw: object) -> Optional[List[dict[str, object]]]:
     """把模型返回解析成 items 列表；解析不出返回 None（本轮无可用语义结果）。"""
     payload = _parse_payload(raw)
     if payload is None:
@@ -153,4 +180,265 @@ def parse_items(raw: Any) -> Optional[List[dict]]:
     items = payload.get("items")
     if not isinstance(items, list):
         return None
-    return [item for item in items if isinstance(item, dict)]
+    candidates = [item for item in items if isinstance(item, dict)]
+    return candidates if len(candidates) == len(items) else None
+
+
+_KINDS = frozenset((KIND_FACT, KIND_CONSTRAINT, KIND_THREAD, KIND_PRIVATE_NOTE))
+_ACTIONS = frozenset(("set", "update", "close"))
+MAX_EVENT_KEY = 64
+
+_FUTURE = {
+    "大后天": 3, "后天": 2, "明天": 1, "明日": 1, "明早": 1, "明晚": 1,
+    "下周": 7, "下个星期": 7, "下个月": 30,
+}
+_FUTURE_DAY = re.compile("|".join(_FUTURE))
+_DATE_PREFIX = re.compile(r"^\((\d{4}-\d{2}-\d{2})\)\s*")
+_SPECULATIVE = re.compile(
+    r"八成|估计|可能|大概|好像|说不定|没准|"
+    r"(?:肯定|应该)[^，。！？;；\n]*(?:已经|早就|了(?:吧|啊|呀|呢)?$)"
+)
+_AMBIGUOUS_MODAL = re.compile(r"肯定|应该")
+_PLAN_WORDING = re.compile(r"计划|打算|准备|需要")
+_DESIGN_INTENT_CLAUSE = re.compile(
+    r"(?:把|让)(?:你|我|她|AI伙伴)(?:改|磨|调|训|塑|捏|更)|"
+    r"(?:改动|修改|调整)的?(?:目的|目标|意图)是|"
+    r"AI\s*味|ai\s*味|人机味|模板味|"
+    r"(?:模型|提示词|prompt)[^，,。；;\n]{0,16}(?:难调|好调|调教|微调)|"
+    r"(?:难调|调教)[^，,。；;\n]{0,16}(?:模型|提示词|prompt)|"
+    r"(?:塑造成|调成|改成|磨出|养出|留点|长出)[^，,。；;\n]{0,10}(?:性格|人设|语气|风格|腔调|脾气|活人感)|"
+    r"调教目标|设计意图"
+)
+
+
+def _matches_design_intent(text: str) -> bool:
+    if _DESIGN_INTENT_CLAUSE.search(text):
+        return True
+    persona = str(load_plugin_config().get("persona_name") or "").strip()
+    if persona:
+        return bool(re.search(rf"(?:把|让){re.escape(persona)}(?:改|磨|调|训|塑|捏|更)", text))
+    return False
+
+
+def _strip_design_intent(text: str) -> str:
+    parts = [p.strip() for p in re.split(r"[，,；;。]+", str(text or "")) if p.strip()]
+    kept = [p for p in parts if not _matches_design_intent(p)]
+    return "，".join(kept)
+
+
+_SELF_RULE_OR_META_CLAUSE = re.compile(
+    r"(?:以后|下次|往后|今后)[^，,。；;\n]{0,12}(?:我|自己)?[^，,。；;\n]{0,8}"
+    r"(?:绝对不能|绝不(?:再|能)?|不能再?|别再|不要再|必须|一定|要先|得先|切记|记住别)|"
+    r"(?:我|自己)(?:以后|下次|往后|今后)(?:绝对不能|绝不(?:再|能)?|不能再?|别再|不要再|必须|一定|要先|得先)|"
+    r"记忆(?:遗忘)?机制|遗忘(?:曲线|机制|规则)|系统提示词|行为层(?:条文|规范|规则)|常驻记忆(?:规则|机制)"
+)
+_DANGLING_RULE_OR_COND_CLAUSE = re.compile(
+    r"^(?:要是|如果|若|当|一旦|每当|凡是|遇到|碰到|面对|除非)|"
+    r"(?:不由我|由他(?:设定|决定)|我有权|允许我|不准我|切记|切忌|严禁)"
+)
+
+
+def strip_self_rule_and_design_intent(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    if not _matches_design_intent(raw) and not _SELF_RULE_OR_META_CLAUSE.search(raw):
+        return raw
+    parts = [p.strip() for p in re.split(r"[，,；;。！!\n]+", raw) if p.strip()]
+    kept = [
+        p for p in parts
+        if not _matches_design_intent(p)
+        and not _SELF_RULE_OR_META_CLAUSE.search(p)
+        and not _DANGLING_RULE_OR_COND_CLAUSE.search(p)
+    ]
+    return "，".join(kept)
+
+@dataclass(frozen=True)
+class Sources:
+    """Immutable source pools used during daily semantic validation."""
+
+    message: str = ""
+    known_map: Mapping[str, str] = field(default_factory=empty_mapping)
+    known_slots: Mapping[str, str] = field(default_factory=empty_mapping)
+    known_dates: Mapping[str, str] = field(default_factory=empty_mapping)
+    authored_message: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "known_map", freeze_mapping(self.known_map))
+        object.__setattr__(self, "known_slots", freeze_mapping(self.known_slots))
+        object.__setattr__(self, "known_dates", freeze_mapping(self.known_dates))
+
+class SemanticItem(NamedTuple):
+    kind: str
+    action: str
+    target_slot: str
+    event_key: str
+    text: str
+    quote: str
+    uncertain: bool = False
+    feeling: str = ""
+    expires_on: str | None = None
+    topics: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SemanticValidation:
+    items: tuple[SemanticItem, ...]
+    rejected: bool
+
+
+class _CandidateRejected(ValueError):
+    """A candidate violated the required model output or evidence contract."""
+
+
+def _safe_text(text: str) -> bool:
+    value = str(text or "").strip()
+    if not value:
+        return False
+    if _is_system_injection(value) or _looks_secret(value):
+        return False
+    if value.startswith(("[Quoted message]", ">")):
+        return False
+    return True
+
+
+def _strip_copied_target_date(text: str, target_slot: str, pools: Sources) -> str:
+    target_date = str((pools.known_dates or {}).get(target_slot) or "").strip() if target_slot else ""
+    target_text = str((pools.known_slots or {}).get(target_slot) or "")
+    if not target_date or target_date in pools.message or target_date in target_text:
+        return text
+    prefix = f"({target_date}) "
+    if text.startswith(prefix) and text[len(prefix):].strip():
+        return text[len(prefix):].lstrip()
+    return text
+
+
+def _has_unverified_date_prefix(text: str, pools: Sources, target_text: str) -> bool:
+    match = _DATE_PREFIX.match(text)
+    if match is None:
+        return False
+    day = match.group(1)
+    return day not in str(pools.message or "") and day not in str(target_text or "")
+
+
+def _label_plan(text: str, today: str):
+    days = [_FUTURE[m.group()] for m in _FUTURE_DAY.finditer(text)]
+    if not days or not today or re.match(r"^（\d{2}-\d{2} 说）", text):
+        return text, None
+    expiry = date.fromisoformat(today) + timedelta(days=min(days) + 2)
+    return f"（{today[5:]} 说）{text}", expiry.isoformat()
+
+
+def validate_candidates(
+    raw_items: Sequence[Mapping[str, object]], *, sources: Sources, today: str,
+) -> SemanticValidation:
+    if not _safe_text(sources.message):
+        return SemanticValidation((), False)
+    picked: List[SemanticItem] = []
+    seen: set[tuple[str, str, str]] = set()
+    rejected = False
+    for raw in raw_items:
+        try:
+            item = _validate_one(raw, pools=sources, today=today)
+        except _CandidateRejected:
+            rejected = True
+            continue
+        if item is None:
+            continue
+        key = (item.kind, item.action, item.target_slot or _norm_text(item.text))
+        if key in seen:
+            continue
+        seen.add(key)
+        picked.append(item)
+    return SemanticValidation(tuple(picked), rejected)
+
+
+def _validate_one(raw: Mapping[str, object], *, pools: Sources, today: str) -> Optional[SemanticItem]:
+    message = str(pools.message or "")
+    kind = str(raw.get("kind") or "").strip().upper()
+    action = str(raw.get("action") or "set").strip().lower()
+    candidate_quote = raw.get("quote")
+    quote = candidate_quote.strip() if isinstance(candidate_quote, str) else ""
+    target_slot = str(raw.get("target_slot") or "").strip()
+    event_key = re.sub(r"\s+", "", str(raw.get("event_key") or ""))
+    uncertain = raw.get("uncertain", False)
+    if action in {"update", "close"} and pools.known_map.get(target_slot) == KIND_PRIVATE_NOTE:
+        kind = KIND_PRIVATE_NOTE
+    quote_source = pools.authored_message if kind == KIND_PRIVATE_NOTE else message
+    if kind == KIND_PRIVATE_NOTE and not quote_source:
+        return None
+    if (kind not in _KINDS or action not in _ACTIONS or not quote or quote not in quote_source
+            or len(event_key) > MAX_EVENT_KEY or not isinstance(uncertain, bool)):
+        raise _CandidateRejected
+    if action == "set":
+        target_slot = ""
+    target = (pools.known_slots or {}).get(target_slot, "") if target_slot else ""
+    if action != "set" and (not target_slot or not target or pools.known_map.get(target_slot) != kind):
+        raise _CandidateRejected
+    if uncertain:
+        return None
+
+    candidate_text = raw.get("text")
+    text = candidate_text.strip() if isinstance(candidate_text, str) else ""
+    if action != "close" and not text:
+        raise _CandidateRejected
+    if kind == KIND_PRIVATE_NOTE:
+        if not _safe_text(quote):
+            raise _CandidateRejected
+        if any(_SPECULATIVE.search(clause) for clause in _quoted_clauses(quote_source, quote)):
+            return None
+        topics = private_topics(raw.get("topics"))
+        if action != "close":
+            if not topics or not _safe_text(text):
+                raise _CandidateRejected
+            if action == "set" and (
+                not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", event_key)
+                or not any(topic.casefold() in quote_source.casefold() for topic in topics)
+            ):
+                raise _CandidateRejected
+        expiry = (
+            (date.fromisoformat(today) + timedelta(days=PRIVATE_CUE_TTL_DAYS - 1)).isoformat()
+            if action != "close" else None
+        )
+        return SemanticItem(kind, action, target_slot, event_key, text, quote, expires_on=expiry, topics=topics)
+    text = _strip_copied_target_date(text, target_slot, pools)
+    if _has_unverified_date_prefix(text, pools, target):
+        raise _CandidateRejected
+    text = _strip_design_intent(text)
+    if kind == KIND_THREAD and (
+        _ROUTINE.search(text) or _ROUTINE.search(quote)
+        or _CHAT_META.fullmatch(text)
+    ):
+        return None
+    evidence = _quoted_clauses(message, quote)
+    if any(_SPECULATIVE.search(clause) for clause in evidence):
+        return None
+    if any(_AMBIGUOUS_MODAL.search(clause) for clause in evidence) and not (
+        kind == KIND_FACT and action != "close" and raw.get("plan") is True
+        and _PLAN_WORDING.search(text)
+    ):
+        return None
+    if action != "close":
+        if not text:
+            return None
+        if not _safe_text(text):
+            raise _CandidateRejected
+        text, expires_on = _label_plan(text, today)
+        if kind == KIND_THREAD and expires_on is None and today:
+            base_day = (
+                str((pools.known_dates or {}).get(target_slot) or "").strip()
+                if action == "update" and target_slot else ""
+            ) or today
+            try:
+                expires_on = (
+                    date.fromisoformat(base_day) + timedelta(days=THREAD_TTL_DAYS)
+                ).isoformat()
+            except ValueError:
+                expires_on = None
+    else:
+        expires_on = None
+        if text and not _safe_text(text):
+            text = ""
+    return SemanticItem(
+        kind, action, target_slot, event_key, text, quote, False, "", expires_on,
+    )

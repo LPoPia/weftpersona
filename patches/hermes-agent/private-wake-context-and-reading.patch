@@ -1,0 +1,666 @@
+diff --git a/agent/detached_turn.py b/agent/detached_turn.py
+index 681cca965..26ce332ef 100644
+--- a/agent/detached_turn.py
++++ b/agent/detached_turn.py
+@@ -7,7 +7,7 @@ from contextvars import ContextVar
+ from dataclasses import dataclass, replace
+ from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
+ 
+-from hermes_host_contracts import RestrictedTurnPolicy, restricted_turn_scope
++from hermes_host_contracts import DetachedTurnResult, RestrictedTurnPolicy, restricted_turn_scope
+ 
+ if TYPE_CHECKING:
+     from run_agent import AIAgent
+@@ -22,12 +22,6 @@ class DetachedTurnRequest:
+     max_iterations: int = 12
+ 
+ 
+-@dataclass(frozen=True)
+-class DetachedTurnResult:
+-    text: str
+-    messages: tuple[Mapping[str, Any], ...]
+-
+-
+ class DetachedTurnFailed(RuntimeError):
+     """A detached run could not produce a complete result."""
+ 
+@@ -99,7 +93,9 @@ def run_detached_turn(
+     else:
+         if cold_agent_factory is None or not policy.system_prompt.strip():
+             raise DetachedTurnFailed("A detached cold turn requires its own authorized prompt and runtime")
+-        fork = cold_agent_factory()
++        policy = replace(policy, override_system_prompt=True)
++        with restricted_turn_scope(None, None, policy):
++            fork = cold_agent_factory()
+         if fork._session_db is not None:
+             fork.release_clients()
+             raise DetachedTurnFailed("A detached cold runtime must not hold a session database")
+@@ -109,7 +105,6 @@ def run_detached_turn(
+         fork._memory_write_origin = fork._memory_write_context = "detached_turn"
+         fork._turn_origin = "detached_turn"
+         _detach_fork_compression(fork)
+-        policy = replace(policy, override_system_prompt=True)
+ 
+     try:
+         with detached_turn_scope():
+@@ -130,4 +125,4 @@ def run_detached_turn(
+         if warm and parent is not None:
+             release_cache_parity_fork(parent, fork, task="detached_turn")
+         else:
+-            fork.release_clients()
+\ No newline at end of file
++            fork.release_clients()
+diff --git a/agent/subagent_lifecycle.py b/agent/subagent_lifecycle.py
+index 499400fbb..ffeb5a678 100644
+--- a/agent/subagent_lifecycle.py
++++ b/agent/subagent_lifecycle.py
+@@ -297,6 +297,11 @@ class SubagentLifecycleService:
+             _build_child_preserving_parent_tools, _credential_overrides, _load_config, _resolve_delegation_credentials,
+             DEFAULT_MAX_ITERATIONS,
+         )
++        from hermes_host_contracts import (
++            authorized_child_tools_for_current_execution,
++            authorized_restricted_child_tool_construction_scope,
++        )
++        authorized_child_tools = authorized_child_tools_for_current_execution()
+         # Routing precedence: request.provider > delegation config > parent. An explicit provider
+         # resolves a closed route: `fallback_providers: []` keeps the paid
+         # fallback chain from being inherited by that child.
+@@ -308,12 +313,17 @@ class SubagentLifecycleService:
+             creds = _resolve_delegation_credentials(routing_cfg, parent)
+         except ValueError as exc:
+             raise SubagentLifecycleError(str(exc)) from exc
+-        child = _build_child_preserving_parent_tools(
++        build_kwargs = dict(
+             task_index=0, goal=request.goal, context=request.context,
+             toolsets=list(request.allowed_toolsets) if request.allowed_toolsets else None,
+             model=request.model or creds["model"], max_iterations=DEFAULT_MAX_ITERATIONS,
+             task_count=1, parent_agent=parent, role=request.role, **_credential_overrides(creds, routing_cfg),
+         )
++        if authorized_child_tools:
++            with authorized_restricted_child_tool_construction_scope(authorized_child_tools):
++                child = _build_child_preserving_parent_tools(**build_kwargs)
++        else:
++            child = _build_child_preserving_parent_tools(**build_kwargs)
+         if request.allowed_toolsets:
+             # Explicit plugin scopes must survive the delegate defaults that add
+             # inherited MCP tools or depth-derived orchestration capabilities.
+@@ -340,7 +350,9 @@ class SubagentLifecycleService:
+             _REGISTRY.records[subagent_id] = record
+             if request.correlation_id:
+                 _REGISTRY.correlations[correlation_key] = subagent_id
+-        record.future = _EXECUTOR.submit(contextvars.copy_context().run, self._run, record, request.goal, parent)
++        record.future = _EXECUTOR.submit(
++            contextvars.copy_context().run, self._run, record, request.goal, parent, authorized_child_tools,
++        )
+         return handle
+ 
+     def status(self, handle: SubagentHandle | Mapping[str, Any]) -> SubagentStatus:
+@@ -433,14 +445,17 @@ class SubagentLifecycleService:
+             if handle.correlation_id:
+                 _REGISTRY.correlations.pop((handle.parent_session_id, handle.correlation_id), None)
+ 
+-    def _run(self, record: _Record, goal: str, parent: Any) -> None:
++    def _run(self, record: _Record, goal: str, parent: Any, authorized_child_tools: frozenset[str]) -> None:
+         with _REGISTRY.lock:
+             if record.state is not SubagentState.CANCEL_REQUESTED:
+                 record.state = SubagentState.RUNNING
+             record.started_at = record.updated_at = time.time()
+         try:
+-            from tools.delegate_tool import _run_child_lifecycle
+-            raw = _run_child_lifecycle(0, goal, record.agent, parent)
++            if authorized_child_tools:
++                raw = self._run_restricted_system_child(record.agent, authorized_child_tools)
++            else:
++                from tools.delegate_tool import _run_child_lifecycle
++                raw = _run_child_lifecycle(0, goal, record.agent, parent)
+             is_dict = isinstance(raw, dict)
+             raw = raw if is_dict else {}
+             status = str(raw.get("status", "error"))
+@@ -465,6 +480,72 @@ class SubagentLifecycleService:
+             record.agent, record.result, record.state = None, result, result.terminal_state
+             record.completed_at = record.updated_at = result.completed_at
+ 
++    @staticmethod
++    def _run_restricted_system_child(child: Any, authorized_child_tools: frozenset[str]) -> dict[str, Any]:
++        """Run a host-authorized read child with its request retained in system context only."""
++        from hermes_host_contracts import RestrictedTurnPolicy, restricted_turn_scope
++        from agent.delegation_context import delegated_child_context
++        from agent.detached_turn import detached_turn_scope
++        from tools.delegate_tool_routes import child_profile_scope
++
++        if getattr(child, "_session_db", None) is not None:
++            raise SubagentLifecycleError("Restricted child runtime unexpectedly owns a session database.")
++        current_tools = getattr(child, "tools", None)
++        if not isinstance(current_tools, list):
++            raise SubagentLifecycleError("Restricted child has no registered tool surface.")
++        available = {
++            str((tool.get("function") or tool).get("name") or "")
++            for tool in current_tools if isinstance(tool, Mapping)
++        }
++        if not authorized_child_tools.issubset(available):
++            raise SubagentLifecycleError("Authorized child read tool is unavailable in the child tool surface.")
++        child.tools = [
++            tool for tool in current_tools
++            if isinstance(tool, Mapping)
++            and str((tool.get("function") or tool).get("name") or "") in authorized_child_tools
++        ]
++        child.valid_tool_names = set(authorized_child_tools)
++        child.prefill_messages = []
++        child._persist_disabled = True
++        policy = RestrictedTurnPolicy(
++            audience="delegated_read_child",
++            allowed_tools=authorized_child_tools,
++            override_system_prompt=False,
++            isolate_history=True,
++            skip_background_review=True,
++            skip_context_files=True,
++        )
++        try:
++            with (
++                delegated_child_context(getattr(child, "session_id", None)),
++                child_profile_scope(child),
++                detached_turn_scope(),
++            ):
++                with restricted_turn_scope(child, [], policy):
++                    result = child.run_conversation(
++                        None, conversation_history=[], task_id=getattr(child, "_subagent_id", None),
++                    )
++        finally:
++            release_clients = getattr(child, "release_clients", None)
++            if callable(release_clients):
++                release_clients()
++        if not isinstance(result, Mapping):
++            return {"status": "error", "error": "Restricted child returned no structured result."}
++        if result.get("interrupted"):
++            status = "interrupted"
++        elif result.get("completed") and not result.get("error") and not result.get("failed"):
++            status = "completed"
++        else:
++            status = "error"
++        response = result.get("final_response")
++        summary = response if isinstance(response, str) else result.get("error")
++        return {
++            "status": status,
++            "summary": summary,
++            "error": result.get("error") or ("Restricted child turn did not complete." if status == "error" else None),
++            "api_calls": getattr(child, "_api_call_count", 0),
++        }
++
+     @staticmethod
+     def _capability(subagent_id: str, parent_session_id: Optional[str], created_at: float) -> str:
+         value = f"{subagent_id}|{parent_session_id or ''}|{created_at:.6f}".encode()
+diff --git a/gateway/detached_delivery.py b/gateway/detached_delivery.py
+index b95ea44b0..9f47910f4 100644
+--- a/gateway/detached_delivery.py
++++ b/gateway/detached_delivery.py
+@@ -11,14 +11,16 @@ import time
+ from contextlib import closing
+ from dataclasses import dataclass
+ from pathlib import Path
+-from typing import Any, Callable, Literal, Mapping
++from typing import Any, Callable, Mapping
+ 
+ from agent.detached_delivery_message import DETACHED_DELIVERY_KIND
+ from agent.redact import redact_sensitive_text
+-from hermes_host_contracts import DeliveryReceipt, emit_delivery_receipt
++from hermes_host_contracts import (
++    BoundDeliveryResult, ConversationSnapshot, DeliveryReceipt, DeliveryStatus,
++    DirectConversationRoute, emit_delivery_receipt,
++)
+ from hermes_state_runtime import list_session_admissions
+ 
+-from .direct_conversation import DirectConversationRoute
+ from .platforms.base import BasePlatformAdapter, SendResult, validate_media_delivery_path
+ from .session import SessionSource
+ from .session_authorities import served_profile_name
+@@ -35,15 +37,6 @@ CREATE TABLE IF NOT EXISTS detached_delivery (
+ """
+ _BACKGROUND_IMAGE_RECEIPT_LOCK = threading.RLock()
+ _pending_results: dict[tuple[Path, str], BoundDeliveryResult] = {}
+-DeliveryStatus = Literal["delivered", "stale", "failed", "unknown"]
+-
+-
+-@dataclass(frozen=True)
+-class ConversationSnapshot:
+-    route: DirectConversationRoute
+-    watermark: tuple[tuple, int]
+-    history: tuple[Mapping[str, Any], ...]
+-
+ 
+ @dataclass(frozen=True)
+ class OutboundCandidate:
+@@ -54,14 +47,6 @@ class OutboundCandidate:
+     attachment_root: Path | None = None
+ 
+ 
+-@dataclass(frozen=True)
+-class BoundDeliveryResult:
+-    status: DeliveryStatus
+-    message_id: str = ""
+-    delivered_at: float | None = None
+-    error: str = ""
+-
+-
+ def verified_delivery_source(authority: Any, home: Path, route: DirectConversationRoute) -> SessionSource:
+     entry = authority.runner.session_store.lookup_by_session_key(route.session_key)
+     if entry is None or entry.session_id != route.session_id or entry.origin is None:
+@@ -248,7 +233,7 @@ async def _deliver(
+     if existing is not None and existing["identity"] != identity:
+         raise PermissionError("Delivery id already belongs to a different candidate")
+     if existing is not None and existing["status"] == "delivered":
+-        result = BoundDeliveryResult("delivered", existing["message_id"], existing["delivered_at"])
++        result = BoundDeliveryResult("delivered", existing["message_id"], existing["delivered_at"], delivered_text=clean)
+         _project(authority, home, candidate, result, clean, media, already_projected=bool(existing["projected"]))
+         return result
+ 
+@@ -281,7 +266,7 @@ async def _deliver(
+             result = BoundDeliveryResult("unknown", error=type(exc).__name__)
+         else:
+             if response.success and response.message_id and not BasePlatformAdapter._is_partial_delivery(response):
+-                result = BoundDeliveryResult("delivered", response.message_id, time.time())
++                result = BoundDeliveryResult("delivered", response.message_id, time.time(), delivered_text=clean)
+             elif not response.success and response.error_kind in {"too_long", "bad_format", "not_found", "forbidden", "rate_limited"}:
+                 result = BoundDeliveryResult("failed", error=response.error or response.error_kind)
+             else:
+@@ -327,4 +312,4 @@ def deliver_bound_candidate(
+         return BoundDeliveryResult("stale", error="The bound conversation or payload changed")
+     except TimeoutError:
+         # Let the owner finish and persist the actual outcome. Never cancel and resend.
+-        return BoundDeliveryResult("unknown", error="Gateway did not confirm delivery in time")
+\ No newline at end of file
++        return BoundDeliveryResult("unknown", error="Gateway did not confirm delivery in time")
+diff --git a/gateway/direct_conversation.py b/gateway/direct_conversation.py
+index 3c159aba5..9d1308b6b 100644
+--- a/gateway/direct_conversation.py
++++ b/gateway/direct_conversation.py
+@@ -2,10 +2,14 @@
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
+ from pathlib import Path
+ from typing import TYPE_CHECKING
+ 
++from hermes_host_contracts import (
++    DirectConversationIdentity as DirectConversationIdentity,
++    DirectConversationRoute as DirectConversationRoute,
++)
++
+ from .session_authorities import served_profile_name
+ from .session_cron import owner_for_home
+ 
+@@ -13,33 +17,6 @@ if TYPE_CHECKING:
+     from .session import SessionEntry
+ 
+ 
+-@dataclass(frozen=True)
+-class DirectConversationIdentity:
+-    profile: str
+-    platform: str
+-    actor_ids: frozenset[str]
+-    scope_id: str = ""
+-    session_key: str = ""
+-    session_id: str = ""
+-
+-    def __post_init__(self) -> None:
+-        if not self.profile or not self.platform or not self.actor_ids or "" in self.actor_ids:
+-            raise ValueError("Profile, platform and trusted actor are required")
+-
+-
+-@dataclass(frozen=True)
+-class DirectConversationRoute:
+-    profile: str
+-    platform: str
+-    sender_id: str
+-    sender_id_alt: str
+-    chat_id: str
+-    scope_id: str
+-    thread_id: str
+-    session_key: str
+-    session_id: str
+-
+-
+ def find_direct_conversation(home: Path, identity: DirectConversationIdentity) -> DirectConversationRoute | None:
+     """Find only the current persisted route for this exact profile and account."""
+     owned = owner_for_home(home)
+@@ -68,4 +45,4 @@ def find_direct_conversation(home: Path, identity: DirectConversationIdentity) -
+             chat_id=source.chat_id, scope_id=source.scope_id or "", thread_id=source.thread_id or "",
+             session_key=entry.session_key, session_id=entry.session_id,
+         )
+-    return None
+\ No newline at end of file
++    return None
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index 57a028967..47dedc8a4 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -36,6 +36,58 @@ from hermes_constants import get_hermes_home, get_process_hermes_home
+ 
+ logger = logging.getLogger(__name__)
+ 
++
++@dataclass(frozen=True)
++class DirectConversationIdentity:
++    profile: str
++    platform: str
++    actor_ids: frozenset[str]
++    scope_id: str = ""
++    session_key: str = ""
++    session_id: str = ""
++
++    def __post_init__(self) -> None:
++        if not self.profile or not self.platform or not self.actor_ids or "" in self.actor_ids:
++            raise ValueError("Profile, platform and trusted actor are required")
++
++
++@dataclass(frozen=True)
++class DirectConversationRoute:
++    profile: str
++    platform: str
++    sender_id: str
++    sender_id_alt: str
++    chat_id: str
++    scope_id: str
++    thread_id: str
++    session_key: str
++    session_id: str
++
++
++@dataclass(frozen=True)
++class ConversationSnapshot:
++    route: DirectConversationRoute
++    watermark: tuple[tuple, int]
++    history: tuple[Mapping[str, Any], ...]
++
++
++DeliveryStatus = Literal["delivered", "stale", "failed", "unknown"]
++
++
++@dataclass(frozen=True)
++class BoundDeliveryResult:
++    status: DeliveryStatus
++    message_id: str = ""
++    delivered_at: float | None = None
++    error: str = ""
++    delivered_text: str = ""
++
++
++@dataclass(frozen=True)
++class DetachedTurnResult:
++    text: str
++    messages: tuple[Mapping[str, Any], ...]
++
+ _REGISTRY_LOCK = threading.RLock()
+ _ProfileCallback = TypeVar("_ProfileCallback")
+ 
+@@ -753,20 +805,12 @@ ManagedCronExecutor = Callable[[ManagedCronTurn], ManagedCronResult]
+ _MANAGED_CRON_EXECUTORS: dict[tuple[str, str], ManagedCronExecutor] = {}
+ 
+ 
+-def managed_cron_executor_key(job: Mapping[str, Any]) -> str | None:
+-    metadata = job.get("job_metadata")
+-    if not isinstance(metadata, Mapping) or "managed_executor" not in metadata:
+-        return None
+-    key = metadata["managed_executor"]
+-    if not isinstance(key, str) or not key.strip() or key != key.strip():
+-        return ""  # Authored but invalid: the scheduler must fail closed.
+-    return key
+-
+-
+-def register_managed_cron_executor(key: str, executor: ManagedCronExecutor) -> Callable[[], None]:
++def register_profile_managed_cron_executor(
++    home: Path, key: str, executor: ManagedCronExecutor,
++) -> Callable[[], None]:
+     if not key or key != key.strip():
+         raise ValueError("Expected a non-empty managed cron executor key")
+-    scoped = (_active_contract_home_key(), key)
++    scoped = (str(Path(home).resolve()).casefold(), key)
+     with _REGISTRY_LOCK:
+         previous = _MANAGED_CRON_EXECUTORS.get(scoped)
+         if previous is not None and previous is not executor:
+@@ -781,6 +825,71 @@ def register_managed_cron_executor(key: str, executor: ManagedCronExecutor) -> C
+     return unregister
+ 
+ 
++def managed_cron_executor_key(job: Mapping[str, Any]) -> str | None:
++    metadata = job.get("job_metadata")
++    if not isinstance(metadata, Mapping) or "managed_executor" not in metadata:
++        return None
++    key = metadata["managed_executor"]
++    if not isinstance(key, str) or not key.strip() or key != key.strip():
++        return ""  # Authored but invalid: the scheduler must fail closed.
++    return key
++
++
++def register_managed_cron_executor(key: str, executor: ManagedCronExecutor) -> Callable[[], None]:
++    return register_profile_managed_cron_executor(get_hermes_home(), key, executor)
++
++
++def load_profile_soul_prompt(home: Path | None = None) -> str | None:
++    """Return the authorized SOUL.md identity prompt for *home* through the host loader."""
++    from agent.prompt_builder import load_soul_md
++
++    return load_soul_md(home_override=Path(home).expanduser() if home is not None else None)
++
++
++def find_bound_direct_conversation(
++    home: Path, identity: DirectConversationIdentity,
++) -> ConversationSnapshot | None:
++    from gateway.detached_delivery import capture_bound_conversation
++    from gateway.direct_conversation import find_direct_conversation
++
++    route = find_direct_conversation(Path(home).resolve(), identity)
++    return capture_bound_conversation(Path(home).resolve(), route) if route is not None else None
++
++
++def run_profile_restricted_turn(
++    home: Path, *, instructions: str, policy: RestrictedTurnPolicy, session_id: str,
++    task_id: str, toolsets: tuple[str, ...], parent: ConversationSnapshot | None = None,
++) -> DetachedTurnResult:
++    from agent.detached_turn import DetachedTurnRequest
++    from gateway.profile_detached_turn import ProfileDetachedRun, run_profile_detached_turn
++
++    request = DetachedTurnRequest(instructions=instructions, policy=policy, task_id=task_id)
++    plan = ProfileDetachedRun(
++        request=request, detached_session_id=session_id, toolsets=toolsets, parent=parent,
++    )
++    return run_profile_detached_turn(Path(home).resolve(), plan)
++
++
++def deliver_bound_direct_message(
++    home: Path, parent: ConversationSnapshot, *, delivery_id: str, text: str,
++    still_allowed: Callable[[], bool], attachment: Path | None = None,
++    attachment_root: Path | None = None,
++) -> BoundDeliveryResult:
++    from gateway.detached_delivery import OutboundCandidate, deliver_bound_candidate
++
++    candidate = OutboundCandidate(
++        delivery_id=delivery_id, snapshot=parent, text=text,
++        attachment=attachment, attachment_root=attachment_root,
++    )
++    return deliver_bound_candidate(Path(home).resolve(), candidate, still_allowed=still_allowed)
++
++
++def is_detached_turn() -> bool:
++    from agent.detached_turn import in_detached_turn
++
++    return in_detached_turn()
++
++
+ def run_managed_cron_turn(
+     job: Mapping[str, Any], *, context: str, should_stop: Callable[[], bool],
+ ) -> ManagedCronResult:
+@@ -1179,6 +1288,7 @@ class RestrictedTurnPolicy:
+     action_tool_schema: Mapping[str, Any] | None = None
+     action_dispatcher: Callable[[dict[str, Any], str | None], str | dict[str, Any]] | None = None
+     metadata: Mapping[str, Any] = field(default_factory=dict)
++    child_tools_by_parent_tool: Mapping[str, frozenset[str]] = field(default_factory=dict)
+ 
+ 
+ _ACTIVE_RESTRICTED_POLICY: ContextVar[RestrictedTurnPolicy | None] = ContextVar(
+@@ -1187,6 +1297,9 @@ _ACTIVE_RESTRICTED_POLICY: ContextVar[RestrictedTurnPolicy | None] = ContextVar(
+ _ACTIVE_RESTRICTED_TOOL_NAMES: ContextVar[frozenset[str] | None] = ContextVar(
+     "hermes_active_restricted_tool_names", default=None
+ )
++_ACTIVE_RESTRICTED_TOOL_EXECUTION: ContextVar[str | None] = ContextVar(
++    "hermes_active_restricted_tool_execution", default=None
++)
+ _RESOLVING_TURN_POLICY: ContextVar[bool] = ContextVar(
+     "hermes_resolving_turn_policy", default=False
+ )
+@@ -1214,6 +1327,45 @@ def current_restricted_turn_policy() -> RestrictedTurnPolicy | None:
+         _RESOLVING_TURN_POLICY.reset(token)
+ 
+ 
++@contextmanager
++def restricted_tool_execution_scope(tool_name: str) -> Iterator[None]:
++    """Bind the host-dispatched tool name while its handler runs."""
++    token = _ACTIVE_RESTRICTED_TOOL_EXECUTION.set(str(tool_name or "").strip() or None)
++    try:
++        yield
++    finally:
++        _ACTIVE_RESTRICTED_TOOL_EXECUTION.reset(token)
++
++
++def authorized_child_tools_for_current_execution() -> frozenset[str]:
++    """Return child tools explicitly granted by the restricted policy for this actual dispatch."""
++    policy = current_restricted_turn_policy()
++    parent_tool = _ACTIVE_RESTRICTED_TOOL_EXECUTION.get()
++    if policy is None or not parent_tool:
++        return frozenset()
++    return frozenset(policy.child_tools_by_parent_tool.get(parent_tool, frozenset()))
++
++
++@contextmanager
++def authorized_restricted_child_tool_construction_scope(tools: frozenset[str]) -> Iterator[None]:
++    """Build a child schema under only the child tools granted to this actual parent dispatch."""
++    granted = authorized_child_tools_for_current_execution()
++    if not granted or tools != granted:
++        raise RestrictedSessionBoundaryError("Child tool construction is outside the active parent grant.")
++    policy = RestrictedTurnPolicy(
++        audience="delegated_child_construction",
++        allowed_tools=granted,
++        override_system_prompt=False,
++    )
++    policy_token = _ACTIVE_RESTRICTED_POLICY.set(policy)
++    names_token = _ACTIVE_RESTRICTED_TOOL_NAMES.set(None)
++    try:
++        yield
++    finally:
++        _ACTIVE_RESTRICTED_TOOL_NAMES.reset(names_token)
++        _ACTIVE_RESTRICTED_POLICY.reset(policy_token)
++
++
+ def check_turn_tool_allowed(tool_name: str) -> str | None:
+     """Hard execution gate checked at every host tool dispatch entry point."""
+     policy = current_restricted_turn_policy()
+diff --git a/model_tools.py b/model_tools.py
+index 7acbcc495..bd10442f2 100644
+--- a/model_tools.py
++++ b/model_tools.py
+@@ -972,8 +972,10 @@ def handle_function_call(
+ 
+         # duration_ms (monotonic) is exposed to post_tool_call / transform_tool_result.
+         start = time.monotonic()
+-        result = _execute_tool(function_name, function_args, original_args, ids, user_task=user_task,
+-                               enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware)
++        from hermes_host_contracts import restricted_tool_execution_scope
++        with restricted_tool_execution_scope(function_name):
++            result = _execute_tool(function_name, function_args, original_args, ids, user_task=user_task,
++                                   enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware)
+         duration_ms = _elapsed_ms(start)
+         _emit(result, duration_ms=duration_ms)
+         return _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)
+diff --git a/tests/agent/test_subagent_lifecycle.py b/tests/agent/test_subagent_lifecycle.py
+index ba70642c2..ecbb4a35e 100644
+--- a/tests/agent/test_subagent_lifecycle.py
++++ b/tests/agent/test_subagent_lifecycle.py
+@@ -15,6 +15,12 @@ from agent.subagent_lifecycle import (
+     bind_subagent_parent,
+     get_active_subagent_parent,
+ )
++from hermes_host_contracts import (
++    RestrictedTurnPolicy,
++    authorized_child_tools_for_current_execution,
++    restricted_tool_execution_scope,
++    restricted_turn_scope,
++)
+ 
+ 
+ class FakeChild:
+@@ -357,3 +363,74 @@ def test_provider_is_plugin_facing_only():
+     props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]
+     exposed = set(props) | set(props["tasks"]["items"]["properties"])
+     assert not exposed & {"provider", "model", "base_url", "api_key"}
++
++
++def test_child_read_grant_requires_the_actual_parent_tool_dispatch():
++    policy = RestrictedTurnPolicy(
++        "public_clean",
++        override_system_prompt=False,
++        child_tools_by_parent_tool={"bilibili_explore": frozenset({"bilibili_explore_worker"})},
++    )
++    assert authorized_child_tools_for_current_execution() == frozenset()
++    with restricted_turn_scope(None, [], policy):
++        assert authorized_child_tools_for_current_execution() == frozenset()
++        with restricted_tool_execution_scope("bilibili_social"):
++            assert authorized_child_tools_for_current_execution() == frozenset()
++        with restricted_tool_execution_scope("bilibili_explore"):
++            assert authorized_child_tools_for_current_execution() == frozenset({"bilibili_explore_worker"})
++    assert authorized_child_tools_for_current_execution() == frozenset()
++
++
++def test_restricted_system_child_runs_without_user_input_or_persistence(tmp_path, monkeypatch):
++    from run_agent import AIAgent
++    from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall, write_hermes_home
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    with FakeLLMServer([
++        ToolCall("skills_list", {}),
++        Text("Read completed."),
++    ]) as provider:
++        write_hermes_home(tmp_path, provider.base_url)
++        parent = AIAgent(
++            provider="custom",
++            model="fake-model",
++            api_key="fake",
++            base_url=provider.base_url,
++            enabled_toolsets=["skills", "no_mcp"],
++            skip_memory=True,
++            skip_context_files=True,
++            skip_background_review=True,
++            session_id="parent-restricted-child",
++            session_db=None,
++            quiet_mode=True,
++        )
++        try:
++            policy = RestrictedTurnPolicy(
++                "public_clean",
++                override_system_prompt=False,
++                child_tools_by_parent_tool={"parent_read_tool": frozenset({"skills_list"})},
++            )
++            service = SubagentLifecycleService(lambda: parent)
++            with restricted_turn_scope(parent, [], policy):
++                with restricted_tool_execution_scope("parent_read_tool"):
++                    handle = service.launch(SubagentLaunchRequest(goal="Inspect local skills."))
++                    terminal = service.wait(handle, timeout_seconds=10)
++            assert terminal.state is SubagentState.SUCCEEDED
++            result = service.result(handle)
++            assert result.summary == "Read completed."
++            assert not (tmp_path / "state.db").exists()
++        finally:
++            parent.close()
++
++    requests = provider.main_requests()
++    assert len(requests) == 2
++    first, second = requests
++    assert [message["role"] for message in first["messages"]] == ["system"]
++    assert [tool["function"]["name"] for tool in first["tools"]] == ["skills_list"]
++    assert all(message.get("role") != "user" for message in first["messages"])
++    assert all(message.get("role") != "user" for message in second["messages"])
++    assert not any(
++        message.get("role") == "user" and message.get("content") is None
++        for request in requests
++        for message in request["messages"]
++    )
