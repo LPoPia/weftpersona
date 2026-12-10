@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol, cast
 
-from .infra.host_bridge import get_hermes_home
+from .infra.host_bridge import CronExecutionIdentity, get_hermes_home
 def _always_enabled() -> bool:
     return True
 
@@ -21,6 +22,13 @@ class _SqliteOpen(Protocol):
     def is_open(self) -> bool: ...
 
 
+class _IntegrationScope(Protocol):
+    def resolve_integration_owner(
+        self, *, home: Path, allow_cron: bool, write: bool,
+        cron: CronExecutionIdentity | None, video_watch: bool,
+    ) -> str | None: ...
+
+
 class _TrustedOwnerProvider(Protocol):
     @property
     def name(self) -> str: ...
@@ -28,21 +36,21 @@ class _TrustedOwnerProvider(Protocol):
     @property
     def sqlite(self) -> _SqliteOpen: ...
 
-    def shadow_enabled(self) -> bool: ...
+    @property
+    def scope(self) -> _IntegrationScope: ...
 
-    def integration_owner(
-        self, *, home: Path, allow_cron: bool, write: bool, cron_active: bool,
-    ) -> str | None: ...
+    def shadow_enabled(self) -> bool: ...
 
 
 def _resolve_trusted_owner(
     provider: _TrustedOwnerProvider | None,
     *,
     home: Path,
-    cron: object,
-    current_cron: object,
+    cron: CronExecutionIdentity | None,
+    current_cron: CronExecutionIdentity | None,
     allow_cron: bool,
     write: bool,
+    video_watch: bool = False,
 ) -> str | None:
     if (
         provider is None
@@ -53,24 +61,27 @@ def _resolve_trusted_owner(
         or get_hermes_home().resolve() != home
     ):
         return None
-    cron_active = cron is not None and current_cron == cron
-    return provider.integration_owner(
+    return provider.scope.resolve_integration_owner(
         home=home,
         allow_cron=allow_cron,
         write=write,
-        cron_active=cron_active,
+        cron=cron if cron == current_cron else None,
+        video_watch=video_watch,
     )
 
 
 class _BilibiliMemory:
-    def __init__(self, ctx, provider, home, registration):
+    def __init__(self, ctx, provider, home, registration, *, watch_only: bool = False):
         self._ctx = ctx
         self._provider = provider
         self._home = home
         self._registration = registration
+        self._watch_only = watch_only
         self._cron = ctx.current_cron_execution()
 
-    def _owner(self, *, allow_cron=False, write=False):
+    def _owner(self, *, allow_cron=False, write=False, video_watch=False):
+        if self._watch_only and not video_watch:
+            return None
         if not self._registration.active or not self._ctx.has_plugin(_BILIBILI_PLUGIN):
             return None
         return _resolve_trusted_owner(
@@ -80,6 +91,7 @@ class _BilibiliMemory:
             current_cron=self._ctx.current_cron_execution(),
             allow_cron=allow_cron,
             write=write,
+            video_watch=video_watch,
         )
 
     def record_video_watch(self, observation, *, delivered, public, platform="bilibili",
@@ -92,7 +104,7 @@ class _BilibiliMemory:
                 or not isinstance(receipt, str)
                 or not re.fullmatch(r"[0-9a-f]{32}", receipt)):
             return False
-        owner = self._owner(allow_cron=True, write=True)
+        owner = self._owner(allow_cron=True, write=True, video_watch=True)
         if owner is None:
             return False
         canonical = dict(observation) if isinstance(observation, dict) else observation
@@ -110,11 +122,11 @@ class _BilibiliMemory:
         )
 
     def get_public_video_watch(self, bvid: str) -> str:
-        owner = self._owner(allow_cron=True)
+        owner = self._owner(allow_cron=True, video_watch=True)
         return self._provider.video_memory.get_public_video_watch(bvid, owner_key=owner) if owner is not None else ""
 
     def lookup_video_watch(self, platform, source_object_id, *, cid=None) -> dict | None:
-        owner = self._owner(allow_cron=True)
+        owner = self._owner(allow_cron=True, video_watch=True)
         if owner is None:
             return None
         return self._provider.video_memory.lookup_video_watch(
@@ -122,17 +134,17 @@ class _BilibiliMemory:
         )
 
     def known_meme_terms(self, parts: list[str]) -> list[str]:
-        return self._provider.known_meme_terms(parts) if self._owner(allow_cron=True) is not None else []
+        return self._provider.memes.known_meme_terms(parts) if self._owner(allow_cron=True) is not None else []
 
     def public_meme_senses(self, parts: list[str]) -> list[dict]:
         if not self._owner(allow_cron=True):
             return []
-        return self._provider.public_meme_senses(parts)
+        return self._provider.memes.public_meme_senses(parts)
 
     def meme_context_for_public_material(self, parts: list[str], *, public_only: bool = False) -> str:
         if not self._owner(allow_cron=public_only):
             return ""
-        return self._provider.meme_context_for_public_material(
+        return self._provider.memes.meme_context_for_public_material(
             list(parts), public_only=public_only,
         )
 
@@ -173,9 +185,9 @@ class _SourceVideoMemory:
         self._plugin_id = str(getattr(ctx, "plugin_id", "") or "").strip()
         self._home = get_hermes_home().resolve()
         current_cron = getattr(ctx, "current_cron_execution", None)
-        self._cron = current_cron() if callable(current_cron) else None
+        self._cron = cast(CronExecutionIdentity | None, current_cron() if callable(current_cron) else None)
 
-    def _owner(self, *, write=False):
+    def _owner(self, *, write=False, video_watch=False):
         if not self._plugin_id:
             return None
         if callable(getattr(self._ctx, "has_plugin", None)) and not self._ctx.has_plugin(self._plugin_id):
@@ -188,10 +200,11 @@ class _SourceVideoMemory:
             current_cron=current_cron,
             allow_cron=True,
             write=write,
+            video_watch=video_watch,
         )
 
     def lookup_video_watch(self, platform, source_object_id, *, cid=None):
-        owner = self._owner()
+        owner = self._owner(video_watch=True)
         if not owner:
             return None
         return self._provider.video_memory.lookup_video_watch(
@@ -201,7 +214,7 @@ class _SourceVideoMemory:
     def record_video_watch(self, observation, *, platform, source_object_id, cid,
                            settled, _watch_receipt, reused_video_watch=None,
                            review_public_excerpt=None):
-        owner = self._owner(write=True)
+        owner = self._owner(write=True, video_watch=True)
         receipt = _watch_receipt
         if receipt is None and isinstance(observation, dict):
             receipt = observation.get("_watch_receipt")
@@ -231,6 +244,81 @@ class _SourceVideoMemory:
             importance=importance, allow_configured_owner_fallback=True,
             authorized_source_plugin=self._plugin_id,
         ).to_dict()
+
+
+class _SourceIntakeContext(Protocol):
+    @property
+    def plugin_id(self) -> str: ...
+
+    def has_plugin(self, plugin_id: str) -> bool: ...
+
+    def on_unload(self, callback: Callable[[], Any]) -> Any: ...
+
+
+class SourceIntakeBadge:
+    """Restricted, revocable archive-only intake badge for any host-registered external plugin."""
+
+    def __init__(
+        self,
+        *,
+        plugin_id: str,
+        home: Path,
+        is_active: Callable[[], bool],
+    ) -> None:
+        self.plugin_id = plugin_id
+        self._home = home
+        self._is_active = is_active
+
+    @property
+    def active(self) -> bool:
+        return bool(self._is_active())
+
+    def submit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not (
+            self.active
+            and get_hermes_home().resolve() == self._home
+            and not is_delegated_child_turn()
+        ):
+            return {"ok": False, "reason": "untrusted_intake_route"}
+        from .governance.source_intake import ingest_trusted_plugin_material
+        return ingest_trusted_plugin_material(
+            payload,
+            plugin_id=self.plugin_id,
+            hermes_home_path=self._home,
+        )
+
+    def __call__(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self.submit(payload)
+
+
+def register_source_intake(ctx: _SourceIntakeContext) -> SourceIntakeBadge:
+    """Issue the standard restricted archive-only intake badge to any external host plugin.
+
+    Any external plugin (independent of platform) can claim this single fixed-role
+    badge during ``register(ctx)``. The badge pins ``ctx.plugin_id`` and the active
+    ``HERMES_HOME``, revokes automatically on ``ctx.on_unload``, and may only archive
+    raw or preliminary external materials into ``source_materials``.
+    """
+    plugin_id = str(ctx.plugin_id or "").strip()
+    if not plugin_id or plugin_id == "sanae_mem":
+        raise PermissionError("source intake requires an external plugin context")
+    home = get_hermes_home().resolve()
+    revoked = False
+
+    def _revoke() -> None:
+        nonlocal revoked
+        revoked = True
+
+    unload_reg = ctx.on_unload(_revoke)
+
+    def _is_active() -> bool:
+        if revoked:
+            return False
+        if unload_reg is not None and not unload_reg.active:
+            return False
+        return bool(ctx.has_plugin(plugin_id))
+
+    return SourceIntakeBadge(plugin_id=plugin_id, home=home, is_active=_is_active)
 
 
 def register_video_memory(ctx, resolve_provider=None):
@@ -268,9 +356,10 @@ def register_bilibili_memory(ctx, resolve_provider=None):
     """
     if ctx.plugin_id != _BILIBILI_PLUGIN:
         raise PermissionError("Bilibili video detail requires its own plugin context")
+    from sanae_mem.governance.runtime_registry import resolve_active_provider, resolve_wake_watch_writer
+
     home = get_hermes_home().resolve()
     if resolve_provider is None:
-        from sanae_mem.governance.runtime_registry import resolve_active_provider
         resolve_provider = lambda session_id: resolve_active_provider(home, session_id)
     registration = None
 
@@ -281,9 +370,17 @@ def register_bilibili_memory(ctx, resolve_provider=None):
         if not isinstance(session_id, str) or not session_id:
             return None
         provider = resolve_provider(session_id)
-        return bind(provider) if provider is not None else None
+        if provider is not None:
+            return bind(provider)
+        worker = resolve_wake_watch_writer(home, session_id)
+        return _BilibiliMemory(ctx, worker, home, registration, watch_only=True) if worker is not None else None
 
     bind.for_session = for_session
+    bind.submit_background_material = SourceIntakeBadge(
+        plugin_id=_BILIBILI_PLUGIN,
+        home=home,
+        is_active=lambda: bool(registration and registration.active and ctx.has_plugin(_BILIBILI_PLUGIN)),
+    )
 
     def available():
         scope = current_chat_scope()

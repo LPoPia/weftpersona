@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
+import uuid
 
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, List, Optional, TypedDict
+from typing import Any, Callable, List, Mapping, Optional, Protocol, TypedDict
 
 from .curve import (
     CURVE_COUNTED_VIAS, CURVE_MIN_GAP, CURVE_WAKE_VIAS,
@@ -15,9 +17,10 @@ from .curve import (
 )
 from .sqlite_facade import SqliteFacade
 from ..infra.source_descriptors import private_peer_route
-from ..infra.event_fields import exclude_group_rows, is_group_owner, parse_source
+from ..infra.event_fields import exclude_group_rows, is_group_owner, parse_source, source_identity
+from ..infra.textutil import _fingerprint, _pack_vector, _tokens
 from ..infra.host_bridge import get_hermes_home
-from ..infra.chat_scope import current_chat_scope, in_public_interaction
+from ..infra.chat_scope import current_chat_scope, in_public_interaction, is_system_turn
 
 SUMMARY_SOURCE_HISTORICAL = "historical_summary_only"
 SUMMARY_SOURCE_DISTILLED = "distilled"
@@ -55,50 +58,81 @@ class GroundedOccurrence(TypedDict):
     source_context: str
 
 
+class EventScope(Protocol):
+    @property
+    def session_id(self) -> str: ...
+    @property
+    def agent_context(self) -> str: ...
+    @property
+    def hermes_home(self) -> str: ...
+    @property
+    def owner_key(self) -> str: ...
+    @property
+    def read_owner_keys(self) -> tuple[str, ...]: ...
+    def private_chat_owner(self) -> str: ...
+    def group_scene_active(self) -> bool: ...
+    def group_read_owners(self) -> list[str]: ...
+    def group_write_owner_key(self) -> str: ...
+    def group_maintenance_owners(self) -> list[str]: ...
+    def group_resolution_owners(self) -> tuple[str, ...]: ...
+
+
+_SHORT_EVENT_IMPORTANCE = 0.5
+_SHORT_EVENT_TTL_DAYS = 14
+
+
+def insert_event_columns(conn: sqlite3.Connection, values: Mapping[str, Any]) -> int:
+    """Insert trusted storage columns inside the caller's write transaction."""
+    columns = ", ".join(values)
+    placeholders = ", ".join("?" for _ in values)
+    cursor = conn.execute(
+        f"INSERT INTO events ({columns}) VALUES ({placeholders})", tuple(values.values()),
+    )
+    assert cursor.lastrowid is not None
+    return int(cursor.lastrowid)
+
+
+def _insert_event_occurrence(
+    conn: sqlite3.Connection, event_id: int, raw: str, observed_at: str,
+    snapshot: str = "", snapshot_sha: str = "",
+) -> None:
+    conn.execute(
+        "INSERT INTO event_occurrences"
+        "(event_id,raw,observed_at,source_snapshot,source_snapshot_sha256) VALUES(?,?,?,?,?)",
+        (event_id, raw, observed_at, snapshot, snapshot_sha),
+    )
+
+
+def _preserve_first_event_occurrence(
+    conn: sqlite3.Connection, event_id: int, previous: sqlite3.Row,
+) -> None:
+    if not conn.execute("SELECT 1 FROM event_occurrences WHERE event_id=? LIMIT 1", (event_id,)).fetchone():
+        _insert_event_occurrence(
+            conn, event_id, previous["raw"], previous["created_at"],
+            previous["source_snapshot"], previous["source_snapshot_sha256"],
+        )
+
+
 class EventStore:
         """Event rows and occurrences on the shared SQLite facade with per-call authority."""
 
-        def __init__(
-            self, sqlite: SqliteFacade, *,
-            current_session_id: Callable[[], str],
-            current_agent_context: Callable[[], str],
-            current_home: Callable[[], str],
-            current_owner: Callable[[], str],
-            current_read_owners: Callable[[], tuple[str, ...]],
-            private_chat_owner: Callable[[], str],
-            is_system_turn: Callable[[str], bool],
-            group_scene_active: Callable[[], bool],
-            group_read_owners: Callable[[], list[str]],
-            group_write_owner_key: Callable[[], str],
-            group_maintenance_owners: Callable[[], list[str]],
-            group_resolution_owners: Callable[[], tuple[str, ...]],
-        ) -> None:
+        def __init__(self, sqlite: SqliteFacade, *, scope: EventScope) -> None:
             self._sqlite = sqlite
-            self._current_session_id = current_session_id
-            self._current_agent_context = current_agent_context
-            self._current_home = current_home
-            self._current_owner = current_owner
-            self._current_read_owners = current_read_owners
-            self._private_chat_owner = private_chat_owner
-            self._is_system_turn = is_system_turn
-            self._group_scene_active = group_scene_active
-            self._group_read_owners = group_read_owners
-            self._group_write_owner_key = group_write_owner_key
-            self._group_maintenance_owners = group_maintenance_owners
-            self._group_resolution_owners = group_resolution_owners
+            self._scope = scope
 
         def _cron_maintenance_authorized(self) -> bool:
             """True only for a trusted local/cron maintenance runtime in its own HOME."""
-            if self._current_agent_context() != "cron":
+            if self._scope.agent_context != "cron":
                 return False
             if in_public_interaction() or current_chat_scope().visibility != "local":
                 return False
-            configured_home = self._current_home()
+            configured_home = self._scope.hermes_home
             if configured_home:
                 try:
                     if Path(get_hermes_home()).resolve() != Path(configured_home).resolve():
                         return False
-                except Exception:
+                except (OSError, ValueError, RuntimeError, TypeError) as exc:
+                    logger.warning("sanae_mem: cron maintenance home check failed (%s)", type(exc).__name__)
                     return False
             return True
 
@@ -107,13 +141,13 @@ class EventStore:
 
             Never touches group rows; returns ``None`` when this turn holds no private authority.
             """
-            if self._group_scene_active() or in_public_interaction():
+            if self._scope.group_scene_active() or in_public_interaction():
                 return None
-            agent_context = self._current_agent_context()
-            owner_key = self._current_owner()
+            agent_context = self._scope.agent_context
+            owner_key = self._scope.owner_key
             if agent_context == "primary":
                 scope = current_chat_scope()
-                if scope.visibility == "private" and not self._private_chat_owner():
+                if scope.visibility == "private" and not self._scope.private_chat_owner():
                     return None
                 owners = [
                     key for key in self.read_owner_keys_for()
@@ -222,8 +256,8 @@ class EventStore:
             assert self._sqlite.is_open
             if not ids or str(via or "") not in CURVE_WAKE_VIAS:
                 return 0
-            if (self._current_agent_context() != "primary" or self._is_system_turn(session_id)
-                    or self._is_system_turn(self._current_session_id())):
+            if (self._scope.agent_context != "primary" or is_system_turn(session_id)
+                    or is_system_turn(self._scope.session_id)):
                 return 0
             if in_public_interaction():
                 return 0
@@ -235,7 +269,7 @@ class EventStore:
             placeholders = ",".join("?" for _ in unique)
             reinforced = 0
             with self._sqlite.transaction() as conn:
-                scope_clause, scope_params = self.read_scope_clause(self._current_owner())
+                scope_clause, scope_params = self.read_scope_clause(self._scope.owner_key)
                 rows = conn.execute(
                     f"SELECT id,tier,recall_count,half_life_days,last_active_at,updated_at,created_at,ttl_expire "
                     f"FROM events WHERE id IN ({placeholders}) AND blacklist=0 AND {scope_clause}",
@@ -291,10 +325,10 @@ class EventStore:
             without a grant (switched off, unknown domain) reads no row at all — not the private
             rows it could otherwise reach by an empty owner.
             """
-            granted = self._group_read_owners()
+            granted = self._scope.group_read_owners()
             owners = [str(owner) for owner in (granted or ()) if owner]
             if not owners:
-                return ("0", []) if self._group_scene_active() else (exclude_group_rows(column), [])
+                return ("0", []) if self._scope.group_scene_active() else (exclude_group_rows(column), [])
             placeholders = ",".join("?" for _ in owners)
             return (f"{column} IN ({placeholders})", owners)
 
@@ -306,16 +340,16 @@ class EventStore:
             turn with no grant writes nothing; a background maintenance pass may write only the
             groups the current config still enables.
             """
-            owner = self._group_write_owner_key()
+            owner = self._scope.group_write_owner_key()
             if owner:
                 return (f"{column}=?", [str(owner)])
-            if self._group_scene_active():
+            if self._scope.group_scene_active():
                 return ("0", [])
             return self.group_maintenance_clause(column)
 
         def group_maintenance_clause(self, column: str = "owner_key") -> tuple[str, list[str]]:
             """Background rows: a disabled group is neither updated nor deleted."""
-            owners = [str(owner) for owner in (self._group_maintenance_owners() or ()) if owner]
+            owners = [str(owner) for owner in (self._scope.group_maintenance_owners() or ()) if owner]
             if not owners:
                 return (exclude_group_rows(column), [])
             placeholders = ",".join("?" for _ in owners)
@@ -326,18 +360,18 @@ class EventStore:
 
             The union only widens the *reader*: every row keeps its own owner and source facts.
             """
-            owner = str(self._current_owner() if owner_key is None else owner_key or "")
+            owner = str(self._scope.owner_key if owner_key is None else owner_key or "")
             if not owner:
                 return []
-            if owner != str(self._current_owner() or ""):
+            if owner != str(self._scope.owner_key or ""):
                 return [owner]
-            history = (str(key) for key in self._current_read_owners())
+            history = (str(key) for key in self._scope.read_owner_keys)
             return sorted({owner, *(key for key in history if key)})
 
         def read_scope_clause(self, owner_key: Optional[str] = None) -> tuple[str, list[str]]:
             keys = self.read_owner_keys_for(owner_key)
-            allowed_group = [str(owner) for owner in (self._group_read_owners() or ()) if owner]
-            if self._group_scene_active():
+            allowed_group = [str(owner) for owner in (self._scope.group_read_owners() or ()) if owner]
+            if self._scope.group_scene_active():
                 # This turn is a managed group scene. Only this group's granted owners are
                 # readable: no explicit private owner, group owner or sibling widening applies.
                 if owner_key is None or not str(owner_key):
@@ -376,9 +410,9 @@ class EventStore:
             view the host wrote after semantic projection.
             """
             assert self._sqlite.is_open
-            if self._group_scene_active():
+            if self._scope.group_scene_active():
                 return []
-            owner = str(self._current_owner() if owner_key is None else owner_key)
+            owner = str(self._scope.owner_key if owner_key is None else owner_key)
             own_keys = self.read_owner_keys_for(owner) if owner else [owner]
             if not own_keys:
                 own_keys = [""]
@@ -405,7 +439,7 @@ class EventStore:
                 params.append(topic)
             return self._sqlite.fetchall(
                 "SELECT id, shared_view, created_at FROM events WHERE "
-                + " AND ".join(clauses) + " ORDER BY id DESC LIMIT 500", params
+                + " AND ".join(clauses) + " ORDER BY id DESC", params
             )
 
         def find_duplicate_candidates(
@@ -426,7 +460,7 @@ class EventStore:
             params: List[Any] = [session_id, cutoff, fingerprint, fingerprint, body]
             if not unscoped:
                 clauses.append("owner_key=?")
-                params.append(self._current_owner() if owner_key is None else owner_key)
+                params.append(self._scope.owner_key if owner_key is None else owner_key)
             # Duplicate detection reads only owners this turn was granted; a group row of another
             # group is never a merge candidate here.
             duplicate_group_clause, duplicate_group_params = self._group_scope_clause()
@@ -444,7 +478,7 @@ class EventStore:
                 "SELECT id, keywords, importance, expired_at, source_context FROM events WHERE "
                 + " AND ".join(clauses)
                 + " ORDER BY (original_fingerprint=? AND original_fingerprint<>'') DESC, "
-                "(expired_at IS NOT NULL) DESC, id DESC LIMIT 20",
+                "(expired_at IS NOT NULL) DESC, id DESC",
                 [*params, fingerprint],
             )
 
@@ -464,7 +498,7 @@ class EventStore:
             ]
             params: List[Any] = [now]
             if not unscoped:
-                owner = self._current_owner() if owner_key is None else owner_key
+                owner = self._scope.owner_key if owner_key is None else owner_key
                 if cross_owner_self:
                     clauses.append(
                         "(owner_key=? OR (json_valid(source_context) "
@@ -475,7 +509,7 @@ class EventStore:
             return self._sqlite.fetchall(
                 "SELECT id, public_excerpt, source_context, created_at FROM events WHERE "
                 + " AND ".join(clauses)
-                + " ORDER BY id DESC LIMIT 500",
+                + " ORDER BY id DESC",
                 params,
             )
 
@@ -485,7 +519,7 @@ class EventStore:
             """Read the owner's private inbox for a peer on a supported source route."""
             assert self._sqlite.is_open
             route = private_peer_route(platform)
-            owner = self._current_owner() if owner_key is None else owner_key
+            owner = self._scope.owner_key if owner_key is None else owner_key
             if route is None or not owner or not peer:
                 return []
 
@@ -507,8 +541,6 @@ class EventStore:
                         source = parse_source(row["source_context"])
                         if source is not None and route.matches_ref(source["ref"], owner_key=owner, peer=peer):
                             result.append(row)
-                            if len(result) == 500:
-                                break
                 return result
 
             return self._sqlite.read(_query)
@@ -591,7 +623,7 @@ class EventStore:
                 params.extend(scope_params)
             elif not unscoped:
                 clauses.append("owner_key=?")
-                params.append(self._current_owner() if owner_key is None else owner_key)
+                params.append(self._scope.owner_key if owner_key is None else owner_key)
             else:
                 # A whole-table window still only reaches groups the config still enables.
                 group_clause, group_params = self.group_maintenance_clause()
@@ -610,7 +642,7 @@ class EventStore:
                 clauses.append("created_at>=?")
                 params.append(created_after)
             return self._sqlite.fetchall(
-                "SELECT * FROM events WHERE " + " AND ".join(clauses) + " ORDER BY id DESC LIMIT 500", params
+                "SELECT * FROM events WHERE " + " AND ".join(clauses) + " ORDER BY id DESC", params
             )
 
         def query_events(
@@ -642,7 +674,7 @@ class EventStore:
                 params.extend(scope_params)
             elif not unscoped:
                 clauses.append("owner_key=?")
-                params.append(self._current_owner() if owner_key is None else owner_key)
+                params.append(self._scope.owner_key if owner_key is None else owner_key)
             else:
                 # A whole-table window still only reaches groups the config still enables.
                 group_clause, group_params = self.group_maintenance_clause()
@@ -661,7 +693,7 @@ class EventStore:
                 clauses.append("created_at>=?")
                 params.append(created_after)
             return self._sqlite.fetchall(
-                "SELECT * FROM events WHERE " + " AND ".join(clauses) + " ORDER BY id DESC LIMIT 500", params
+                "SELECT * FROM events WHERE " + " AND ".join(clauses) + " ORDER BY id DESC", params
             )
 
         def _commitment_continuation_owner(
@@ -681,7 +713,7 @@ class EventStore:
             """
             if isinstance(commitment_id, bool) or not isinstance(commitment_id, int):
                 return False
-            if not owner or owner not in self._group_resolution_owners():
+            if not owner or owner not in self._scope.group_resolution_owners():
                 return False
             row = self._sqlite.fetchone(
                 "SELECT owner_key, text, status FROM commitments WHERE id=?",
@@ -730,9 +762,9 @@ class EventStore:
             """
             assert self._sqlite.is_open
             owner = str(owner_key or "")
-            allowed_write = self._group_write_owner_key()
+            allowed_write = self._scope.group_write_owner_key()
             continuation = False
-            if self._group_scene_active():
+            if self._scope.group_scene_active():
                 # This turn *is* a managed group scene: only its one write owner may take a row.
                 # A switched-off group writes nothing, and an explicit private or other-group
                 # owner is not an authorization this turn ever gains. The one exception is the
@@ -753,36 +785,27 @@ class EventStore:
             with self._sqlite.transaction() as conn:
                 if conn.execute("SELECT 1 FROM forgotten WHERE fingerprint=?", (fingerprint,)).fetchone():
                     return None
-                cursor = conn.execute(
-                    """INSERT INTO events
-                       (ts, raw, summary, summary_source, keywords, importance, confidence, topic, ttl_expire,
-                        created_at, vec, session_id, a_conflict, affect, owner_key,
-                        source_snapshot, source_snapshot_sha256, source_context,
-                        experience_subject, fact_subject, involved_owner_keys, read_scope,
-                        last_active_at, half_life_days, curve_ttl, original_fingerprint)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    tuple(values[:2]) + (str(summary or ""), str(summary_source or ""))
-                    + tuple(values[2:]) + tuple(
-                        int((appraisal or {}).get(name, 0))
-                        for name in ("a_conflict", "affect")
-                    ) + (str(owner_key or ""), str(source_snapshot or ""),
-                         str(source_snapshot_sha256 or ""), str(source_context or ""),
-                         str(experience_subject or ""), str(fact_subject or ""),
-                         str(involved_owner_keys or ""), str(read_scope or ""),
-                         str(last_active_at or created_at), clamped_half_life,
-                         str(curve_ttl or ""), fingerprint),
-                )
-                assert cursor.lastrowid is not None
-                event_id = int(cursor.lastrowid)
+                ts, raw, keywords, importance, confidence, topic, ttl_expire, _, vec, session_id = values
+                event_id = insert_event_columns(conn, {
+                    "ts": ts, "raw": raw, "summary": str(summary or ""),
+                    "summary_source": str(summary_source or ""), "keywords": keywords,
+                    "importance": importance, "confidence": confidence, "topic": topic,
+                    "ttl_expire": ttl_expire, "created_at": values[7], "vec": vec, "session_id": session_id,
+                    "a_conflict": int((appraisal or {}).get("a_conflict", 0)),
+                    "affect": int((appraisal or {}).get("affect", 0)),
+                    "owner_key": str(owner_key or ""), "source_snapshot": str(source_snapshot or ""),
+                    "source_snapshot_sha256": str(source_snapshot_sha256 or ""),
+                    "source_context": str(source_context or ""), "experience_subject": str(experience_subject or ""),
+                    "fact_subject": str(fact_subject or ""), "involved_owner_keys": str(involved_owner_keys or ""),
+                    "read_scope": str(read_scope or ""), "last_active_at": str(last_active_at or created_at),
+                    "half_life_days": clamped_half_life, "curve_ttl": str(curve_ttl or ""),
+                    "original_fingerprint": fingerprint,
+                })
                 if continuation:
-                    # The completion record keeps its first utterance from this same authorized
-                    # insert. Later appends still go through the ordinary write-owner gate.
-                    conn.execute(
-                        "INSERT INTO event_occurrences"
-                        "(event_id,raw,observed_at,source_snapshot,source_snapshot_sha256)"
-                        " VALUES(?,?,?,?,?)",
-                        (event_id, str(values[1] or ""), created_at,
-                         str(source_snapshot or ""), str(source_snapshot_sha256 or "")))
+                    _insert_event_occurrence(
+                        conn, event_id, str(raw or ""), created_at,
+                        str(source_snapshot or ""), str(source_snapshot_sha256 or ""),
+                    )
             return event_id
 
         def event_ids_existing(self, ids: List[int],
@@ -801,8 +824,8 @@ class EventStore:
                 sql += " AND " + clause
                 params.extend(scope_params)
             elif owner_key is not None:
-                granted = [str(item) for item in (self._group_read_owners() or ())]
-                if self._group_scene_active() and str(owner_key) not in granted:
+                granted = [str(item) for item in (self._scope.group_read_owners() or ())]
+                if self._scope.group_scene_active() and str(owner_key) not in granted:
                     # In a managed group scene an explicit owner is not a read grant at all.
                     return []
                 if is_group_owner(owner_key) and str(owner_key) not in granted:
@@ -823,34 +846,6 @@ class EventStore:
             rows = self._sqlite.fetchall(sql, params)
             return [int(row["id"]) for row in rows]
 
-        def get_event_row_by_id(self, event_id: int) -> Optional[sqlite3.Row]:
-            """按真实事件 id 纯读取一行（受控迁移的目标精确回读）。
-
-            与 ``reinforce_event`` 不同，它**不改 importance、不写 updated_at、不标记 asked**，
-            只回 ``raw``/``topic`` 等原值；行不存在返回 ``None``。宿主用它验证「目标确实按 id
-            写进去了」，不接受工具返回里的 ``stored: true`` 当证据。
-            绑定 owner 时，别人的行 fail-closed（不先取原文再遮罩）；无 owner 的维护上下文保持原行为。
-            """
-            assert self._sqlite.is_open
-            if isinstance(event_id, bool) or not isinstance(event_id, int):
-                return None
-            sql = ("SELECT id, raw, topic, importance, ts, source_context, "
-                   "experience_subject, fact_subject FROM events WHERE id=?")
-            params: List[Any] = [int(event_id)]
-            if str(self._current_owner() or ""):
-                clause, scope_params = self.read_scope_clause(self._current_owner())
-                sql += " AND " + clause
-                params.extend(scope_params)
-            else:
-                # An owner-less context reads a group row only through this turn's own grant.
-                clause, scope_params = self._group_scope_clause()
-                sql += " AND " + clause
-                params.extend(scope_params)
-            try:
-                return self._sqlite.fetchone(sql, params)
-            except Exception:
-                return None
-
         def record_event_occurrence(self, event_id: int, raw: str, observed_at: str,
                                     source_snapshot: str = "",
                                     source_snapshot_sha256: str = "",
@@ -867,22 +862,12 @@ class EventStore:
                     (int(event_id), *writable_params)).fetchone()
                 if previous is None:
                     return False
-                if (preserve_previous
-                        and not conn.execute(
-                            "SELECT 1 FROM event_occurrences WHERE event_id=? LIMIT 1",
-                            (int(event_id),)).fetchone()):
-                    conn.execute(
-                        "INSERT INTO event_occurrences"
-                        "(event_id,raw,observed_at,source_snapshot,source_snapshot_sha256)"
-                        " VALUES(?,?,?,?,?)",
-                        (int(event_id), previous["raw"], previous["created_at"],
-                         previous["source_snapshot"], previous["source_snapshot_sha256"]))
-                conn.execute(
-                    "INSERT INTO event_occurrences"
-                    "(event_id,raw,observed_at,source_snapshot,source_snapshot_sha256)"
-                    " VALUES(?,?,?,?,?)",
-                    (int(event_id), str(raw), str(observed_at),
-                     str(source_snapshot or ""), str(source_snapshot_sha256 or "")))
+                if preserve_previous:
+                    _preserve_first_event_occurrence(conn, int(event_id), previous)
+                _insert_event_occurrence(
+                    conn, int(event_id), raw, observed_at,
+                    str(source_snapshot or ""), str(source_snapshot_sha256 or ""),
+                )
             return True
 
         def query_event_occurrences(self, event_ids: List[int]) -> dict:
@@ -915,8 +900,8 @@ class EventStore:
             sql = ("SELECT raw, created_at, source_snapshot, source_snapshot_sha256, owner_key, "
                    "source_context FROM events WHERE id=? AND blacklist=0")
             params: List[Any] = [int(event_id)]
-            if str(self._current_owner() or ""):
-                clause, scope_params = self.read_scope_clause(self._current_owner())
+            if str(self._scope.owner_key or ""):
+                clause, scope_params = self.read_scope_clause(self._scope.owner_key)
                 sql += " AND " + clause
                 params.extend(scope_params)
             else:
@@ -1013,3 +998,91 @@ class EventStore:
                     (ttl_expire, ttl_expire, now, event_id, *visible_params),
                 )
             return max(0, int(cursor.rowcount))
+
+
+logger = logging.getLogger(__name__)
+
+
+class EventReviewStore:
+
+        def __init__(self, sqlite: SqliteFacade) -> None:
+            self._sqlite = sqlite
+
+        def put_event_review(self, event_id: int, *, target: str, duty: str, content_sha256: str,
+                             event_sha256: str, event_version: str = "",
+                             baseline_sha256: str = "", source_kind: str = "unknown",
+                             significance: str = "", reviewed_text: str = "", now: str = "",
+                             evidence_group: str = "") -> str:
+            """保全后端生成的语义审核记录，返回**不透明记录 id**。
+
+            记录 id 只是回读键；重放时按落库正文 hash、目标、证据组（事件全文／版本／来源快照
+            hash）与常驻 baseline 逐项核对，不再重算拼接摘要。"""
+            assert self._sqlite.is_open
+            significance = str(significance or "")[:200]
+            review_sha = uuid.uuid4().hex
+            with self._sqlite.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO event_reviews
+                       (event_id, review_sha256, target, duty, content_sha256, event_sha256,
+                        event_version, baseline_sha256, source_kind, significance, reviewed_text,
+                        evidence_group, reviewed_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (int(event_id), review_sha, str(target), str(duty), str(content_sha256),
+                     str(event_sha256), str(event_version or ""), str(baseline_sha256 or ""),
+                     str(source_kind or "unknown"), significance,
+                     str(reviewed_text or ""),
+                     str(evidence_group or ""),
+                     now or datetime.now().astimezone().isoformat(timespec="seconds")),
+                )
+            return review_sha
+
+        def get_event_review(self, event_id: int, review_sha256: str = "") -> Optional[sqlite3.Row]:
+            """按（事件 id，可选记录 id）**纯读回**审核记录；取不到返回 None。
+
+            · 给了 `review_sha256` ⇒ 只认那一条（调用方声明的审核结论必须可回读）；
+            · 没给 ⇒ 回该事件**最近一次**审核记录。
+            """
+            assert self._sqlite.is_open
+            if isinstance(event_id, bool) or not isinstance(event_id, int):
+                return None
+            try:
+                if review_sha256:
+                    return self._sqlite.fetchone(
+                        "SELECT * FROM event_reviews WHERE event_id=? AND review_sha256=?",
+                        (int(event_id), str(review_sha256)),
+                    )
+                return self._sqlite.fetchone(
+                    "SELECT * FROM event_reviews WHERE event_id=? "
+                    "ORDER BY reviewed_at DESC, rowid DESC LIMIT 1",
+                    (int(event_id),),
+                )
+            except sqlite3.Error as exc:
+                logger.warning("sanae_mem: get_event_review failed (%s)", type(exc).__name__)
+                return None
+
+        def find_event_review(self, content_sha256: str, target: str) -> Optional[sqlite3.Row]:
+            """按（候选正文 hash，目标档）**纯读回**后端审核记录；取不到返回 None。
+
+            为什么需要它：宿主真实入口（`agent/inline_tool_executors.py::_memory`）把实际
+            `UserEvidence`／`PluginEventTarget` 传进 memory 工具，但**不透传 classification**；
+            重放一条来源已确认的提案时，只能按**确切候选正文＋目标档**回读后端是否真的保全过
+            这条候选的语义审核记录。这里只读、不生成、不新增调用；查到也**不等于**授权——
+            调用方还要逐项核验事件全文／版本／常驻 baseline（见宿主 `_long_term_evidence_guard`）。
+
+            同一（正文，目标）有多条时取**最近一次**审核；旧基线的那条会在常驻 baseline 核验里
+            被挡下并要求重新审核。
+            """
+            assert self._sqlite.is_open
+            body = str(content_sha256 or "").strip()
+            tgt = str(target or "").strip()
+            if not body or not tgt:
+                return None
+            try:
+                return self._sqlite.fetchone(
+                    "SELECT * FROM event_reviews WHERE content_sha256=? AND target=? "
+                    "ORDER BY reviewed_at DESC, rowid DESC LIMIT 1",
+                    (body, tgt),
+                )
+            except sqlite3.Error as exc:
+                logger.warning("sanae_mem: find_event_review failed (%s)", type(exc).__name__)
+                return None

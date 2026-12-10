@@ -5,26 +5,24 @@ import logging
 import os
 import re
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import sqlite3
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple
 
 from ..infra import auxiliary
-from .account_binding import maintainer_anchor
 from ..storage.candidates import parse_skill_mutation_result
 from ..infra.defaults import DEFAULT_PARTNER_ROLE, DEFAULT_PERSONA_NAME
-from .source_context import daily_profile_key
-from ..infra.host_bridge import is_test_isolated_turn
-from ..infra.host_bridge import current_cron_binding, has_effective_cognitive_prompt_policy, resolve_task_cwd
-from .llm_guard import (
-    ResidentRouteConfig, ResidentRouteOutcome, extract_resident_write_texts, route_resident_memory_write,
+from ..infra.chat_scope import ChatScope, scope_from_source_facts
+from ..infra.host_bridge import (
+    HostConfigParseError, current_cron_binding, get_hermes_home, get_process_hermes_home,
+    get_subprocess_home, has_effective_cognitive_prompt_policy, is_test_isolated_turn,
+    load_host_config, load_plugin_config, resolve_task_cwd,
 )
-from .resident_store import ENTRY_DELIMITER, ResidentStore
+from .resident_store import ResidentStore
 from .source_context import PRIVATE_CHAT_TYPES, current_chat_scope, resolve_chat_identity
 from ..infra.status_store import write_component_status
-from ..infra.textutil import _load_plugin_config, hermes_home as _resolve_hermes_home
-from ..storage.sqlite_facade import connect_readonly
 
 logger = logging.getLogger(__name__)
 
@@ -33,13 +31,21 @@ try:
 except ImportError:
     _host_contracts = None
 
-_MutationGateBase = _host_contracts.MemoryMutationGate if _host_contracts is not None else object
+if TYPE_CHECKING:
+    from hermes_host_contracts import MemoryMutationGate as _MutationGateBase
+else:
+    _MutationGateBase = _host_contracts.MemoryMutationGate if _host_contracts is not None else object
+
+_SKILL_COMPLETION_ERRORS: tuple[type[Exception], ...] = (OSError, RuntimeError, HostConfigParseError)
+try:
+    from openai import OpenAIError
+except ModuleNotFoundError as exc:
+    if exc.name != "openai":
+        raise
+else:
+    _SKILL_COMPLETION_ERRORS += (OpenAIError,)
 
 
-USER_REVIEW_REDIRECT_MESSAGE = (
-    "USER.md 不直接改写；请附 1～3 条已保存的私聊原话 evidence_ids "
-    "调用 sanae_mem_review(mode=\"grounded_user\")，核实通过后直接生效。"
-)
 PROTECTED_SKILL_BLOCK_MESSAGE = (
     "涉及性格设定、心境回应、相处分寸或记忆规则的内容不写入技能目录；"
     "技能库只保留客观工具与操作手艺。当下的感受请记入 sanae_inner_state，"
@@ -59,6 +65,12 @@ _SKILL_MUTATION_REVIEW_SYSTEM = (
 _SKILL_REVIEW_UNAVAILABLE_MESSAGE = "技能内容安全复核暂不可用，本次写入已中止；请稍后重试。"
 
 
+@dataclass(frozen=True)
+class StagingWriteResult:
+    accepted: bool
+    message: str
+
+
 class ResidentWriteRouter(Protocol):
     def __call__(
         self,
@@ -69,18 +81,21 @@ class ResidentWriteRouter(Protocol):
         old_text: Any = None,
         operations: Any = None,
         envelope: Any = None,
-    ) -> Optional[ResidentRouteOutcome]: ...
-
-
-def _is_user_target(target: Any) -> bool:
-    normalized = str(target or "").strip().lower().replace("\\", "/").rstrip("/")
-    return normalized in {"user", "user.md"} or normalized.endswith("/user.md")
+    ) -> StagingWriteResult: ...
 
 
 def _mutation_verdict(**fields):
     if _host_contracts is not None:
         return _host_contracts.MutationGateVerdict(**fields)
     return fields
+
+
+def skill_review_unavailable(error: str):
+    return _mutation_verdict(
+        allow=False, blocked=True, require_approval=False,
+        summary=f"Skill mutation review: {error}",
+        message=_SKILL_REVIEW_UNAVAILABLE_MESSAGE,
+    )
 
 
 class ViveMindMemoryMutationGate(_MutationGateBase):
@@ -102,7 +117,7 @@ class ViveMindMemoryMutationGate(_MutationGateBase):
         if self._on_review_status is not None:
             try:
                 self._on_review_status(ok=ok, stage="review", error=error)
-            except Exception as exc:
+            except (OSError, HostConfigParseError) as exc:
                 logger.warning("sanae_mem: skill review status not written (%s)", type(exc).__name__)
         if error:
             logger.warning("sanae_mem: skill mutation review unavailable (%s)", error)
@@ -111,114 +126,24 @@ class ViveMindMemoryMutationGate(_MutationGateBase):
         self, *, action: str, target: str, content=None, old_text=None,
         operations=None, envelope=None,
     ):
-        if _is_user_target(target):
-            return _mutation_verdict(
-                allow=False,
-                blocked=True,
-                require_approval=False,
-                message=USER_REVIEW_REDIRECT_MESSAGE,
-            )
-        for op in operations or ():
-            if isinstance(op, Mapping) and _is_user_target(op.get("target")):
-                return _mutation_verdict(
-                    allow=False,
-                    blocked=True,
-                    require_approval=False,
-                    message=USER_REVIEW_REDIRECT_MESSAGE,
-                )
-        texts = extract_resident_write_texts(
-            action=action, target=target, content=content, operations=operations, old_text=old_text,
-        )
-        if not texts:
+        if target not in ("user", "memory"):
             return None
-        if self._resident_write_router is not None:
-            delegated = self._resident_write_router(
-                action=action,
-                target=target,
-                content=content,
-                old_text=old_text,
-                operations=operations,
-                envelope=envelope,
-            )
-            if delegated is not None:
-                if delegated.routed:
-                    return _mutation_verdict(
-                        allow=False,
-                        blocked=True,
-                        require_approval=False,
-                        summary=f"Routed resident memory write ({delegated.route})",
-                        message=delegated.message,
-                    )
-                return None
-
-        session_id = str(envelope.session_id or "") if envelope is not None else ""
-        turn_id = str(envelope.turn_id or "") if envelope is not None else ""
-        platform = str(envelope.platform or "") if envelope is not None else ""
-        is_cron = bool(envelope.is_cron) if envelope is not None else False
-        logger.warning(
-            "sanae_mem: resident memory gate using locked open_database fallback (session_id=%s)",
-            session_id or "<empty>",
+        try:
+            accepted = _mutation_verdict(handled=True, message="已记入待整理缓冲区。")
+        except TypeError:
+            # Older host contracts have no policy receipt. Refuse a native write
+            # until the host can acknowledge a legitimate staged note.
+            logger.warning("sanae_mem: installed memory tool does not support handled mutation receipts")
+            return _mutation_verdict(allow=False, blocked=True, message="暂存服务需要新版宿主工具。")
+        if self._resident_write_router is None:
+            return _mutation_verdict(allow=False, blocked=True, message="暂存服务当前不可用。")
+        result = self._resident_write_router(
+            action=action, target=target, content=content, old_text=old_text,
+            operations=operations, envelope=envelope,
         )
-        llm = self._llm_getter() if self._llm_getter is not None else None
-        hermes_home = Path(_resolve_hermes_home()).resolve()
-        cfg = _load_plugin_config()
-        configured_dir = cfg.get("data_dir")
-        data_dir = (
-            Path(str(configured_dir)).expanduser().resolve()
-            if configured_dir
-            else (hermes_home / "sanae-mem")
+        return accepted if result.accepted else _mutation_verdict(
+            allow=False, blocked=True, message=result.message,
         )
-        scope = current_chat_scope()
-        db_path = data_dir / "sanae.db"
-        if db_path.is_file():
-            with closing(connect_readonly(db_path, timeout=5)) as conn:
-                identity = resolve_chat_identity(scope, cfg, connection=conn)
-        else:
-            identity = resolve_chat_identity(scope, cfg)
-        if is_cron:
-            anchor = maintainer_anchor(cfg)
-            internal = bool(
-                self._cron_free_think_authorizer is not None
-                and self._cron_free_think_authorizer(session_id)
-                and anchor
-            )
-            skip_inner_write = not internal
-            owner_key = anchor if internal else ""
-        else:
-            internal = False
-            skip_inner_write = False
-            owner_key = identity.private_owner_key or (
-                maintainer_anchor(cfg) if scope.visibility == "local" else ""
-            )
-        route_cfg = ResidentRouteConfig(
-            data_dir=data_dir,
-            profile_key=daily_profile_key(hermes_home),
-            owner_key=owner_key,
-            session_id=session_id,
-            turn_id=turn_id,
-            platform=platform,
-            context="cron" if is_cron else "primary",
-            internal=internal,
-            skip_inner_write=skip_inner_write,
-            persona_name=str(cfg.get("persona_name") or "").strip() or DEFAULT_PERSONA_NAME,
-            partner_name=str(cfg.get("partner_name") or "").strip(),
-            partner_role=str(cfg.get("partner_role") or "").strip() or DEFAULT_PARTNER_ROLE,
-            partner_pronoun="她" if str(cfg.get("partner_pronoun") or "他").strip() == "她" else "他",
-        )
-        outcome = route_resident_memory_write(
-            llm=llm,
-            texts=texts,
-            config=route_cfg,
-        )
-        if outcome.routed:
-            return _mutation_verdict(
-                allow=False,
-                blocked=True,
-                require_approval=False,
-                summary=f"Routed resident memory write ({outcome.route})",
-                message=outcome.message,
-            )
-        return None
 
     def evaluate_skill_mutation(
         self, *, action: str, name: str = "", args=None, operations=None, envelope=None,
@@ -253,48 +178,40 @@ class ViveMindMemoryMutationGate(_MutationGateBase):
         for operation_action, skill_name, content in reviews:
             try:
                 llm = self._llm_getter() if self._llm_getter is not None else None
-                if llm is None:
-                    self._review_status(ok=False, error="auxiliary_unavailable")
-                    return _mutation_verdict(
-                        allow=False, blocked=True, require_approval=False,
-                        summary="Skill mutation review: auxiliary_unavailable",
-                        message=_SKILL_REVIEW_UNAVAILABLE_MESSAGE,
-                    )
-                result = llm.complete(
+                result = None if llm is None else llm.complete(
                     [{"role": "system", "content": _SKILL_MUTATION_REVIEW_SYSTEM},
                      {"role": "user", "content": json.dumps(
                          {"action": operation_action, "name": skill_name, "text": content},
                          ensure_ascii=False,
                      )}],
-                    task=auxiliary.TASK, temperature=0.0, max_tokens=240,
-                    timeout=30, purpose="skill_mutation_review",
+                    task=auxiliary.TASK, temperature=0.0,
+                    max_tokens=auxiliary.EXTRACT_MIN_TOKENS, timeout=auxiliary.EXTRACT_MIN_TIMEOUT,
+                    purpose="skill_mutation_review",
                 )
-                parsed = parse_skill_mutation_result(getattr(result, "text", ""))
-                error = "invalid_result" if parsed is None else ""
-            except Exception as exc:
-                # Keep bare imports independent of the host's private exception module.
+            except _SKILL_COMPLETION_ERRORS as exc:
                 parsed = None
-                error = (
-                    "auxiliary_unavailable"
-                    if type(exc).__name__ == "AuxiliaryClientUnavailable"
-                    else type(exc).__name__
-                )
+                error = type(exc).__name__
+                if error == "AuxiliaryClientUnavailable":
+                    error = "auxiliary_unavailable"
+            else:
+                parsed = parse_skill_mutation_result(result.text) if result is not None else None
+                error = "" if parsed is not None else ("auxiliary_unavailable" if llm is None else "invalid_result")
             self._review_status(ok=parsed is not None, error=error)
-            if parsed is None or not parsed["allow"]:
+            if parsed is None:
+                return skill_review_unavailable(error)
+            if not parsed["allow"]:
                 return _mutation_verdict(
                     allow=False, blocked=True, require_approval=False,
-                    summary=f"Skill mutation review: {error or parsed['domain']}",
-                    message=(_SKILL_REVIEW_UNAVAILABLE_MESSAGE if parsed is None
-                             else PROTECTED_SKILL_BLOCK_MESSAGE),
+                    summary=f"Skill mutation review: {parsed['domain']}",
+                    message=PROTECTED_SKILL_BLOCK_MESSAGE,
                 )
         return None
 
-_BLOCK_MESSAGE = "这条先别写：内存余量不够，先把同类旧条目合并或删一条再写。"
 _CAPACITY_CHECK_ERROR_MESSAGE = "这条先别写：常驻记忆容量校验异常，本次写入已拦截；请稍后重试。"
 
 
 def _guard_log_path() -> Path:
-    return Path(_resolve_hermes_home()) / "sanae-mem" / "guard.log"
+    return get_hermes_home() / "sanae-mem" / "guard.log"
 
 
 def log_guard_block(reason: str, target: str, **numbers: Any) -> None:
@@ -307,77 +224,8 @@ def log_guard_block(reason: str, target: str, **numbers: Any) -> None:
             datetime.now().astimezone().isoformat(timespec="seconds"), reason, target, detail)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(line)
-    except Exception:
-        pass
-
-
-def _apply_operation(entries: List[str], operation: Dict[str, Any]) -> bool:
-    action = operation.get("action")
-    content = operation.get("content")
-    if content is None:
-        content = operation.get("new_text")
-    old_text = operation.get("old_text")
-
-    if action == "add" and isinstance(content, str) and content.strip():
-        value = content.strip()
-        if value not in entries:
-            entries.append(value)
-        return True
-    if action == "merge":
-        text = operation.get("text")
-        if text is None:
-            text = content
-        if not isinstance(text, str) or not text.strip():
-            return False
-        index = operation.get("index")
-        find = operation.get("find") or old_text or ""
-        if isinstance(index, int) and not isinstance(index, bool):
-            if not (1 <= index <= len(entries)):
-                return False
-            entries[index - 1] = text.strip()
-            return True
-        if isinstance(find, str) and find.strip():
-            matches = [i for i, e in enumerate(entries) if find.strip() in e]
-            if len(matches) != 1:
-                return False
-            entries[matches[0]] = text.strip()
-            return True
-        return False
-    if action not in {"replace", "remove"} or not isinstance(old_text, str) or not old_text.strip():
-        return False
-
-    matches = [index for index, entry in enumerate(entries) if old_text.strip() in entry]
-    if len(matches) != 1:
-        return False
-    index = matches[0]
-    if action == "remove":
-        del entries[index]
-        return True
-    if not isinstance(content, str) or not content.strip():
-        return False
-    entries[index] = content.strip()
-    return True
-
-
-def _projected_chars(args: Dict[str, Any], store: ResidentStore) -> Optional[tuple[int, int]]:
-    target = args.get("target", "memory")
-    if target not in {"memory", "user"}:
-        return None
-    entries = list(store.entries(target))
-
-    operations = args.get("operations")
-    if operations is not None:
-        if not isinstance(operations, list) or not operations:
-            return None
-        for operation in operations:
-            if not isinstance(operation, dict) or not _apply_operation(entries, operation):
-                return None
-    else:
-        if not _apply_operation(entries, args):
-            return None
-
-    projected = len(ENTRY_DELIMITER.join(entries))
-    return projected, int(store.char_limit(target) * 0.975)
+    except (OSError, ValueError) as exc:
+        logger.warning("sanae_mem: memory guard log unavailable (%s)", type(exc).__name__)
 
 
 _MEM_ENTRY_SOFT_CAP = 200
@@ -403,7 +251,8 @@ def _entry_policy_reminders(content: str, target: str, skip: str = "") -> List[s
         notes.append(_LONG_REMIND)
     try:
         entries = list(ResidentStore(_builtin_memory_dir()).entries(target))
-    except Exception:
+    except (OSError, ValueError) as exc:
+        logger.warning("sanae_mem: duplicate reminder unavailable (%s)", type(exc).__name__)
         return notes
     mine = _tri_shingles(c)
     if not mine:
@@ -426,37 +275,32 @@ def _entry_policy_reminders(content: str, target: str, skip: str = "") -> List[s
 
 
 def remind_memory_result(tool_name: str = "", args: Any = None, result: Any = None, **_: Any) -> Optional[str]:
-    """写入成功后，对超长或近重复内容追加粒度提醒，不撤销写入。
-
-    字符串返回值替换原工具结果，None 保持原结果；异常返回 None。"""
+    """在成功的 memory 工具结果上追加粒度提醒。"""
     if tool_name != "memory" or not isinstance(args, dict) or not isinstance(result, str):
         return None
     try:
         payload = json.loads(result)
-        if not isinstance(payload, dict) or not payload.get("success"):
-            return None
-        target = str(args.get("target", "memory"))
-        if target not in {"memory", "user"}:
-            return None
-        bodies: List[Tuple[str, str]] = []
-        ops = args.get("operations")
-        if isinstance(ops, list) and ops:
-            for op in ops:
-                if isinstance(op, dict) and str(op.get("action")) in ("add", "replace"):
-                    bodies.append((str(op.get("content") or op.get("new_text") or ""),
-                                   str(op.get("old_text") or "")))
-        elif str(args.get("action")) in ("add", "replace"):
-            bodies.append((str(args.get("content") or args.get("new_text") or ""),
-                           str(args.get("old_text") or "")))
-        notes: List[str] = []
-        for body, old_text in bodies:
-            notes.extend(_entry_policy_reminders(body, target, skip=old_text.strip()))
-        if not notes:
-            return None
-        payload["reminder"] = "；".join(notes)
-        return json.dumps(payload, ensure_ascii=False)
-    except Exception:
+    except (json.JSONDecodeError, RecursionError) as exc:
+        logger.warning("sanae_mem: memory result reminder skipped (%s)", type(exc).__name__)
         return None
+    if not isinstance(payload, dict):
+        logger.warning("sanae_mem: memory result reminder skipped (invalid_result)")
+        return None
+    if not payload.get("success"):
+        return None
+    target = str(args.get("target", "memory"))
+    if target not in {"memory", "user"}:
+        return None
+    operations = args.get("operations") or [args]
+    notes: List[str] = []
+    for op in operations:
+        if isinstance(op, dict) and op.get("action") in ("add", "replace"):
+            body = str(op.get("content") or op.get("new_text") or "")
+            notes.extend(_entry_policy_reminders(body, target, skip=str(op.get("old_text") or "").strip()))
+    if not notes:
+        return None
+    payload["reminder"] = "；".join(notes)
+    return json.dumps(payload, ensure_ascii=False)
 
 
 FILE_WRITE_TOOLS = frozenset({"write_file", "patch"})
@@ -479,119 +323,77 @@ MIXED_SESSION_SEARCH_BLOCK_MESSAGE = "原生会话搜索无法按私聊对象隔
 LOCAL_REFERENCE_BLOCK_MESSAGE = "这个会话不能引用本地文件，请直接上传可公开的附件。"
 
 
-def _scope_for(source: Any):
-    from .source_context import scope_from_source_facts
-    return source if hasattr(source, "visibility") else scope_from_source_facts(source)
-
-
-def _is_maintainer(source: Any) -> bool:
-    """The private maintainer surface comes from the one identity resolver, not a fixed ID match."""
-    from .source_context import resolve_chat_identity
+def _private_identity(scope: ChatScope):
     try:
-        scope = _scope_for(source)
-        if scope.visibility != "private":
-            return False
-        return resolve_chat_identity(scope, _load_plugin_config()).maintainer
-    except Exception:
-        return False
-
-
-def _host_file_operator(source: Any) -> bool:
-    """Host profile files belong to the operator's fixed account, never to a new memory binding."""
-    from .source_context import resolve_chat_identity
-    try:
-        scope = _scope_for(source)
-        if scope.visibility != "private":
-            return False
-        return resolve_chat_identity(scope, _load_plugin_config()).host_operator
-    except Exception:
-        return False
-
-
-def _can_access_profile_files(scope) -> bool:
-    """Host files: an already-local turn, or the configured fixed account in a private chat."""
-    return scope.visibility == "local" or _host_file_operator(scope)
-
-
-def _can_read_builtin_memory(scope) -> bool:
-    """Resident memory: the memory layer's maintainer, not the host file entry."""
-    return scope.visibility == "local" or _is_maintainer(scope)
-
-
-def _real_path(value: Any) -> Optional[Path]:
-    try:
-        text = str(value or "").strip()
-        if not text:
-            return None
-        if text.startswith("~"):
-            text = os.path.expanduser(text)
-        return Path(os.path.realpath(text))
-    except Exception:
+        return resolve_chat_identity(scope, load_plugin_config())
+    except (OSError, HostConfigParseError, sqlite3.Error) as exc:
+        logger.warning("sanae_mem: private memory identity unavailable (%s)", type(exc).__name__)
         return None
 
 
-def _controlled_roots() -> List[Path]:
-    found: List[Path] = []
+def _can_access_profile_files(scope: ChatScope) -> bool:
+    if scope.visibility != "private":
+        return scope.visibility == "local"
+    identity = _private_identity(scope)
+    return identity is not None and identity.host_operator
+
+
+def _can_read_builtin_memory(scope: ChatScope) -> bool:
+    if scope.visibility != "private":
+        return scope.visibility == "local"
+    identity = _private_identity(scope)
+    return identity is not None and identity.maintainer
+
+
+def _real_path(path: Path) -> Path:
+    # Security-patch releases of supported Python versions expose ALLOW_MISSING.
+    # Older runtimes still surface non-missing errors from strict resolution.
+    allow_missing = getattr(os.path, "ALLOW_MISSING", True)
     try:
-        found.append(Path(_resolve_hermes_home()).resolve())
-    except Exception:
-        pass
-    try:
-        override = (os.environ.get("HERMES_HOME_OVERRIDE") or "").strip()
-        if override:
-            candidate = Path(override).expanduser().resolve()
-            if candidate not in found:
-                found.append(candidate)
-    except Exception:
-        pass
-    return found
+        return Path(os.path.realpath(path, strict=allow_missing))
+    except FileNotFoundError:
+        return Path(os.path.realpath(path))
+
+
+def _tool_path(value: str, task_id: str) -> Path:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError("invalid_file_path")
+    path = get_subprocess_home() / value[2:] if value == "~" or value.startswith("~/") else Path(value).expanduser()
+    if path.is_absolute():
+        return path
+    base = next(path for path in resolve_task_cwd(task_id or "default") if path.is_absolute())
+    return base / path
+
+
+def _configured_homes() -> set[Path]:
+    homes = {get_hermes_home(), get_process_hermes_home()}
+    override = os.environ.get("HERMES_HOME_OVERRIDE", "").strip()
+    if override:
+        homes.add(Path(override).expanduser())
+    return homes
 
 
 def _profile_file_roots() -> set[Path]:
-    from ..infra.host_bridge import get_hermes_home, get_process_hermes_home
-
-    homes = {str(get_hermes_home()), str(get_process_hermes_home()), os.environ.get("HERMES_HOME_OVERRIDE", "")}
     roots = set()
-    for home in filter(None, homes):
-        path = Path(home).expanduser()
-        roots.update((Path(os.path.abspath(path)), Path(os.path.realpath(path))))
+    for path in _configured_homes():
+        roots.update((Path(os.path.abspath(path)), _real_path(path)))
         # Also protect the real targets when the profile stores these outside its home.
-        roots.update(Path(os.path.realpath(path / name))
-                     for name in ("memories", "sessions", "sanae-mem", "state.db"))
+        roots.update(_real_path(path / name) for name in ("memories", "sessions", "sanae-mem", "state.db"))
     return roots
 
 
-def _private_file_access(value: Any, task_id: str, *, search: bool) -> bool:
-    if not isinstance(value, str) or not value:
-        return False
-    try:
-        from ..infra.host_bridge import get_subprocess_home
-
-        home = get_subprocess_home() if value == "~" or value.startswith("~/") else None
-        path = Path(home) / value[2:] if home else Path(value).expanduser()
-        if not path.is_absolute():
-            # Match the host file tools' relative path anchor for a local workspace.
-            bases = resolve_task_cwd(task_id or "default")
-            path = next((base for base in bases if base.is_absolute()), Path.cwd()) / path
-        targets = (Path(os.path.abspath(path)), Path(os.path.realpath(path)))
-        return any(target.is_relative_to(root) or (search and root.is_relative_to(target))
-                   for target in targets for root in _profile_file_roots())
-    except (OSError, RuntimeError, ValueError):
-        return True
+def _private_file_access(value: str, task_id: str, *, search: bool) -> bool:
+    path = _tool_path(value, task_id)
+    targets = (Path(os.path.abspath(path)), _real_path(path))
+    return any(target.is_relative_to(root) or (search and root.is_relative_to(target))
+               for target in targets for root in _profile_file_roots())
 
 
-def _controlled_memory_target(value: Any) -> Optional[str]:
-    resolved = _real_path(value)
-    if resolved is None:
-        return "unknown"
-    for root in _controlled_roots():
-        for relative, logical in CONTROLLED_MEMORY_FILES:
-            candidate = _real_path(os.path.join(str(root), relative))
-            if candidate is None:
-                continue
-            if os.path.normcase(str(resolved)) == os.path.normcase(str(candidate)):
-                return logical
-    return None
+def _controlled_memory_target(value: str, task_id: str) -> bool:
+    path = _tool_path(value, task_id)
+    resolved = _real_path(path)
+    return any(resolved == _real_path(root / relative)
+               for root in _configured_homes() for relative, _ in CONTROLLED_MEMORY_FILES)
 
 
 def builtin_memory_flags() -> Tuple[bool, bool]:
@@ -601,50 +403,29 @@ def builtin_memory_flags() -> Tuple[bool, bool]:
     memory store. Only the two booleans cross this hook boundary; config contents are not
     logged or returned.
     """
-    try:
-        from ..infra.host_bridge import load_host_config
-
-        memory_config = (load_host_config() or {}).get("memory") or {}
-        if not isinstance(memory_config, dict):
-            return True, True
-        return (
-            _config_truth(memory_config.get("memory_enabled"), default=True),
-            _config_truth(memory_config.get("user_profile_enabled"), default=True),
-        )
-    except Exception as exc:
-        # The host helper defaults missing/unreadable config to enabled. Match that
-        # conservative default so this hook cannot silently treat unknown flags as off.
-        logger.debug("sanae_mem: built-in memory flags unavailable (%s)", type(exc).__name__)
-        return True, True
+    memory_config = load_host_config().get("memory")
+    if memory_config is None:
+        memory_config = {}
+    if not isinstance(memory_config, dict):
+        raise HostConfigParseError("memory_section_not_mapping")
+    return (
+        _config_truth(memory_config.get("memory_enabled"), default=True),
+        _config_truth(memory_config.get("user_profile_enabled"), default=True),
+    )
 
 
 def _has_enabled_builtin_notes() -> bool:
-    try:
-        memory_enabled, user_profile_enabled = builtin_memory_flags()
-        if not memory_enabled and not user_profile_enabled:
-            return False
-
-        memory_dir = _builtin_memory_dir()
-        for enabled, filename in (
-            (memory_enabled, "MEMORY.md"),
-            (user_profile_enabled, "USER.md"),
-        ):
-            if not enabled:
-                continue
-            path = memory_dir / filename
+    memory_enabled, user_profile_enabled = builtin_memory_flags()
+    memory_dir = _builtin_memory_dir()
+    for enabled, filename in ((memory_enabled, "MEMORY.md"), (user_profile_enabled, "USER.md")):
+        if enabled:
             try:
-                content = path.read_text(encoding="utf-8-sig")
+                content = (memory_dir / filename).read_text(encoding="utf-8-sig")
             except FileNotFoundError:
                 continue
             if content.strip():
                 return True
-        return False
-    except Exception as exc:
-        # Fail closed if we cannot establish whether original prompt assembly would
-        # inject private notes into this interaction.
-        logger.warning("sanae_mem: built-in memory prompt guard blocked on inspection failure (%s)",
-                       type(exc).__name__)
-        return True
+    return False
 
 
 def _config_truth(value: Any, *, default: bool) -> bool:
@@ -660,7 +441,7 @@ def _config_truth(value: Any, *, default: bool) -> bool:
 
 
 def _builtin_memory_dir() -> Path:
-    return Path(_resolve_hermes_home()).expanduser().resolve() / "memories"
+    return get_hermes_home().expanduser().resolve() / "memories"
 
 
 def _is_authorized_free_think_session(session_id: str = "") -> bool:
@@ -668,18 +449,22 @@ def _is_authorized_free_think_session(session_id: str = "") -> bool:
     if not binding:
         return False
     from .free_think_state import current_free_think
-    return bool(current_free_think(_load_plugin_config(), session_id or binding[0]))
+    return bool(current_free_think(load_plugin_config(), session_id or binding[0]))
 
 
 def guard_builtin_memory_prompt(**kwargs: Any) -> Optional[Dict[str, str]]:
     """Veto external turns that would receive enabled, non-empty built-in notes."""
-    if _is_authorized_free_think_session(str(kwargs.get("session_id") or "")):
-        return None
-    if has_effective_cognitive_prompt_policy():
-        return None
-    if not _can_read_builtin_memory(current_chat_scope()) and _has_enabled_builtin_notes():
-        return {"action": "block", "message": PUBLIC_MEMORY_PROMPT_BLOCK_MESSAGE}
-    return None
+    try:
+        if _is_authorized_free_think_session(str(kwargs.get("session_id") or "")):
+            return None
+        if has_effective_cognitive_prompt_policy():
+            return None
+        if _can_read_builtin_memory(current_chat_scope()) or not _has_enabled_builtin_notes():
+            return None
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        logger.warning("sanae_mem: built-in memory prompt guard blocked on inspection failure (%s)",
+                       type(exc).__name__)
+    return {"action": "block", "message": PUBLIC_MEMORY_PROMPT_BLOCK_MESSAGE}
 
 
 def guard_public_memory_tool(tool_name: str = "", args: Any = None,
@@ -687,29 +472,32 @@ def guard_public_memory_tool(tool_name: str = "", args: Any = None,
     """Keep unscoped native history and profile files out of external chat turns."""
     if tool_name not in {"session_search", "memory", "read_file", "search_files"}:
         return None
-    if _is_authorized_free_think_session(str(kwargs.get("session_id") or "")):
-        return None
-    scope = current_chat_scope()
-    if tool_name == "session_search":
-        if scope.visibility != "local":
-            return {"action": "block", "message": MIXED_SESSION_SEARCH_BLOCK_MESSAGE}
-        return None
-    if _can_access_profile_files(scope):
-        return None
-    search = tool_name == "search_files"
-    path = (args if isinstance(args, dict) else {}).get("path", "." if search else "")
-    if search and (path is None or isinstance(path, str) and not path.strip()):
-        path = "."
-    if tool_name == "memory" or _private_file_access(path, task_id or "default", search=search):
-        return {"action": "block", "message": PUBLIC_MEMORY_TOOL_BLOCK_MESSAGE}
-    return None
+    try:
+        if _is_authorized_free_think_session(str(kwargs.get("session_id") or "")):
+            return None
+        scope = current_chat_scope()
+        if tool_name == "session_search":
+            if scope.visibility != "local":
+                return {"action": "block", "message": MIXED_SESSION_SEARCH_BLOCK_MESSAGE}
+            return None
+        if _can_access_profile_files(scope):
+            return None
+        search = tool_name == "search_files"
+        path = (args if isinstance(args, dict) else {}).get("path", "." if search else "")
+        if search and (path is None or isinstance(path, str) and not path.strip()):
+            path = "."
+        if tool_name != "memory" and not _private_file_access(path, task_id, search=search):
+            return None
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        logger.warning("sanae_mem: private file guard blocked on inspection failure (%s)", type(exc).__name__)
+    return {"action": "block", "message": PUBLIC_MEMORY_TOOL_BLOCK_MESSAGE}
 
 
 def guard_public_local_references(source: Any = None, text: str = "", **_: Any) -> Optional[Dict[str, str]]:
     """Stop unsafe local references and notebook loads at gateway admission."""
     if (isinstance(source, dict) and source.get("chat_type") in PRIVATE_CHAT_TYPES
             and source.get("chat_id") and not source.get("is_bot")
-            and _host_file_operator(source)):
+            and _can_access_profile_files(scope_from_source_facts(source))):
         return None
     if "@" in text:
         if re.search(r"(?<![\w/])@(?:file|folder):(?:\x60[^\x60\n]+\x60|\"[^\"\n]+\"|'[^'\n]+'|\S+)", text):
@@ -721,26 +509,19 @@ def guard_public_local_references(source: Any = None, text: str = "", **_: Any) 
 
 
 def guard_controlled_memory_write(tool_name: str = "", args: Any = None,
-                                  session_id: str = "", **_: Any) -> Optional[Dict[str, str]]:
+                                  task_id: str = "", **_: Any) -> Optional[Dict[str, str]]:
     """按真实路径（含 symlink）限制 write_file/patch 对受控记忆文件的写入。
 
     身份缺失或目标无法判定时明确拒写；不影响读取和无关文件。"""
+    if tool_name not in FILE_WRITE_TOOLS:
+        return None
+    targets = [args[k] for k in _PATH_KEYS if isinstance(args, dict) and k in args]
     try:
-        name = str(tool_name or "")
-        if name not in FILE_WRITE_TOOLS:
+        if targets and all(not _controlled_memory_target(value, task_id) for value in targets):
             return None
-        targets = [args[k] for k in _PATH_KEYS if isinstance(args, dict) and k in args]
-        if not targets:
-            return {"action": "block", "message": CONTROLLED_WRITE_MESSAGE}
-        for value in targets:
-            logical = _controlled_memory_target(value)
-            if logical is not None:
-                return {"action": "block", "message": CONTROLLED_WRITE_MESSAGE}
-        return None
-    except Exception:
-        if str(tool_name or "") in FILE_WRITE_TOOLS:
-            return {"action": "block", "message": CONTROLLED_WRITE_MESSAGE}
-        return None
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning("sanae_mem: controlled memory file guard blocked on path failure (%s)", type(exc).__name__)
+    return {"action": "block", "message": CONTROLLED_WRITE_MESSAGE}
 
 
 def _record_memory_guard_error(
@@ -748,8 +529,8 @@ def _record_memory_guard_error(
 ) -> None:
     """Persist a memory_write_guard failure code into status.json."""
     try:
-        hermes_home = Path(_resolve_hermes_home()).resolve()
-        cfg = _load_plugin_config()
+        hermes_home = get_hermes_home().resolve()
+        cfg = load_plugin_config()
         configured_dir = cfg.get("data_dir")
         data_dir = (
             Path(str(configured_dir)).expanduser().resolve()
@@ -765,7 +546,7 @@ def _record_memory_guard_error(
             session_id=session_id,
             exception=exception_type,
         )
-    except Exception as status_exc:
+    except (OSError, ValueError, RuntimeError) as status_exc:
         logger.warning(
             "sanae_mem: memory write guard status write failed (%s)",
             type(status_exc).__name__,
@@ -773,26 +554,22 @@ def _record_memory_guard_error(
 
 
 def guard_memory_write(tool_name: str = "", args: Any = None, session_id: str = "", **_: Any) -> Optional[Dict[str, str]]:
-    """拦截常驻记忆容量超限写入；粒度问题由写入后的结果提醒处理。容量校验异常时 fail-closed 拦截。"""
-    if tool_name != "memory" or not isinstance(args, dict):
+    """Keep isolated and free-think turns out of the native memory mutation path.
+
+    Capacity is a settlement concern: checking resident-file capacity here would reject a
+    valid staging append before the mutation gate can redirect it.
+    """
+    if tool_name != "memory":
         return None
-    if is_test_isolated_turn(session_id):
-        return {"action": "block", "message": "测试会话不写入生活记忆。"}
-    if _is_authorized_free_think_session(session_id):
-        return {"action": "block", "message": "自由放空只读取记忆。"}
-    if _is_user_target(args.get("target")) or any(
-        isinstance(op, Mapping) and _is_user_target(op.get("target"))
-        for op in (args.get("operations") or ())
-    ):
-        return {"action": "block", "message": USER_REVIEW_REDIRECT_MESSAGE}
+    if not isinstance(args, dict):
+        return {"action": "block", "message": _CAPACITY_CHECK_ERROR_MESSAGE}
     try:
-        estimate = _projected_chars(args, ResidentStore(_builtin_memory_dir()))
-        if estimate is not None and estimate[0] > estimate[1]:
-            log_guard_block("batch_over_limit", str(args.get("target", "memory")),
-                            projected=estimate[0], limit=estimate[1])
-            return {"action": "block", "message": _BLOCK_MESSAGE}
+        if is_test_isolated_turn(session_id):
+            return {"action": "block", "message": "测试会话不写入生活记忆。"}
+        if _is_authorized_free_think_session(session_id):
+            return {"action": "block", "message": "自由放空只读取记忆。"}
         return None
-    except Exception as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         log_guard_block("guard_check_error", str(args.get("target", "memory")),
                         error=type(exc).__name__)
         logger.warning("sanae_mem: memory write guard blocked on error (%s)", type(exc).__name__)

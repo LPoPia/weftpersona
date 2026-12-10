@@ -1,0 +1,334 @@
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index bf764c54a..18ac4be99 100644
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -2260,6 +2260,7 @@ _RunResult = tuple[bool, str, str, Optional[str]]
+ 
+ def _prepare_job_prompt(
+     job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], cancel_event,
++    *, managed_turn: bool = False,
+ ) -> tuple[Optional[_RunResult], Optional[str]]:
+     """Run every pre-agent gate and build the prompt. Returns ``(early_result, prompt)``: an early
+     result short-circuits ``run_job`` (no_agent job, empty payload, monitor gate, wake gate,
+@@ -2287,6 +2288,9 @@ def _prepare_job_prompt(
+ 
+     # no_agent short-circuits BEFORE importing run_agent / opening SessionDB.
+     if job.get("no_agent"):
++        if managed_turn:
++            reason = "Managed cron execution requires an agent job"
++            return (False, reason, "", reason), None
+         return _run_no_agent_job(job, job_id, job_name, cancel_event), None
+ 
+     # Legacy / hand-edited job with nothing to run: pause it instead of waking the LLM every fire.
+@@ -2330,7 +2334,7 @@ def _prepare_job_prompt(
+     try:
+         prompt = _build_job_prompt(
+             job, prerun_script=prerun_script, extra_prompt=extra_prompt,
+-            runtime_data_prompt=monitor_context,
++            runtime_data_prompt=monitor_context, managed_turn=managed_turn,
+         )
+     except CronPromptInjectionBlocked as block_exc:
+         # Injection scanner tripped: refuse this tick and tell the operator WHY.
+@@ -2577,6 +2581,30 @@ class _FireAudit:
+ 
+ 
+ 
++def _run_managed_job(
++    job: dict, job_id: str, job_name: str, prompt: str, cancel_event: _CancelEventLike | None,
++) -> _RunResult:
++    from hermes_host_contracts import run_managed_cron_turn
++
++    def should_stop() -> bool:
++        return cancel_event is not None and cancel_event.is_set()
++
++    verdict = run_managed_cron_turn(job, context=prompt, should_stop=should_stop)
++    # The executor owns its entire output boundary. Ordinary cron receives only the verdict,
++    # never the model text, tool output, private context or an address to send those to.
++    label = f"Managed execution: {verdict.outcome}."
++    document = f"# Cron Job: {job_name}\n\n**Job ID:** {job_id}\n\n{label}\n"
++    if verdict.outcome == "failed":
++        logger.warning("Job '%s': %s", job_id, verdict.detail)
++        return False, document, "", verdict.detail
++    if verdict.outcome == "deferred" and not verdict.agent_started:
++        reason = verdict.detail or "managed_cron_deferred_before_agent"
++        logger.info("Job '%s': deferred before agent start (%s)", job_id, reason)
++        job["_pre_agent_skip_reason"] = reason
++        note_cron_skipped(job)
++    return True, document, SILENT_MARKER, None
++
++
+ def run_job(
+     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
+     cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,
+@@ -2607,9 +2635,23 @@ def run_job(
+     job_id = job["id"]
+     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
+ 
+-    early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
++    from hermes_host_contracts import managed_cron_executor_key
++
++    managed_turn = managed_cron_executor_key(job) is not None
++    early, prompt = _prepare_job_prompt(
++        job, job_id, job_name, extra_prompt, cancel_event, managed_turn=managed_turn,
++    )
+     if early is not None:
+         return early
++    assert prompt is not None
++    if managed_turn:
++        if owner_execution is None:
++            reason = "Managed cron execution requires a live Gateway owner"
++            return False, reason, "", reason
++        job["_executed_session_id"] = str(owner_execution[1])
++        job.setdefault("_executed_job_spec", {k: v for k, v in job.items() if not str(k).startswith("_")})
++        return _run_managed_job(job, job_id, job_name, prompt, cancel_event)
++
+     from run_agent import AIAgent
+ 
+     _cron_session_id = (owner_execution[1] if owner_execution is not None else
+diff --git a/cron/scheduler_delivery.py b/cron/scheduler_delivery.py
+index a0e0dae27..61e332631 100644
+--- a/cron/scheduler_delivery.py
++++ b/cron/scheduler_delivery.py
+@@ -1998,6 +1998,12 @@ def _deliver_result(
+     ``failure_deliver`` override when present (NS-788). Returns None on success, else an error."""
+     job.pop("_bot_chat_delivery_receipts", None)
+     job.pop("_notification_all_targets_suppressed", None)
++    from hermes_host_contracts import managed_cron_executor_key
++
++    if managed_cron_executor_key(job) is not None:
++        job["_notification_all_targets_suppressed"] = True
++        _record_delivery_verification(job, [])
++        return None
+     if not for_failure:
+         from hermes_host_contracts import evaluate_cron_pre_agent_gates, evaluate_cron_pre_delivery_gates
+ 
+diff --git a/cron/scheduler_prompt.py b/cron/scheduler_prompt.py
+index a5e862f5a..7cdd2c44b 100644
+--- a/cron/scheduler_prompt.py
++++ b/cron/scheduler_prompt.py
+@@ -292,8 +292,8 @@ _CRON_HINT = (
+ 
+ def _build_job_prompt(
+     job: dict, prerun_script: Optional[tuple] = None, extra_prompt: Optional[str] = None,
+-    runtime_data_prompt: Optional[str] = None,
+-) -> str:
++    runtime_data_prompt: Optional[str] = None, *, managed_turn: bool = False,
++) -> Optional[str]:
+     """Build the effective prompt for a cron job, optionally loading skills first.
+     ``prerun_script``: cached ``(success, stdout)`` from a script the caller already ran (wake-gate
+     check) — skips re-execution. ``extra_prompt``: user-authored per-run ``## Run Context`` for this
+@@ -328,7 +328,11 @@ def _build_job_prompt(
+             ("Script Output", "The following data was collected by a pre-run script. "
+                               "Use it as context for your analysis.")
+             if success
+-            else ("Script Error", "The data-collection script failed. Report this to the user.")
++            else (
++                "Script Error",
++                "The data-collection script failed." if managed_turn
++                else "The data-collection script failed. Report this to the user.",
++            )
+         )
+         prompt = _prepend_context_block(prompt, heading, intro, script_output)
+         has_injected_data = True
+@@ -343,7 +347,8 @@ def _build_job_prompt(
+         prompt = f"{notepad_section}{prompt}"
+         has_injected_data = True
+ 
+-    prompt = _CRON_HINT + prompt
++    if not managed_turn:
++        prompt = _CRON_HINT + prompt
+     skill_names = _job_skill_names(job)
+     if not skill_names:
+         return _scan_assembled_cron_prompt(
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index dcba7d992..57a028967 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -728,6 +728,78 @@ def current_cron_envelope(*, reload_live_state: bool = True) -> CronExecutionEnv
+     )
+ 
+ 
++@dataclass(frozen=True)
++class ManagedCronTurn:
++    """Verified occurrence plus scheduler-checked context for a profile-local executor."""
++
++    execution: CronExecutionEnvelope
++    context: str
++    should_stop: Callable[[], bool]
++
++
++@dataclass(frozen=True)
++class ManagedCronResult:
++    outcome: Literal["completed", "silent", "deferred", "failed"]
++    detail: str = ""
++    # Distinguishes pre-agent deferral from a stale delivery after the private model ran.
++    agent_started: bool = False
++
++    def __post_init__(self) -> None:
++        if self.outcome == "failed" and not self.detail.strip():
++            raise ValueError("Failed managed cron turns require a reason")
++
++
++ManagedCronExecutor = Callable[[ManagedCronTurn], ManagedCronResult]
++_MANAGED_CRON_EXECUTORS: dict[tuple[str, str], ManagedCronExecutor] = {}
++
++
++def managed_cron_executor_key(job: Mapping[str, Any]) -> str | None:
++    metadata = job.get("job_metadata")
++    if not isinstance(metadata, Mapping) or "managed_executor" not in metadata:
++        return None
++    key = metadata["managed_executor"]
++    if not isinstance(key, str) or not key.strip() or key != key.strip():
++        return ""  # Authored but invalid: the scheduler must fail closed.
++    return key
++
++
++def register_managed_cron_executor(key: str, executor: ManagedCronExecutor) -> Callable[[], None]:
++    if not key or key != key.strip():
++        raise ValueError("Expected a non-empty managed cron executor key")
++    scoped = (_active_contract_home_key(), key)
++    with _REGISTRY_LOCK:
++        previous = _MANAGED_CRON_EXECUTORS.get(scoped)
++        if previous is not None and previous is not executor:
++            raise ValueError(f"Managed cron executor {key!r} is already registered")
++        _MANAGED_CRON_EXECUTORS[scoped] = executor
++
++    def unregister() -> None:
++        with _REGISTRY_LOCK:
++            if _MANAGED_CRON_EXECUTORS.get(scoped) is executor:
++                del _MANAGED_CRON_EXECUTORS[scoped]
++
++    return unregister
++
++
++def run_managed_cron_turn(
++    job: Mapping[str, Any], *, context: str, should_stop: Callable[[], bool],
++) -> ManagedCronResult:
++    """Run only a registered executor for a live, scheduler-owned occurrence."""
++    identity = current_cron_envelope()
++    key = managed_cron_executor_key(job)
++    if not key or identity is None or not identity.verified or identity.job_id != job.get("id"):
++        return ManagedCronResult("failed", "Unverified managed cron execution")
++    if managed_cron_executor_key(identity.job_spec) != key:
++        return ManagedCronResult("failed", "Managed cron executor changed during admission")
++    if should_stop():
++        return ManagedCronResult("deferred", "Cancelled before agent start")
++    with _REGISTRY_LOCK:
++        executor = _MANAGED_CRON_EXECUTORS.get((_active_contract_home_key(), key))
++    if executor is None:
++        return ManagedCronResult("failed", "Managed cron executor is unavailable")
++    return executor(ManagedCronTurn(identity, context, should_stop))
++
++
+ CronPromptPreparer = Callable[[Mapping[str, Any], str, CronExecutionEnvelope | None], str | None]
+ CronPreDeliveryGate = Callable[
+     [Mapping[str, Any], str, CronExecutionEnvelope | None],
+@@ -1913,6 +1985,7 @@ def normalize_pre_llm_placement(raw_placement: Any) -> PreLlmPlacement:
+ def clear_all_contract_registrations() -> None:
+     """Reset all contract registries (for isolated unit tests)."""
+     with _REGISTRY_LOCK:
++        _MANAGED_CRON_EXECUTORS.clear()
+         _CRON_PROMPT_PREPARERS.clear()
+         _CRON_PRE_DELIVERY_GATES.clear()
+         _CRON_COMPLETION_HANDLERS.clear()
+diff --git a/tests/cron/test_managed_cron_deferred_completion.py b/tests/cron/test_managed_cron_deferred_completion.py
+new file mode 100644
+index 000000000..8d67ce1e2
+--- /dev/null
++++ b/tests/cron/test_managed_cron_deferred_completion.py
+@@ -0,0 +1,95 @@
++"""Managed executions that never start the model must not look like completed turns."""
++
++from __future__ import annotations
++
++import contextvars
++import logging
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++
++from cron import executions, jobs, scheduler
++from gateway.session_cron import bind_execution
++from hermes_host_contracts import (
++    CronCompletionEvent,
++    ManagedCronResult,
++    register_cron_completion_handler,
++    register_managed_cron_executor,
++    unregister_cron_completion_handler,
++)
++
++
++def _run_managed_via_scheduler(
++    tmp_path: Path,
++    monkeypatch,
++    *,
++    verdict: ManagedCronResult,
++    executor_key: str,
++) -> tuple[dict[str, Any], dict[str, Any] | None, list[CronCompletionEvent], bool]:
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    tmp_path.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
++
++    created = jobs.create_job(
++        prompt="synthetic context",
++        schedule="every 1h",
++        name="synthetic private wake",
++        deliver="local",
++        job_metadata={"managed_executor": executor_key},
++    )
++    execution = executions.create_execution(created["id"], source="builtin")
++    created["execution_id"] = execution["id"]
++
++    completions: list[CronCompletionEvent] = []
++    register_cron_completion_handler(completions.append)
++    unregister_executor = register_managed_cron_executor(
++        executor_key, lambda _turn: verdict,
++    )
++    authority = SimpleNamespace(db=SimpleNamespace(db_path=str(tmp_path / "state.db")))
++    try:
++        def _invoke() -> bool:
++            bind_execution(authority, "session-wake", created["id"], execution["id"])
++            return scheduler.run_one_job(created)
++
++        processed = contextvars.copy_context().run(_invoke)
++    finally:
++        unregister_executor()
++        unregister_cron_completion_handler(completions.append)
++
++    return created, executions.get_execution(execution["id"]), completions, processed
++
++
++def test_unstarted_deferred_result_is_marked_as_pre_agent_skip(tmp_path, monkeypatch, caplog):
++    with caplog.at_level(logging.INFO):
++        job, record, completions, processed = _run_managed_via_scheduler(
++            tmp_path,
++            monkeypatch,
++            verdict=ManagedCronResult("deferred", "private_wake_sleeping"),
++            executor_key="test-managed-pre-agent-skip",
++        )
++
++    assert processed is True
++    assert record is not None
++    assert record["status"] == "completed"
++    assert completions == []
++    assert any(
++        record_log.levelno == logging.INFO
++        and f"Job '{job['id']}': deferred before agent start (private_wake_sleeping)" in record_log.message
++        for record_log in caplog.records
++    )
++
++
++def test_stale_deferred_result_after_model_start_keeps_completion_settlement(tmp_path, monkeypatch):
++    job, record, completions, processed = _run_managed_via_scheduler(
++        tmp_path,
++        monkeypatch,
++        verdict=ManagedCronResult("deferred", "delivery stale after incoming turn", agent_started=True),
++        executor_key="test-managed-post-start-stale",
++    )
++
++    assert processed is True
++    assert record is not None
++    assert record["status"] == "completed"
++    assert len(completions) == 1
++    assert completions[0].job_id == job["id"]
++    assert completions[0].execution_id == job["execution_id"]
++    assert completions[0].status == "completed"

@@ -1,0 +1,210 @@
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index 4915f6fef..e920baab3 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -1016,6 +1016,12 @@ def _memory_prefetch(agent: Any, query: str) -> str:
+     """Prefetch external memory once before the tool loop (skipped on trivial prompts)."""
+     if not agent._memory_manager:
+         return ""
++    from agent.detached_turn import in_detached_turn
++    from hermes_host_contracts import current_restricted_turn_policy
++
++    restricted = current_restricted_turn_policy()
++    if in_detached_turn() and restricted is not None and restricted.override_system_prompt:
++        return ""
+     ext_prefetch_cache = ""
+     with suppress(Exception):
+         if not is_trivial_prompt(query):
+diff --git a/gateway/profile_detached_turn.py b/gateway/profile_detached_turn.py
+index 9b0d0542c..1dcec7c55 100644
+--- a/gateway/profile_detached_turn.py
++++ b/gateway/profile_detached_turn.py
+@@ -33,7 +33,12 @@ def _cold_agent(runner: Any, plan: ProfileDetachedRun, source: SessionSource | N
+     routing = runner._provider_routing
+     return AIAgent(
+         model=route["model"], **route["runtime"], quiet_mode=True, verbose_logging=False,
+-        enabled_toolsets=[*plan.toolsets, "no_mcp"], skip_memory=True, skip_context_files=True,
++        enabled_toolsets=[
++            *plan.toolsets,
++            *(["memory"] if plan.request.policy.enable_memory_provider and "memory" not in plan.toolsets else []),
++            "no_mcp",
++        ],
++        skip_memory=not plan.request.policy.enable_memory_provider, skip_context_files=True,
+         skip_background_review=True, max_iterations=plan.request.max_iterations,
+         reasoning_config=reasoning, service_tier=tier, request_overrides=route.get("request_overrides"),
+         providers_allowed=routing.get("only"), providers_ignored=routing.get("ignore"),
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index 3e5485842..a234ed6ba 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -887,6 +887,21 @@ def load_profile_soul_prompt(home: Path | None = None) -> str | None:
+     return load_soul_md(home_override=Path(home).expanduser() if home is not None else None)
+ 
+ 
++def load_profile_personality_prompt(home: Path | None = None) -> str | None:
++    """Return the active personality system prompt for *home* from config.yaml (read-only)."""
++    from hermes_cli.config import load_config_readonly
++    from hermes_cli.personality import resolve_ephemeral_system_prompt
++    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
++
++    token = set_hermes_home_override(Path(home).expanduser()) if home is not None else None
++    try:
++        prompt = resolve_ephemeral_system_prompt(load_config_readonly()).strip()
++    finally:
++        if token is not None:
++            reset_hermes_home_override(token)
++    return prompt or None
++
++
+ def find_bound_direct_conversation(
+     home: Path, identity: DirectConversationIdentity,
+ ) -> ConversationSnapshot | None:
+@@ -900,12 +915,15 @@ def find_bound_direct_conversation(
+ def run_profile_restricted_turn(
+     home: Path, *, instructions: str, policy: RestrictedTurnPolicy, session_id: str,
+     task_id: str, toolsets: tuple[str, ...], parent: ConversationSnapshot | None = None,
+-    prelude: Prelude | None = None,
++    prelude: Prelude | None = None, max_iterations: int = 12,
+ ) -> DetachedTurnResult:
+     from agent.detached_turn import DetachedTurnRequest
+     from gateway.profile_detached_turn import ProfileDetachedRun, run_profile_detached_turn
+ 
+-    request = DetachedTurnRequest(instructions=instructions, policy=policy, task_id=task_id, prelude=prelude)
++    request = DetachedTurnRequest(
++        instructions=instructions, policy=policy, task_id=task_id,
++        max_iterations=max(1, int(max_iterations)), prelude=prelude,
++    )
+     plan = ProfileDetachedRun(
+         request=request, detached_session_id=session_id, toolsets=toolsets, parent=parent,
+     )
+@@ -1398,6 +1416,7 @@ class RestrictedTurnPolicy:
+     action_dispatcher: Callable[[dict[str, Any], str | None], str | dict[str, Any]] | None = None
+     metadata: Mapping[str, Any] = field(default_factory=dict)
+     child_tools_by_parent_tool: Mapping[str, frozenset[str]] = field(default_factory=dict)
++    enable_memory_provider: bool = False
+ 
+ 
+ _ACTIVE_RESTRICTED_POLICY: ContextVar[RestrictedTurnPolicy | None] = ContextVar(
+diff --git a/tests/agent/test_detached_turn.py b/tests/agent/test_detached_turn.py
+index 6eb0489c8..bd203a12b 100644
+--- a/tests/agent/test_detached_turn.py
++++ b/tests/agent/test_detached_turn.py
+@@ -166,3 +166,80 @@ def test_detached_turn_policy_refusal_does_not_retry_or_activate_fallback(tmp_pa
+             )
+ 
+         assert len(provider.requests) == 0
++
++
++def test_detached_cold_turn_exposes_only_allowed_memory_tools_without_forced_prefetch(tmp_path, monkeypatch):
++    from agent.memory_manager import MemoryManager
++    from agent.memory_provider import MemoryProvider
++    from tests.fakes.fake_llm_provider import Response
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    prefetch_calls: list[str] = []
++
++    class ReadOnlyMemoryProvider(MemoryProvider):
++        @property
++        def name(self) -> str:
++            return "stub-mem"
++
++        def is_available(self) -> bool:
++            return True
++
++        def initialize(self, session_id: str, **kwargs) -> None:
++            return None
++
++        def prefetch(self, query: str, *, session_id: str = "") -> str:
++            prefetch_calls.append(f"{session_id}:{query}")
++            return "FORBIDDEN_PREFETCH"
++
++        def get_tool_schemas(self) -> list[dict]:
++            return [
++                {
++                    "name": "mem_search_ro",
++                    "description": "Search memories read-only.",
++                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
++                },
++                {
++                    "name": "mem_write_rw",
++                    "description": "Write memories.",
++                    "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
++                },
++            ]
++
++        def handle_tool_call(self, tool_name: str, args: dict, **_kwargs) -> str:
++            return json.dumps({"ok": True, "tool": tool_name, "args": args})
++
++    scripted: list[Response] = [
++        ToolCall("mem_search_ro", {"query": "昨天"}),
++        Text("查到了。"),
++    ]
++    with FakeLLMServer(scripted) as provider:
++        write_hermes_home(tmp_path, provider.base_url)
++
++        def build_agent():
++            mgr = MemoryManager()
++            mgr.add_provider(ReadOnlyMemoryProvider())
++            mgr.initialize_all(session_id="isolated-mem", platform="cron", agent_context="cron")
++            return AIAgent(
++                provider="custom", model="fake-model", api_key="fake", base_url=provider.base_url,
++                enabled_toolsets=["no_mcp"], skip_memory=False, skip_background_review=True,
++                skip_context_files=True, session_id="isolated-mem", platform="cron",
++                memory_manager=mgr, quiet_mode=True, max_iterations=4,
++            )
++
++        result = run_detached_turn(DetachedTurnRequest(
++            "Quiet night turn.",
++            RestrictedTurnPolicy(
++                "no_outbound",
++                system_prompt="Sanae unified base.",
++                allowed_tools=frozenset({"mem_search_ro"}),
++                enable_memory_provider=True,
++            ),
++            max_iterations=4,
++        ), cold_agent_factory=build_agent)
++
++        assert result.text == "查到了。"
++        assert prefetch_calls == []
++        first_wire = provider.requests[0]["body"]
++        assert [t["function"]["name"] for t in first_wire.get("tools", ())] == ["mem_search_ro"]
++        assert first_wire["messages"][0]["content"] == "Sanae unified base.\n\nQuiet night turn."
++        assert "FORBIDDEN_PREFETCH" not in json.dumps(provider.requests)
+diff --git a/tests/test_host_extension_contracts.py b/tests/test_host_extension_contracts.py
+index 6c151376d..883bc6c09 100644
+--- a/tests/test_host_extension_contracts.py
++++ b/tests/test_host_extension_contracts.py
+@@ -1558,3 +1558,33 @@ def test_cron_pre_agent_gates_fail_closed_with_warning_on_error_or_missing_envel
+             execution_identity.exit_cron_execution(token)
+     finally:
+         unregister_cron_pre_agent_gate(invalid_return_gate)
++
++
++def test_load_profile_personality_prompt_reads_active_personality_without_mutating_home(tmp_path):
++    from hermes_constants import get_hermes_home
++    from hermes_host_contracts import load_profile_personality_prompt
++
++    other_home = tmp_path / "other-profile"
++    other_home.mkdir()
++    config_file = other_home / "config.yaml"
++    config_text = (
++        "display:\n"
++        "  personality: sanae\n"
++        "agent:\n"
++        "  personalities:\n"
++        "    sanae:\n"
++        "      system_prompt: |\n"
++        "        你是早苗，住在山麓小院里。\n"
++    )
++    config_file.write_text(config_text, encoding="utf-8")
++
++    before_home = get_hermes_home()
++    loaded = load_profile_personality_prompt(other_home)
++    assert loaded == "你是早苗，住在山麓小院里。"
++    assert get_hermes_home() == before_home
++    assert config_file.read_text(encoding="utf-8") == config_text
++
++    neutral_home = tmp_path / "neutral-profile"
++    neutral_home.mkdir()
++    (neutral_home / "config.yaml").write_text("display:\n  personality: none\n", encoding="utf-8")
++    assert load_profile_personality_prompt(neutral_home) is None

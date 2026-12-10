@@ -14,8 +14,9 @@ from .resident_store import ENTRY_DELIMITER as _RESIDENT_DELIMITER, ResidentStor
 from .source_context import in_public_interaction, source_notice
 
 if TYPE_CHECKING:
-    from ..infra.status_store import StatusMutation, StatusPayload
+    from ..infra.status_store import StatusStore
     from ..storage.sqlite_facade import SqliteFacade
+    from .llm_guard import LlmGuard
 
 logger = logging.getLogger(__name__)
 
@@ -28,24 +29,32 @@ class _PutEventReview(Protocol):
     ) -> str: ...
 
 
+class _ReviewSettings(Protocol):
+    @property
+    def resident_review_daily_cap(self) -> int: ...
+
+
+class PromotionScope(Protocol):
+    @property
+    def settings(self) -> _ReviewSettings: ...
+
+    @property
+    def session_id(self) -> str: ...
+
+    def home_path(self) -> Path: ...
+    def write_owner(self) -> str: ...
+
+
 @dataclass(frozen=True)
 class PromotionReviewDependencies:
     sqlite: SqliteFacade
-    current_session_id: Callable[[], str]
-    memory_dir: Callable[[], Path]
-    write_owner: Callable[[], str]
+    scope: PromotionScope
     read_scope_clause: Callable[[str], tuple[str, list[str]]]
     event_source_context: Callable[[int], dict | None]
     get_event_review: Callable[[int, str], sqlite3.Row | None]
     put_event_review: _PutEventReview
-    review_candidate: Callable[[str], dict | None]
-    model_available: Callable[[], bool]
-    distill_daily_cap: Callable[[], int]
-    resident_review_daily_cap: Callable[[], int]
-    read_status: Callable[[], StatusPayload]
-    mutate_status: Callable[[StatusMutation], None]
-    roll_status_date: Callable[[StatusPayload, str], None]
-    write_candidate_status: Callable[[bool, datetime, str], None]
+    guard: LlmGuard
+    status: StatusStore
 
 
 class PromotionReview:
@@ -53,10 +62,21 @@ class PromotionReview:
             self._dependencies = dependencies
             self._sqlite = dependencies.sqlite
 
+        def _write_candidate_status(self, ok: bool, now: datetime, error: str) -> None:
+            self._dependencies.status.write_maintenance(
+                "resident_review", ok=ok, stage="promotion_candidate", error=error, now=now,
+            )
+
+        def review_tool_outcome(self, event_id: int) -> dict:
+            if not self._sqlite.is_open:
+                raise RuntimeError("provider is not initialized")
+            review = self.review_promotion_candidate(event_id, owner_key=self._dependencies.scope.write_owner())
+            return {**review, "ok": bool(review.get("resident_available", True))}
+
         def read_resident_texts(self, memory_dir: Path | None = None) -> tuple[str, str] | None:
             try:
                 store = ResidentStore(Path(memory_dir) if memory_dir is not None
-                                      else self._dependencies.memory_dir())
+                                      else self._dependencies.scope.home_path() / "memories")
                 return (_RESIDENT_DELIMITER.join(store.entries("user")),
                         _RESIDENT_DELIMITER.join(store.entries("memory")))
             except (OSError, ValueError):
@@ -66,46 +86,40 @@ class PromotionReview:
             resident = self.read_resident_texts(memory_dir)
             return joint_baseline(*resident) if resident is not None else None
 
-        def can_review_candidate(self, now: datetime) -> bool:
-            status = self._dependencies.read_status()
-            today = now.date().isoformat()
-            used = int(status.get("daily_candidate_reviews", 0)) if status.get("date") == today else 0
-            return used < max(0, int(self._dependencies.distill_daily_cap()))
-
         def note_candidate_call(self, now: datetime) -> None:
             today = now.date().isoformat()
 
             def record(status: dict) -> dict:
-                self._dependencies.roll_status_date(status, today)
+                self._dependencies.status.roll_date(status, today)
                 prior = int(status.get("daily_candidate_reviews", 0))
                 status["daily_candidate_reviews"] = prior + 1
                 return status
 
             try:
-                self._dependencies.mutate_status(record)
+                self._dependencies.status.mutate(record)
             except (OSError, ValueError) as exc:
                 logger.warning(
-                    "sanae_mem: daily candidate review quota status not written (%s)",
+                    "sanae_mem: daily distillation review attempt status not written (%s)",
                     type(exc).__name__,
                 )
 
         def can_review_resident(self, now: datetime) -> bool:
-            status = self._dependencies.read_status()
+            status = self._dependencies.status.read()
             today = now.date().isoformat()
             used = int(status.get("daily_resident_reviews", 0)) if status.get("date") == today else 0
-            return used < max(0, int(self._dependencies.resident_review_daily_cap()))
+            return used < max(0, int(self._dependencies.scope.settings.resident_review_daily_cap))
 
         def reserve_resident_call(
             self, now: datetime,
         ) -> Literal["", "quota_exhausted", "quota_unavailable"]:
             """Claim one shared resident review slot under the status file's writer lock."""
             today = now.date().isoformat()
-            cap = max(0, int(self._dependencies.resident_review_daily_cap()))
+            cap = max(0, int(self._dependencies.scope.settings.resident_review_daily_cap))
             reserved = False
 
             def record(status: dict) -> dict:
                 nonlocal reserved
-                self._dependencies.roll_status_date(status, today)
+                self._dependencies.status.roll_date(status, today)
                 count = int(status.get("daily_resident_reviews", 0))
                 if count < cap:
                     status["daily_resident_reviews"] = count + 1
@@ -113,7 +127,7 @@ class PromotionReview:
                 return status
 
             try:
-                self._dependencies.mutate_status(record)
+                self._dependencies.status.mutate(record)
             except (OSError, ValueError) as exc:
                 logger.warning(
                     "sanae_mem: daily resident review quota status not written (%s)",
@@ -125,17 +139,15 @@ class PromotionReview:
         def _review_owner(self, owner_key: Optional[str] = None) -> str:
             if owner_key is not None:
                 return str(owner_key or "")
-            return str(self._dependencies.write_owner() or "")
+            return str(self._dependencies.scope.write_owner() or "")
 
         def review_promotion_candidate(self, event_id: int, now: Optional[datetime] = None, *,
-                                       context: Optional[Dict[str, Any]] = None,
                                        allow_llm: bool = True,
                                        owner_key: Optional[str] = None,
-                                       maintenance: bool = False,
-                                       enforce_daily_cap: bool = True) -> dict:
+                                       maintenance: bool = False) -> dict:
             """在既有 sanae_extract 额度内，对事件生成摘要、职责、长期意义和覆盖判断。
 
-            真实调用尝试即计额度；失败或解析不保守返回 none，事件原文保留。只返回候选提案，
+            真实调用尝试记账，前台审核按日限额；失败或解析不保守返回 none，事件原文保留。只返回候选提案，
             不直接写长期记忆。后端保全正文、目标、事件与常驻 baseline，供重放核对。
 
             按 id 读取只取**当前可信 owner**（无绑定时是 `owner_key=''` 的那些行）的行：
@@ -145,7 +157,7 @@ class PromotionReview:
             owner 处理，不会自动升级成全库。"""
             if not self._sqlite.is_open:
                 raise RuntimeError("provider is not initialized")
-            if is_test_isolated_turn(self._dependencies.current_session_id()):
+            if is_test_isolated_turn(self._dependencies.scope.session_id):
                 return {"action": "none", "ok": False, "reason": "test_session_isolated"}
             if in_public_interaction():
                 return {"action": "none", "reason": "review_unavailable_in_public_interaction"}
@@ -167,7 +179,7 @@ class PromotionReview:
             resident_ok = resident is not None
             resident_user, resident_memory = resident if resident is not None else ("", "")
             source = self._dependencies.event_source_context(int(event_id))
-            source_kind = str((source or {}).get("kind") or (context or {}).get("source_kind") or "unknown")
+            source_kind = str((source or {}).get("kind") or "unknown")
             version = str(row["updated_at"] or row["created_at"] or "")
             baseline_sha = joint_baseline(resident_user, resident_memory)
             content_sha = hashlib.sha256(str(row["raw"] or "").encode("utf-8")).hexdigest()
@@ -242,45 +254,39 @@ class PromotionReview:
                                     event_version=version, baseline_sha256=baseline_sha,
                                     event_sha256=content_sha,
                                     parsed=bool(proposal["text"] or str(existing["duty"] or "") in ("user", "memory", "none")),
-                                    context_truncated=bool((context or {}).get("truncated")),
+                                    context_truncated=False,
                                     resident_available=resident_ok, reused=True)
-            if context is None:
-                context = build_model_context(event_raw=str(row["raw"] or ""), source_kind=source_kind,
-                                              resident_user=resident_user, resident_memory=resident_memory)
+            context = build_model_context(event_raw=str(row["raw"] or ""), source_kind=source_kind,
+                                          resident_user=resident_user, resident_memory=resident_memory)
             if subject_source:
-                context = dict(context, text=expected_notice
-                               + "\nExternal claims remain attributed and unverified, not maintainer confirmation.\n"
-                               + str(context.get("text") or ""))
+                context = (expected_notice
+                           + "\nExternal claims remain attributed and unverified, not maintainer confirmation.\n"
+                           + context)
             candidate = None
-            review_skip_reason = ""
-            quota_ok = (self.can_review_candidate(now) if enforce_daily_cap
-                        else self.can_review_resident(now))
-            if allow_llm and quota_ok and not context.get("truncated"):
-                if self._dependencies.model_available():
-                    if enforce_daily_cap:
-                        self.note_candidate_call(now)
-                    else:
-                        review_skip_reason = self.reserve_resident_call(now)
-                if not review_skip_reason:
-                    try:
-                        candidate = self._dependencies.review_candidate(str(context.get("text") or ""))
-                    except OSError as exc:
-                        logger.warning("sanae_mem: candidate review failed (%s)", type(exc).__name__)
-                        review_skip_reason = "review_error"
+            if not allow_llm:
+                review_skip_reason = "review_disabled"
+            elif self._dependencies.guard.current_llm() is None:
+                review_skip_reason = "auxiliary_unavailable"
+                logger.warning("sanae_mem: candidate review model unavailable")
+            elif maintenance:
+                self.note_candidate_call(now)
+                review_skip_reason = ""
             else:
-                review_skip_reason = ("quota_exhausted" if not quota_ok else
-                                      "context_truncated" if context.get("truncated") else
-                                      "review_disabled")
-                logger.info("sanae_mem: candidate review skipped (quota=%s truncated=%s resident=%s)",
-                            quota_ok, context.get("truncated"), resident_ok)
+                review_skip_reason = self.reserve_resident_call(now)
+            if not review_skip_reason:
+                try:
+                    candidate = self._dependencies.guard.review_candidate(context, full_context=True)
+                except OSError as exc:
+                    logger.warning("sanae_mem: candidate review failed (%s)", type(exc).__name__)
+                    review_skip_reason = "review_error"
             proposal = _review({"id": int(row["id"]), "raw": str(row["raw"]), "ts": str(row["ts"]),
                                 "source_kind": source_kind}, candidate)
             if allow_llm and candidate is None:
-                self._dependencies.write_candidate_status(
+                self._write_candidate_status(
                     False, now, review_skip_reason or "candidate_parse_failed")
-            elif candidate is not None and self._dependencies.read_status().get(
+            elif candidate is not None and self._dependencies.status.read().get(
                     "components", {}).get("resident_review", {}).get("ok") is False:
-                self._dependencies.write_candidate_status(True, now, "")
+                self._write_candidate_status(True, now, "")
             if source and proposal.get("target") == "user" and source.get("kind") != "maintainer":
                 proposal = {"action": "none", "reason": "event_source_not_maintainer",
                             "background": proposal.get("background", {})}
@@ -329,7 +335,7 @@ class PromotionReview:
                     }
                     return status
 
-                self._dependencies.mutate_status(record)
+                self._dependencies.status.mutate(record)
             except (OSError, ValueError) as exc:
                 logger.warning(
                     "sanae_mem: last candidate review status not written (%s)",
@@ -338,7 +344,7 @@ class PromotionReview:
             return dict(proposal, proposal=proposal, review_sha256=review_sha, event_version=version,
                         baseline_sha256=baseline_sha,
                         event_sha256=proposal.get("background", {}).get("event_sha256", ""),
-                        parsed=bool(candidate), context_truncated=bool(context.get("truncated")),
+                        parsed=bool(candidate), context_truncated=False,
                         resident_available=resident_ok, review_skip_reason=review_skip_reason)
 
         @classmethod
@@ -355,7 +361,7 @@ class PromotionReview:
             否则返回 ok=False 及 reason，保留原来源。"""
             if not self._sqlite.is_open:
                 raise RuntimeError("provider is not initialized")
-            if is_test_isolated_turn(self._dependencies.current_session_id()):
+            if is_test_isolated_turn(self._dependencies.scope.session_id):
                 return {"action": "none", "ok": False, "reason": "test_session_isolated"}
             now = now or datetime.now().astimezone()
             body = str(text or "")
@@ -365,26 +371,23 @@ class PromotionReview:
                 return {"ok": False, "reason": "not_a_long_term_target"}
             from ..storage.candidates import build_model_context
             resident = self.read_resident_texts()
-            resident_ok = resident is not None
-            resident_user, resident_memory = resident if resident is not None else ("", "")
+            if resident is None:
+                return {"ok": False, "reason": "resident_unavailable", "target": str(target)}
+            if self._dependencies.guard.current_llm() is None:
+                return {"ok": False, "reason": "auxiliary_unavailable", "target": str(target)}
+            reason = self.reserve_resident_call(now)
+            if reason:
+                return {"ok": False, "reason": reason, "target": str(target)}
+            resident_user, resident_memory = resident
             context = build_model_context(event_raw=body, source_kind="migration",
                                           resident_user=resident_user, resident_memory=resident_memory)
-            candidate = None
-            quota_ok = self.can_review_candidate(now)
-            if quota_ok and not (context.get("truncated") or not resident_ok):
-                if self._dependencies.model_available():
-                    self.note_candidate_call(now)
-                try:
-                    candidate = self._dependencies.review_candidate(str(context.get("text") or ""))
-                except OSError as exc:
-                    logger.warning("sanae_mem: migration review failed (%s)", type(exc).__name__)
-                    return {"ok": False, "reason": "review_failed"}
+            try:
+                candidate = self._dependencies.guard.review_candidate(context, full_context=True)
+            except OSError as exc:
+                logger.warning("sanae_mem: migration review failed (%s)", type(exc).__name__)
+                return {"ok": False, "reason": "review_failed"}
             if candidate is None:
-                reason = ("context_truncated" if context.get("truncated")
-                          else "resident_unavailable" if not resident_ok
-                          else "quota_exhausted" if not quota_ok
-                          else "candidate_parse_failed")
-                return {"ok": False, "reason": reason, "target": str(target)}
+                return {"ok": False, "reason": "candidate_parse_failed", "target": str(target)}
             if str(candidate.get("duty") or "") != str(target) or not candidate.get("long_term"):
                 return {"ok": False, "reason": "not_a_long_term_candidate_for_target",
                         "target": str(target), "duty": candidate.get("duty", "")}
@@ -416,47 +419,3 @@ class PromotionReview:
             if row is None:
                 return None
             return {key: row[key] for key in row.keys()}
-
-        def review_legacy_migration_text(self, text: str, target: str, *, source_sha256: str,
-                                         source_ref: str, source_rel: str, batch_id: str,
-                                         now: Optional[datetime] = None) -> dict:
-            """**本批已授权保全迁移**的审核记录保全（内部方法；不是工具面、不是授权来源）。
-
-            与 `review_migration_text` 的区别：那条的语义结论来自辅助槽**现场判定**（可能因额度／
-            截断／解析失败待定）。这条的结论**已由本批逐项真实语义审读作出并冻结**；授权与正文
-            核验在**宿主内部函数**（`tools.memory_organize.stage_legacy_authorized_migration`：
-            清单必须逐字节等于冻结摘要、源整档 hash、切片位置逐字、切片 hash 三道核对）——
-            本方法**不是**授权来源，只是把那条已核过的结论按确切正文 hash＋目标＋常驻 baseline
-            ＋来源片段指纹**保全**成一条后端 `event_reviews` 记录，供共用重放回读逐项核对。
-
-            ⛔ 公开工具面没有通往这里的模式（`sanae_mem_review` 不认 `legacy_migration`）：
-            caller 自报 text／target／hash／batch **不**建立任何权限。
-            """
-            if not self._sqlite.is_open:
-                raise RuntimeError("provider is not initialized")
-            now = now or datetime.now().astimezone()
-            body = str(text or "")
-            if not body.strip():
-                return {"ok": False, "reason": "empty_text"}
-            if str(target) not in ("memory", "user"):
-                return {"ok": False, "reason": "not_a_long_term_target"}
-            if not str(source_sha256 or "") or not str(source_ref or "") or not str(batch_id or ""):
-                return {"ok": False, "reason": "source_fragment_fingerprint_required"}
-            resident = self.read_resident_texts()
-            if resident is None:
-                return {"ok": False, "reason": "resident_unavailable"}
-            resident_user, resident_memory = resident
-            content_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
-            baseline_sha = joint_baseline(resident_user, resident_memory)
-            version = f"legacy-batch|{batch_id}|{source_rel}|{source_ref}"
-            binding_id = self._migration_binding_id(str(target), content_sha)
-            review_sha = self._dependencies.put_event_review(
-                binding_id, target=str(target), duty=str(target),
-                content_sha256=content_sha, event_sha256=str(source_sha256),
-                event_version=version, baseline_sha256=baseline_sha, source_kind="legacy_snapshot",
-                significance="", reviewed_text=body, now=now.isoformat())
-            return {"ok": True, "review_sha256": review_sha, "baseline_sha256": baseline_sha,
-                    "content_sha256": content_sha, "target": str(target),
-                    "source_sha256": str(source_sha256), "source_ref": str(source_ref),
-                    "batch_id": str(batch_id), "duty": str(target),
-                    "long_term": True, "reason": ""}

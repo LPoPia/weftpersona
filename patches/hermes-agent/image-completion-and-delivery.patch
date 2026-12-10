@@ -1,0 +1,1515 @@
+diff --git a/agent/detached_turn.py b/agent/detached_turn.py
+index 26ce332ef..f4d910127 100644
+--- a/agent/detached_turn.py
++++ b/agent/detached_turn.py
+@@ -11,6 +11,7 @@ from hermes_host_contracts import DetachedTurnResult, RestrictedTurnPolicy, rest
+ 
+ if TYPE_CHECKING:
+     from run_agent import AIAgent
++    from agent.turn_scripted_prelude import Prelude
+ 
+ 
+ @dataclass(frozen=True)
+@@ -20,6 +21,7 @@ class DetachedTurnRequest:
+     history: tuple[Mapping[str, Any], ...] = ()
+     task_id: str = ""
+     max_iterations: int = 12
++    prelude: Prelude | None = None
+ 
+ 
+ class DetachedTurnFailed(RuntimeError):
+@@ -114,7 +116,7 @@ def run_detached_turn(
+                 fork.ephemeral_system_prompt = "\n\n".join(
+                     part for part in (fork.ephemeral_system_prompt, instructions) if part
+                 )
+-                result = fork.run_conversation(None, task_id=request.task_id or None)
++                result = fork.run_conversation(None, task_id=request.task_id or None, prelude=request.prelude)
+         if result.get("failed") or result.get("interrupted") or result.get("completed") is False:
+             raise DetachedTurnFailed(str(result.get("error") or "Detached turn did not complete"))
+         reply = result.get("final_response")
+diff --git a/agent/turn_scripted_prelude.py b/agent/turn_scripted_prelude.py
+index b7945cc5c..4b92b013c 100644
+--- a/agent/turn_scripted_prelude.py
++++ b/agent/turn_scripted_prelude.py
+@@ -15,13 +15,12 @@ counted and no ``pre/post_api_request`` hook fires for a step.
+ from __future__ import annotations
+ 
+ import json
+-from typing import Any, Generator, Optional, Tuple
++from typing import Any, Optional
+ 
+ from agent.message_sanitization import deterministic_call_id
+ from agent.transports.types import NormalizedResponse, build_tool_call
+ from agent.turn_tool_round import run_tool_round
+-
+-Prelude = Generator[tuple[str, str, dict], Optional[str], None]
++from hermes_host_contracts import Prelude
+ 
+ 
+ def prelude_call_id(session_id: str, name: str, args: dict, index: int) -> str:
+diff --git a/gateway/detached_delivery.py b/gateway/detached_delivery.py
+index 9f47910f4..6801b6458 100644
+--- a/gateway/detached_delivery.py
++++ b/gateway/detached_delivery.py
+@@ -5,28 +5,44 @@ from __future__ import annotations
+ import asyncio
+ import json
+ import logging
++import os
++import re
+ import sqlite3
+ import threading
+ import time
+ from contextlib import closing
+ from dataclasses import dataclass
+ from pathlib import Path
+-from typing import Any, Callable, Mapping
++from typing import Any, Callable
++from urllib.parse import unquote
+ 
+ from agent.detached_delivery_message import DETACHED_DELIVERY_KIND
+ from agent.redact import redact_sensitive_text
+ from hermes_host_contracts import (
+-    BoundDeliveryResult, ConversationSnapshot, DeliveryReceipt, DeliveryStatus,
+-    DirectConversationRoute, emit_delivery_receipt,
++    BackgroundImageTask,
++    BoundDeliveryResult as BoundDeliveryResult,
++    ConversationSnapshot as ConversationSnapshot,
++    DeliveryReceipt,
++    DeliveryStatus as DeliveryStatus,
++    DirectConversationRoute,
++    emit_delivery_receipt,
+ )
+ from hermes_state_runtime import list_session_admissions
+ 
+-from .platforms.base import BasePlatformAdapter, SendResult, validate_media_delivery_path
++from .platforms.base import (
++    MEDIA_TAG_CLEANUP_RE, BasePlatformAdapter, SendResult, _delete_spans, _mask_media_scan_text,
++    _normalize_media_tag_path, validate_media_delivery_path,
++)
+ from .session import SessionSource
+ from .session_authorities import served_profile_name
+ from .session_cron import owner_for_home
+ 
+ logger = logging.getLogger(__name__)
++_IMAGE_IDENTITY_MARKER = "background-image-task"
++
++_MARKDOWN_IMAGE_REFERENCE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
++_HTML_IMAGE_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
++_HTML_IMAGE_SOURCE = re.compile(r"\bsrc\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))", re.IGNORECASE)
+ 
+ _DELIVERY_SCHEMA = """
+ CREATE TABLE IF NOT EXISTS detached_delivery (
+@@ -45,6 +61,7 @@ class OutboundCandidate:
+     text: str
+     attachment: Path | None = None
+     attachment_root: Path | None = None
++    image_task: BackgroundImageTask | None = None
+ 
+ 
+ def verified_delivery_source(authority: Any, home: Path, route: DirectConversationRoute) -> SessionSource:
+@@ -68,14 +85,13 @@ def _snapshot(authority: Any, route: DirectConversationRoute) -> ConversationSna
+     admissions = list_session_admissions(authority.db, session_id=route.session_id, pending_only=False)
+     revision = authority.db.conversation_revision(route.session_id, include_ancestors=True)
+     last_admission = max((int(row["seq"]) for row in admissions), default=0)
+-    clean = tuple(
+-        {"role": message["role"], "content": message["content"]}
+-        for message in rows
++    safe_rows = [message for message in rows
+         if message.get("role") in ("user", "assistant") and isinstance(message.get("content"), str)
+         and message["content"].strip() and not message.get("tool_calls")
+         and not message["content"].startswith("[Cron delivery:")
+-    )
+-    return ConversationSnapshot(route, (revision, last_admission), clean[-12:])
++    ]
++    history = tuple({"role": row["role"], "content": row["content"]} for row in safe_rows[-12:])
++    return ConversationSnapshot(route, (revision, last_admission), history)
+ 
+ 
+ def capture_bound_conversation(home: Path, route: DirectConversationRoute) -> ConversationSnapshot:
+@@ -109,10 +125,11 @@ def _reconcile_pending_results(home: Path) -> None:
+         try:
+             with closing(_connect(home)) as connection, connection:
+                 for delivery_id, result in pending:
++                    state = "retryable" if result.retry_caption is not None else result.status
+                     connection.execute(
+                         "UPDATE detached_delivery SET status=?,message_id=?,delivered_at=?,error=? "
+                         "WHERE delivery_id=? AND status<>'delivered'",
+-                        (result.status, result.message_id, result.delivered_at, result.error, delivery_id),
++                        (state, result.message_id, result.delivered_at, result.error, delivery_id),
+                     )
+                     flushed.append((delivery_id, result))
+         except sqlite3.Error:
+@@ -123,31 +140,35 @@ def _reconcile_pending_results(home: Path) -> None:
+                 del _pending_results[(home, delivery_id)]
+ 
+ 
+-def _claim(home: Path, key: str, identity: str) -> sqlite3.Row | None:
++def _claim(
++    home: Path, key: str, identity: str, *, retry_identity: str | None = None,
++) -> sqlite3.Row | None:
+     with _BACKGROUND_IMAGE_RECEIPT_LOCK:
+         _reconcile_pending_results(home)
+         with closing(_connect(home)) as connection, connection:
+             connection.execute("BEGIN IMMEDIATE")
+             row = connection.execute("SELECT * FROM detached_delivery WHERE delivery_id=?", (key,)).fetchone()
+             if row is not None and row["identity"] != identity:
+-                raise PermissionError("Delivery id already belongs to a different candidate")
+-            if row is not None and row["status"] != "failed":
++                if not (row["status"] == "retryable" and retry_identity == row["identity"]):
++                    raise PermissionError("Delivery id already belongs to a different candidate")
++            if row is not None and row["status"] not in {"failed", "retryable"}:
+                 return row
+             connection.execute(
+                 "INSERT INTO detached_delivery(delivery_id,identity,status) VALUES (?,?,'sending') "
+-                "ON CONFLICT(delivery_id) DO UPDATE SET status='sending',error=''",
++                "ON CONFLICT(delivery_id) DO UPDATE SET identity=excluded.identity,status='sending',error=''",
+                 (key, identity),
+             )
+             return None
+ 
+ 
+ def _set_result(home: Path, key: str, result: BoundDeliveryResult) -> None:
++    state = "retryable" if result.retry_caption is not None else result.status
+     with _BACKGROUND_IMAGE_RECEIPT_LOCK:
+         with closing(_connect(home)) as connection, connection:
+             connection.execute(
+                 "UPDATE detached_delivery SET status=?,message_id=?,delivered_at=?,error=? "
+                 "WHERE delivery_id=? AND status<>'delivered'",
+-                (result.status, result.message_id, result.delivered_at, result.error, key),
++                (state, result.message_id, result.delivered_at, result.error, key),
+             )
+         _pending_results.pop((home.resolve(), key), None)
+ 
+@@ -182,12 +203,163 @@ def _media(home: Path, candidate: OutboundCandidate) -> str | None:
+     return allowed
+ 
+ 
++def _prepare_candidate(
++    home: Path, candidate: OutboundCandidate,
++) -> tuple[str, str | None, str]:
++    media = _media(home, candidate)
++    clean = _remove_verified_image_reference(candidate.text.strip(), media)
++    clean = redact_sensitive_text(clean, force=True).strip()
++    if not clean and media is None:
++        raise ValueError("Cannot deliver an empty detached candidate")
++    image_task = candidate.image_task
++    if image_task is not None:
++        from tools.background_image import get_background_image
++
++        expected_media = str(Path(image_task.path).resolve()) if image_task.path else None
++        if (
++            candidate.delivery_id != f"image:{image_task.id}"
++            or get_background_image(home, image_task.id) != image_task
++            or image_task.status not in {"ready", "failed"}
++            or not _same_image_route(candidate.snapshot.route, image_task.route)
++            or media != expected_media
++        ):
++            raise PermissionError("Background image task does not match the bound delivery")
++    identity_fields: list[Any] = [
++        candidate.snapshot.route.profile, candidate.snapshot.route.session_id,
++        candidate.snapshot.route.session_key, clean, media,
++    ]
++    if image_task is not None:
++        identity_fields.append([_IMAGE_IDENTITY_MARKER, image_task.id])
++    return clean, media, json.dumps(identity_fields, ensure_ascii=False)
++
++
++def _retryable_identity(existing: sqlite3.Row | None, identity: str, image_task: BackgroundImageTask | None) -> str | None:
++    if existing is None or existing["identity"] == identity:
++        return None
++    if image_task is None or existing["status"] != "retryable":
++        raise PermissionError("Delivery id already belongs to a different candidate")
++    previous_identity = json.loads(existing["identity"])
++    if len(previous_identity) != 6 or previous_identity[5] != [_IMAGE_IDENTITY_MARKER, image_task.id]:
++        raise PermissionError("Retry does not match a typed image delivery")
++    previous_profile, _previous_session, previous_key, previous_text, previous_media = previous_identity[:5]
++    candidate_identity = json.loads(identity)
++    profile, _session, session_key, text, media = candidate_identity[:5]
++    if (previous_profile, previous_key, previous_text, previous_media) != (profile, session_key, text, media):
++        raise PermissionError("Retry does not match the persisted image delivery")
++    return existing["identity"]
++
++
++def _persist_unattempted_image_retry(
++    home: Path, candidate: OutboundCandidate, error: str,
++) -> BoundDeliveryResult:
++    """Keep a verified background image retryable when no Gateway owns its home."""
++    if candidate.image_task is None:
++        return BoundDeliveryResult("failed", error=error)
++    clean, _media, identity = _prepare_candidate(home, candidate)
++    with _BACKGROUND_IMAGE_RECEIPT_LOCK:
++        with closing(_connect(home)) as connection, connection:
++            connection.execute("BEGIN IMMEDIATE")
++            existing = connection.execute(
++                "SELECT * FROM detached_delivery WHERE delivery_id=?", (candidate.delivery_id,),
++            ).fetchone()
++            retry_identity = _retryable_identity(existing, identity, candidate.image_task)
++            if existing is not None and existing["status"] in {"sending", "unknown", "delivered"}:
++                return BoundDeliveryResult("unknown", error=existing["error"] or "Earlier delivery has no confirmed outcome")
++            if existing is not None and existing["status"] == "failed":
++                return BoundDeliveryResult("failed", error=existing["error"] or "Earlier delivery failed")
++            if existing is None:
++                connection.execute(
++                    "INSERT INTO detached_delivery(delivery_id,identity,status,error) VALUES (?,?,'retryable',?)",
++                    (candidate.delivery_id, identity, error),
++                )
++            else:
++                connection.execute(
++                    "UPDATE detached_delivery SET identity=?,status='retryable',message_id='',delivered_at=NULL,"
++                    "error=?,projected=0 WHERE delivery_id=? AND status='retryable'",
++                    (identity if retry_identity is not None else existing["identity"], error, candidate.delivery_id),
++                )
++    return BoundDeliveryResult("failed", error=error, retry_caption=clean)
++
++
++def _same_verified_local_image(reference: str, media: str) -> bool:
++    """Match a local image reference to the already verified native attachment path."""
++    reference = _normalize_media_tag_path(reference)
++    path = Path(reference)
++    if path.is_absolute():
++        referenced_path = path
++    else:
++        scheme = reference.lower()
++        if scheme.startswith("file:///"):
++            value = unquote(reference[len("file://"):])
++        elif scheme.startswith("file://localhost/"):
++            value = unquote(reference[len("file://localhost"):])
++        else:
++            return False
++        if re.match(r"^/[A-Za-z]:/", value):
++            value = value[1:]
++        referenced_path = Path(value)
++    return os.path.normcase(os.path.normpath(str(referenced_path))) == os.path.normcase(os.path.normpath(media))
++
++
++def _remove_verified_image_reference(text: str, media: str | None) -> str:
++    """Remove image markup only when it names the native file this send already verified."""
++    if media is None:
++        return text
++    spans: list[tuple[int, int]] = []
++    masked = _mask_media_scan_text(text)
++    for match in _MARKDOWN_IMAGE_REFERENCE.finditer(masked):
++        if _same_verified_local_image(match.group(1), media):
++            spans.append(match.span())
++    for tag in _HTML_IMAGE_TAG.finditer(masked):
++        source = _HTML_IMAGE_SOURCE.search(tag.group())
++        if source is None:
++            continue
++        reference = next(value for value in source.groups() if value is not None)
++        if _same_verified_local_image(reference, media):
++            spans.append(tag.span())
++    for match in MEDIA_TAG_CLEANUP_RE.finditer(masked):
++        if _same_verified_local_image(match.group("path"), media):
++            spans.append(match.span())
++    if not spans:
++        return text
++    return re.sub(r"\n{3,}", "\n\n", _delete_spans(text, spans))
++
++
++def _same_image_route(left: DirectConversationRoute, right: DirectConversationRoute) -> bool:
++    return (
++        left.profile, left.platform, left.sender_id, left.sender_id_alt, left.chat_id,
++        left.scope_id, left.thread_id, left.session_key,
++    ) == (
++        right.profile, right.platform, right.sender_id, right.sender_id_alt, right.chat_id,
++        right.scope_id, right.thread_id, right.session_key,
++    )
++
++
+ def _project(
+     authority: Any, home: Path, candidate: OutboundCandidate, result: BoundDeliveryResult,
+     clean_text: str, media: str | None, *, already_projected: bool = False,
+ ) -> None:
++    with _BACKGROUND_IMAGE_RECEIPT_LOCK:
++        projection = _project_locked(authority, home, candidate, result, clean_text, media,
++                                     already_projected=already_projected)
++    if projection is not None:
++        emit_delivery_receipt(projection)
++
++
++def _project_locked(
++    authority: Any, home: Path, candidate: OutboundCandidate, result: BoundDeliveryResult,
++    clean_text: str, media: str | None, *, already_projected: bool = False,
++) -> DeliveryReceipt | None:
+     if already_projected or result.delivered_at is None:
+-        return
++        return None
++    with closing(_connect(home)) as connection:
++        settled = connection.execute(
++            "SELECT status, message_id, projected FROM detached_delivery WHERE delivery_id=?",
++            (candidate.delivery_id,),
++        ).fetchone()
++    if (settled is None or settled["status"] != "delivered" or settled["projected"]
++            or settled["message_id"] != result.message_id):
++        return None
+     route = candidate.snapshot.route
+     if not authority.db.has_platform_message_id(route.session_id, result.message_id):
+         metadata = {"images": [media]} if media is not None else {}
+@@ -202,14 +374,15 @@ def _project(
+             (candidate.delivery_id,),
+         ).rowcount
+     if changed:
+-        emit_delivery_receipt(DeliveryReceipt(
++        return DeliveryReceipt(
+             session_id=route.session_id, platform=route.platform, chat_id=route.chat_id,
+             delivered_text=clean_text, delivered_at=result.delivered_at, clean_text=clean_text,
+             chat_type="dm", sender_id=route.sender_id, sender_id_alt=route.sender_id_alt,
+             turn_id=candidate.delivery_id, message_id=result.message_id, profile=route.profile,
+             scope_id=route.scope_id, session_key=route.session_key, thread_id=route.thread_id,
+             has_native_image=media is not None, metadata={"detached_delivery": True},
+-        ))
++        )
++    return None
+ 
+ 
+ async def _deliver(
+@@ -217,12 +390,8 @@ async def _deliver(
+ ) -> BoundDeliveryResult:
+     route = candidate.snapshot.route
+     source = verified_delivery_source(authority, home, route)
+-    media = _media(home, candidate)
+-    clean = redact_sensitive_text(candidate.text.strip(), force=True)
+-    if not clean and media is None:
+-        raise ValueError("Cannot deliver an empty detached candidate")
+-    identity = json.dumps([route.profile, route.session_id, route.session_key, clean, media], ensure_ascii=False)
+-
++    clean, media, identity = _prepare_candidate(home, candidate)
++    image_task = candidate.image_task
+     if not candidate.delivery_id:
+         raise ValueError("Detached delivery id is required")
+     _reconcile_pending_results(home)
+@@ -230,8 +399,7 @@ async def _deliver(
+         existing = connection.execute(
+             "SELECT * FROM detached_delivery WHERE delivery_id=?", (candidate.delivery_id,),
+         ).fetchone()
+-    if existing is not None and existing["identity"] != identity:
+-        raise PermissionError("Delivery id already belongs to a different candidate")
++    retry_identity = _retryable_identity(existing, identity, image_task)
+     if existing is not None and existing["status"] == "delivered":
+         result = BoundDeliveryResult("delivered", existing["message_id"], existing["delivered_at"], delivered_text=clean)
+         _project(authority, home, candidate, result, clean, media, already_projected=bool(existing["projected"]))
+@@ -244,15 +412,15 @@ async def _deliver(
+ 
+     adapter: BasePlatformAdapter | None = authority.runner._delivery_adapter_for(source)
+     if adapter is None:
+-        return BoundDeliveryResult("failed", error="Bound transport is unavailable")
++        return _persist_unattempted_image_retry(home, candidate, "Bound transport is unavailable")
+     if media is not None and type(adapter).send_image_file is BasePlatformAdapter.send_image_file:
+         return BoundDeliveryResult("failed", error="Bound transport cannot send images")
+-    previous = _claim(home, candidate.delivery_id, identity)
++    previous = _claim(home, candidate.delivery_id, identity, retry_identity=retry_identity)
+     if previous is not None:
+         # The live owner loop serializes the checks and claim before its first await. A concurrent
+         # call or a recovered process must not interpret a sending row as a safe retry.
+         return BoundDeliveryResult("unknown", error="Earlier delivery has no confirmed outcome")
+-    metadata = authority.runner._thread_metadata_for_source(source)
++    metadata = {**(authority.runner._thread_metadata_for_source(source) or {}), "detached_delivery_id": candidate.delivery_id}
+     settled = False
+     try:
+         try:
+@@ -268,7 +436,10 @@ async def _deliver(
+             if response.success and response.message_id and not BasePlatformAdapter._is_partial_delivery(response):
+                 result = BoundDeliveryResult("delivered", response.message_id, time.time(), delivered_text=clean)
+             elif not response.success and response.error_kind in {"too_long", "bad_format", "not_found", "forbidden", "rate_limited"}:
+-                result = BoundDeliveryResult("failed", error=response.error or response.error_kind)
++                result = BoundDeliveryResult(
++                    "failed", error=response.error or response.error_kind,
++                    retry_caption=clean if response.error_kind == "rate_limited" else None,
++                )
+             else:
+                 result = BoundDeliveryResult("unknown", error=response.error or "Platform did not confirm delivery")
+         _persist_delivery_result(home, candidate.delivery_id, result)
+@@ -298,7 +469,7 @@ def deliver_bound_candidate(
+     _reconcile_pending_results(home)
+     owner = owner_for_home(home)
+     if owner is None:
+-        return BoundDeliveryResult("failed", error="No live Gateway owns the conversation")
++        return _persist_unattempted_image_retry(home, candidate, "No live Gateway owns the conversation")
+     authority, loop = owner
+     try:
+         running = asyncio.get_running_loop()
+@@ -313,3 +484,213 @@ def deliver_bound_candidate(
+     except TimeoutError:
+         # Let the owner finish and persist the actual outcome. Never cancel and resend.
+         return BoundDeliveryResult("unknown", error="Gateway did not confirm delivery in time")
++
++def detached_delivery_status(home: Path, route: DirectConversationRoute, delivery_id: str) -> BoundDeliveryResult | None:
++    """Read persisted transport evidence, including a late confirmation."""
++    if not (home / "detached_delivery.db").is_file():
++        return None
++    _reconcile_pending_results(home)
++    with closing(_connect(home)) as connection:
++        row = connection.execute("SELECT * FROM detached_delivery WHERE delivery_id=?", (delivery_id,)).fetchone()
++    if row is None:
++        return None
++    identity_fields = json.loads(row["identity"])
++    if len(identity_fields) != 5:
++        return None
++    profile, session_id, session_key, text, _ = identity_fields
++    if (profile, session_id, session_key) != (route.profile, route.session_id, route.session_key):
++        return None
++    state = row["status"]
++    if state == "delivered":
++        return BoundDeliveryResult("delivered", row["message_id"], row["delivered_at"], delivered_text=text)
++    if state == "retryable":
++        return BoundDeliveryResult("failed", error=row["error"], retry_caption=text)
++    return BoundDeliveryResult("failed" if state == "failed" else "unknown", error=row["error"])
++
++
++def accept_detached_delivery_receipt(home: Path, route: DirectConversationRoute, receipt: DeliveryReceipt) -> bool:
++    """Reconcile a transport receipt for a previously claimed send without making another send."""
++    key = receipt.metadata.get("detached_delivery_id")
++    if not isinstance(key, str) or not key or not receipt.transport_confirmed or not receipt.message_id:
++        return False
++    if (
++        (receipt.profile, receipt.session_id, receipt.session_key) != (route.profile, route.session_id, route.session_key)
++        or (receipt.platform, receipt.chat_id, receipt.thread_id) != (route.platform, route.chat_id, route.thread_id)
++        or receipt.delivered_at <= 0
++    ):
++        return False
++    home = home.resolve()
++    bound = owner_for_home(home)
++    if bound is None or not (home / "detached_delivery.db").is_file():
++        return False
++    authority, _ = bound
++    with closing(_connect(home)) as connection:
++        row = connection.execute("SELECT * FROM detached_delivery WHERE delivery_id=?", (key,)).fetchone()
++    if row is None or row["status"] not in ("sending", "unknown", "delivered"):
++        return False
++    identity_fields = json.loads(row["identity"])
++    if len(identity_fields) != 5:
++        return False
++    profile, session_id, session_key, text, media = identity_fields
++    if (
++        (profile, session_id, session_key) != (route.profile, route.session_id, route.session_key)
++        or (receipt.clean_text or receipt.delivered_text) != text
++        or receipt.has_native_image != bool(media)
++        or (row["message_id"] and row["message_id"] != receipt.message_id)
++    ):
++        return False
++    try:
++        verified_delivery_source(authority, home, route)
++    except PermissionError:
++        return False
++    delivered_at = row["delivered_at"] if row["status"] == "delivered" else receipt.delivered_at
++    result = BoundDeliveryResult("delivered", receipt.message_id, delivered_at, delivered_text=text)
++    _set_result(home, key, result)
++    candidate = OutboundCandidate(key, ConversationSnapshot(route, ((), 0), ()), text)
++    _project(authority, home, candidate, result, text, media, already_projected=bool(row["projected"]))
++    return True
++
++
++def accept_background_image_receipt(
++    home: Path, task: BackgroundImageTask, receipt: DeliveryReceipt,
++) -> bool:
++    """Serialize image receipt reconciliation so one confirmed ID projects at most once."""
++    with _BACKGROUND_IMAGE_RECEIPT_LOCK:
++        accepted, projection = _accept_background_image_receipt(home, task, receipt)
++    if projection is not None:
++        emit_delivery_receipt(projection)
++    return accepted
++
++
++def _accept_background_image_receipt(
++    home: Path, task: BackgroundImageTask, receipt: DeliveryReceipt,
++) -> tuple[bool, DeliveryReceipt | None]:
++    """Accept an image receipt only for its persisted job and exact transport attempt."""
++    from tools.background_image import get_background_image
++    from .direct_conversation import find_direct_conversation
++    from hermes_host_contracts import DirectConversationIdentity
++
++    home = home.resolve()
++    stored = get_background_image(home, task.id)
++    if stored is None or stored != task or not receipt.transport_confirmed or not receipt.message_id:
++        return False, None
++    route = task.route
++    delivery_id = f"image:{task.id}"
++    if (
++        receipt.metadata.get("detached_delivery_id") != delivery_id
++        or receipt.profile != route.profile or receipt.session_key != route.session_key
++        or receipt.platform != route.platform or receipt.chat_id != route.chat_id
++        or receipt.thread_id != route.thread_id or receipt.scope_id != route.scope_id
++        or receipt.sender_id != route.sender_id or receipt.sender_id_alt != route.sender_id_alt
++        or receipt.chat_type != "dm" or receipt.is_bot is True
++        or not receipt.session_id or receipt.delivered_at <= 0
++    ):
++        return False, None
++    owned = owner_for_home(home)
++    if owned is None:
++        return False, None
++    authority, _ = owned
++    try:
++        current = find_direct_conversation(home, DirectConversationIdentity(
++            profile=route.profile, platform=route.platform,
++            actor_ids=frozenset(value for value in (route.sender_id, route.sender_id_alt) if value),
++            scope_id=route.scope_id, session_key=route.session_key,
++        ))
++    except (PermissionError, RuntimeError, ValueError):
++        return False, None
++    if current is None or (
++        current.profile, current.platform, current.session_key, current.chat_id,
++        current.thread_id, current.scope_id, current.sender_id, current.sender_id_alt,
++    ) != (
++        route.profile, route.platform, route.session_key, route.chat_id,
++        route.thread_id, route.scope_id, route.sender_id, route.sender_id_alt,
++    ):
++        return False, None
++    if not (home / "detached_delivery.db").is_file():
++        return False, None
++    with closing(_connect(home)) as connection:
++        row = connection.execute("SELECT * FROM detached_delivery WHERE delivery_id=?", (delivery_id,)).fetchone()
++    if row is None or row["status"] not in ("sending", "unknown", "delivered"):
++        return False, None
++    identity_fields = json.loads(row["identity"])
++    if len(identity_fields) != 6 or identity_fields[5] != [_IMAGE_IDENTITY_MARKER, task.id]:
++        return False, None
++    profile, attempted_session, session_key, text, media = identity_fields[:5]
++    expected_media = str(Path(task.path).resolve()) if task.path else None
++    if (
++        (profile, session_key) != (route.profile, route.session_key)
++        or attempted_session != receipt.session_id or media != expected_media
++        or (receipt.clean_text or receipt.delivered_text) != text
++        or receipt.has_native_image != bool(media)
++        or (row["message_id"] and row["message_id"] != receipt.message_id)
++    ):
++        return False, None
++    if row["status"] == "delivered" and row["projected"]:
++        return True, None
++    delivered_at = row["delivered_at"] if row["status"] == "delivered" else receipt.delivered_at
++    result = BoundDeliveryResult("delivered", receipt.message_id, delivered_at, delivered_text=text)
++    _set_result(home, delivery_id, result)
++    candidate = OutboundCandidate(
++        delivery_id, ConversationSnapshot(
++            DirectConversationRoute(
++                route.profile, route.platform, route.sender_id, route.sender_id_alt,
++                route.chat_id, route.scope_id, route.thread_id, route.session_key, attempted_session,
++            ), ((), 0), (),
++        ), text, image_task=task,
++    )
++    projection = _project_locked(
++        authority, home, candidate, result, text, media, already_projected=bool(row["projected"]),
++    )
++    return True, projection
++
++
++def background_image_status(
++    home: Path, task: BackgroundImageTask, delivery_id: str,
++) -> BoundDeliveryResult | None:
++    """Read an image attempt only when its stored job and stable route agree."""
++    from tools.background_image import get_background_image
++    from .direct_conversation import find_direct_conversation
++    from hermes_host_contracts import DirectConversationIdentity
++
++    if delivery_id != f"image:{task.id}" or get_background_image(home, task.id) != task:
++        return None
++    if not (home / "detached_delivery.db").is_file():
++        return None
++    _reconcile_pending_results(home)
++    with closing(_connect(home)) as connection:
++        row = connection.execute("SELECT * FROM detached_delivery WHERE delivery_id=?", (delivery_id,)).fetchone()
++    if row is None:
++        return None
++    identity_fields = json.loads(row["identity"])
++    if len(identity_fields) != 6 or identity_fields[5] != [_IMAGE_IDENTITY_MARKER, task.id]:
++        return None
++    profile, session_id, session_key, text, _media_path = identity_fields[:5]
++    route = task.route
++    expected_media = str(Path(task.path).resolve()) if task.path else None
++    if (
++        (profile, session_key) != (route.profile, route.session_key)
++        or not session_id or _media_path != expected_media
++    ):
++        return None
++    try:
++        current = find_direct_conversation(home, DirectConversationIdentity(
++            profile=route.profile, platform=route.platform,
++            actor_ids=frozenset(value for value in (route.sender_id, route.sender_id_alt) if value),
++            scope_id=route.scope_id, session_key=route.session_key,
++        ))
++    except (PermissionError, RuntimeError, ValueError):
++        return None
++    if current is None or (
++        current.profile, current.platform, current.session_key, current.chat_id,
++        current.thread_id, current.scope_id, current.sender_id, current.sender_id_alt,
++    ) != (
++        route.profile, route.platform, route.session_key, route.chat_id,
++        route.thread_id, route.scope_id, route.sender_id, route.sender_id_alt,
++    ):
++        return None
++    state = row["status"]
++    if state == "delivered":
++        return BoundDeliveryResult("delivered", row["message_id"], row["delivered_at"], delivered_text=text)
++    if state == "retryable":
++        return BoundDeliveryResult("failed", error=row["error"], retry_caption=text)
++    return BoundDeliveryResult("failed" if state == "failed" else "unknown", error=row["error"])
+diff --git a/gateway/session_cron.py b/gateway/session_cron.py
+index 1fa6f65af..d38bd1d67 100644
+--- a/gateway/session_cron.py
++++ b/gateway/session_cron.py
+@@ -42,7 +42,7 @@ def owner_for_home(home):
+     return None
+ 
+ 
+-def _has_live_inbound_work_on_owner(authority) -> bool:
++def _has_live_inbound_work_on_owner(authority, include_background_images: bool) -> bool:
+     """Owner-loop-only check for in-flight profile messaging sessions/delegations."""
+     from gateway.config import Platform
+     from hermes_test_isolation import is_test_session
+@@ -63,14 +63,16 @@ def _has_live_inbound_work_on_owner(authority) -> bool:
+             session_key=str(live.route or ""), parent_session_id=str(session_id),
+         ):
+             return True
+-    return False
++    from tools.background_image import has_active_background_images
+ 
++    return include_background_images and has_active_background_images(Path(authority.db.db_path).resolve().parent)
+ 
+-async def _profile_live_inbound_work_on_owner(authority) -> bool:
+-    return _has_live_inbound_work_on_owner(authority)
+ 
++async def _profile_live_inbound_work_on_owner(authority, include_background_images: bool) -> bool:
++    return _has_live_inbound_work_on_owner(authority, include_background_images)
+ 
+-def profile_has_live_inbound_work(home: Path) -> bool:
++
++def profile_has_live_inbound_work(home: Path, *, include_background_images: bool = True) -> bool:
+     """Whether this profile's owned Gateway has active messaging work.
+ 
+     The session table belongs to its event loop, so cross-thread callers marshal the
+@@ -84,12 +86,12 @@ def profile_has_live_inbound_work(home: Path) -> bool:
+     authority, loop = owner
+     try:
+         if asyncio.get_running_loop() is loop:
+-            return _has_live_inbound_work_on_owner(authority)
++            return _has_live_inbound_work_on_owner(authority, include_background_images)
+     except RuntimeError:
+         pass
+     try:
+         return bool(asyncio.run_coroutine_threadsafe(
+-            _profile_live_inbound_work_on_owner(authority), loop,
++            _profile_live_inbound_work_on_owner(authority, include_background_images), loop,
+         ).result(timeout=5))
+     except (RuntimeError, TimeoutError):
+         return True
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index 47dedc8a4..e3bc03988 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -30,7 +30,7 @@ import sqlite3
+ import threading
+ import time
+ import weakref
+-from typing import Any, Callable, Collection, Iterable, Iterator, Literal, Mapping, Optional, Protocol, Sequence, TypeVar
++from typing import Any, Callable, Collection, Generator, Iterable, Iterator, Literal, Mapping, Optional, Protocol, Sequence, TypeVar
+ 
+ from hermes_constants import get_hermes_home, get_process_hermes_home
+ 
+@@ -81,6 +81,7 @@ class BoundDeliveryResult:
+     delivered_at: float | None = None
+     error: str = ""
+     delivered_text: str = ""
++    retry_caption: str | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -88,6 +89,37 @@ class DetachedTurnResult:
+     text: str
+     messages: tuple[Mapping[str, Any], ...]
+ 
++
++ImageSource = Literal["requested", "autonomous"]
++
++
++@dataclass(frozen=True)
++class BackgroundImageGrant:
++    route: DirectConversationRoute
++    owner: str
++    kind: ImageSource
++    quota_key: str = ""
++    daily_limit: int = 0
++    reference_roots: tuple[Path, ...] = ()
++
++
++@dataclass(frozen=True)
++class BackgroundImageTask:
++    id: str
++    owner: str
++    route: DirectConversationRoute
++    kind: ImageSource
++    prompt: str
++    status: str
++    created: float
++    updated: float
++    path: str
++    error: str
++
++
++ImagePolicy = Callable[["TurnEnvelope"], BackgroundImageGrant | None]
++Prelude = Generator[tuple[str, str, dict], Optional[str], None]
++
+ _REGISTRY_LOCK = threading.RLock()
+ _ProfileCallback = TypeVar("_ProfileCallback")
+ 
+@@ -859,27 +891,95 @@ def find_bound_direct_conversation(
+ def run_profile_restricted_turn(
+     home: Path, *, instructions: str, policy: RestrictedTurnPolicy, session_id: str,
+     task_id: str, toolsets: tuple[str, ...], parent: ConversationSnapshot | None = None,
++    prelude: Prelude | None = None,
+ ) -> DetachedTurnResult:
+     from agent.detached_turn import DetachedTurnRequest
+     from gateway.profile_detached_turn import ProfileDetachedRun, run_profile_detached_turn
+ 
+-    request = DetachedTurnRequest(instructions=instructions, policy=policy, task_id=task_id)
++    request = DetachedTurnRequest(instructions=instructions, policy=policy, task_id=task_id, prelude=prelude)
+     plan = ProfileDetachedRun(
+         request=request, detached_session_id=session_id, toolsets=toolsets, parent=parent,
+     )
+     return run_profile_detached_turn(Path(home).resolve(), plan)
+ 
+ 
++def register_background_image_policy(home: Path, handler: ImagePolicy) -> Callable[[], None]:
++    from tools.background_image import register_background_image_policy as register
++
++    return register(home, handler)
++
++
++def list_background_images(home: Path, *, owner: str = "") -> tuple[BackgroundImageTask, ...]:
++    from tools.background_image import list_background_images as list_images
++
++    return list_images(home, owner=owner)
++
++
++def get_background_image(home: Path, task_id: str) -> BackgroundImageTask | None:
++    """Read one persisted image task by its durable identifier."""
++    from tools.background_image import get_background_image as get_image
++
++    return get_image(Path(home).resolve(), task_id)
++
++
++def image_artifact_root(home: Path) -> Path:
++    from tools.background_image import image_artifact_root as artifact_root
++
++    return artifact_root(home)
++
++
++def settle_background_image(
++    home: Path, task: BackgroundImageTask, *,
++    status: Literal["delivered", "retained", "reported", "unknown", "delivery_failed", "generation_failed"],
++    error: str | None = None,
++) -> bool:
++    from tools.background_image import settle_background_image as settle
++
++    return settle(home, task, status=status, error=error)
++
++
++def detached_delivery_status(
++    home: Path, route: DirectConversationRoute, delivery_id: str,
++) -> BoundDeliveryResult | None:
++    from gateway.detached_delivery import detached_delivery_status as get_status
++
++    return get_status(home, route, delivery_id)
++
++
++def accept_detached_delivery_receipt(
++    home: Path, route: DirectConversationRoute, receipt: DeliveryReceipt,
++) -> bool:
++    from gateway.detached_delivery import accept_detached_delivery_receipt as accept_receipt
++
++    return accept_receipt(home, route, receipt)
++
++
++def accept_background_image_delivery_receipt(
++    home: Path, task: BackgroundImageTask, receipt: DeliveryReceipt,
++) -> bool:
++    """Reconcile a background image receipt against its durable job and dispatch."""
++    from gateway.detached_delivery import accept_background_image_receipt
++    return accept_background_image_receipt(Path(home).resolve(), task, receipt)
++
++
++def background_image_delivery_status(
++    home: Path, task: BackgroundImageTask, delivery_id: str,
++) -> BoundDeliveryResult | None:
++    """Read one image dispatch outcome after validating its durable job identity."""
++    from gateway.detached_delivery import background_image_status
++    return background_image_status(Path(home).resolve(), task, delivery_id)
++
++
+ def deliver_bound_direct_message(
+     home: Path, parent: ConversationSnapshot, *, delivery_id: str, text: str,
+     still_allowed: Callable[[], bool], attachment: Path | None = None,
+-    attachment_root: Path | None = None,
++    attachment_root: Path | None = None, image_task: BackgroundImageTask | None = None,
+ ) -> BoundDeliveryResult:
+     from gateway.detached_delivery import OutboundCandidate, deliver_bound_candidate
+ 
+     candidate = OutboundCandidate(
+         delivery_id=delivery_id, snapshot=parent, text=text,
+-        attachment=attachment, attachment_root=attachment_root,
++        attachment=attachment, attachment_root=attachment_root, image_task=image_task,
+     )
+     return deliver_bound_candidate(Path(home).resolve(), candidate, still_allowed=still_allowed)
+ 
+@@ -916,7 +1016,7 @@ CronPreDeliveryGate = Callable[
+ ]
+ 
+ 
+-def profile_has_live_inbound_work(home: Path) -> bool:
++def profile_has_live_inbound_work(home: Path, *, include_background_images: bool = True) -> bool:
+     """Return whether this profile has a live messaging turn or async delegation.
+ 
+     This is a small profile-scoped host query for plugin policy gates. It intentionally
+@@ -924,7 +1024,7 @@ def profile_has_live_inbound_work(home: Path) -> bool:
+     """
+     from gateway.session_cron import profile_has_live_inbound_work as query
+ 
+-    return query(Path(home))
++    return query(Path(home), include_background_images=include_background_images)
+ 
+ 
+ ProfileClockTick = Callable[[float, bool], None]
+diff --git a/tests/tools/test_background_image_lifecycle.py b/tests/tools/test_background_image_lifecycle.py
+new file mode 100644
+index 000000000..f3e86b0a0
+--- /dev/null
++++ b/tests/tools/test_background_image_lifecycle.py
+@@ -0,0 +1,421 @@
++"""Background image terminal states must match the outcome that was observed."""
++
++from __future__ import annotations
++
++from dataclasses import asdict
++import json
++import sqlite3
++import time
++from pathlib import Path
++from typing import TYPE_CHECKING
++
++if TYPE_CHECKING:
++    from hermes_host_contracts import BackgroundImageTask
++
++
++def _task(home: Path, task_id: str, status: str) -> BackgroundImageTask:
++    from gateway.direct_conversation import DirectConversationRoute
++    from hermes_host_contracts import BackgroundImageTask
++
++    route = DirectConversationRoute(
++        "default", "qqbot", "fixture-owner", "", "fixture-chat", "", "",
++        "agent:main:qqbot:dm:fixture-chat", "fixture-session",
++    )
++    now = time.time()
++    with sqlite3.connect(home / "background_images.db") as db:
++        db.execute(
++            """CREATE TABLE IF NOT EXISTS background_images (
++                id TEXT PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, owner TEXT NOT NULL,
++                route TEXT NOT NULL, kind TEXT NOT NULL, quota_key TEXT NOT NULL, prompt TEXT NOT NULL,
++                payload TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
++                worker TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT ''
++            )""",
++        )
++        db.execute(
++            """INSERT INTO background_images
++               (id,request_key,owner,route,kind,quota_key,prompt,payload,status,created,updated,path,error)
++               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
++            (task_id, f"request:{task_id}", "fixture-owner", json.dumps(asdict(route)), "autonomous", "",
++             "fixture prompt", "{}", status, now, now, "", "fixture failure" if status == "failed" else ""),
++        )
++    return BackgroundImageTask(
++        task_id, "fixture-owner", route, "autonomous", "fixture prompt", status,
++        now, now, "", "fixture failure" if status == "failed" else "",
++    )
++
++
++def test_failed_generation_cannot_be_settled_as_retained_but_success_can(tmp_path: Path) -> None:
++    from tools.background_image import get_background_image, settle_background_image
++
++    home = tmp_path / "hermes-home"
++    home.mkdir()
++    ready = _task(home, "ready-image", "ready")
++    failed = _task(home, "failed-image", "failed")
++
++    assert settle_background_image(home, ready, status="retained") is True
++    retained = get_background_image(home, ready.id)
++    assert retained is not None
++    assert retained.status == "retained"
++    assert settle_background_image(home, failed, status="retained") is False
++    still_failed = get_background_image(home, failed.id)
++    assert still_failed is not None
++    assert still_failed.status == "failed"
++    assert settle_background_image(home, failed, status="generation_failed") is True
++    terminal_failure = get_background_image(home, failed.id)
++    assert terminal_failure is not None
++    assert terminal_failure.status == "generation_failed"
++
++
++def _background_grant():
++    from gateway.direct_conversation import DirectConversationRoute
++    from tools.background_image import BackgroundImageGrant
++
++    route = DirectConversationRoute(
++        "default", "qqbot", "fixture-owner", "", "fixture-chat", "", "",
++        "agent:main:qqbot:dm:fixture-chat", "fixture-session",
++    )
++    return BackgroundImageGrant(route=route, owner="fixture-owner", kind="autonomous")
++
++
++def test_background_image_worker_preserves_detail_and_settles_non_valueerror_failures(
++    tmp_path, monkeypatch, caplog,
++):
++    import logging
++    from agent import image_gen_registry
++    from agent.image_gen_provider import ImageGenProvider
++    from tools.background_image import (
++        ImageWork,
++        get_background_image,
++        has_active_background_images,
++        submit_background_image,
++    )
++    from tests.waiting import wait_until
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    tmp_path.joinpath("config.yaml").write_text(
++        "image_gen:\n  provider: test-bg-failure\n", encoding="utf-8",
++    )
++
++    class _ScriptedImageProvider(ImageGenProvider):
++        @property
++        def name(self) -> str:
++            return "test-bg-failure"
++
++        def __init__(self) -> None:
++            self.replies: list[dict[str, object]] = [
++                {"success": False, "error_type": "provider_error", "error": "upstream quota details"},
++                {"success": True, "unserializable": object()},
++            ]
++
++        def is_available(self) -> bool:
++            return True
++
++        def generate(self, prompt, aspect_ratio="landscape", *, image_url=None, reference_image_urls=None, **kwargs):
++            return self.replies.pop(0)
++
++    provider = _ScriptedImageProvider()
++    scope = str(tmp_path.resolve())
++    previous = image_gen_registry.snapshot_registration(provider.name, scope=scope)  # type: ignore[attr-defined]
++    image_gen_registry.register_provider(provider, scope=scope)  # type: ignore[attr-defined]
++    grant = _background_grant()
++    try:
++        with caplog.at_level(logging.WARNING):
++            detail_payload = json.loads(submit_background_image(
++                grant,
++                ImageWork(
++                    prompt="first failure",
++                    aspect_ratio="landscape",
++                    upscale=None,
++                    image_url=None,
++                    reference_image_urls=(),
++                    controls={},
++                ),
++                call_id="call-detail",
++                turn_id="turn-1",
++            ))
++            assert detail_payload["success"] is True
++            detail_id = detail_payload["task_id"]
++            wait_until(
++                lambda: (task := get_background_image(tmp_path, detail_id)) is not None and task.status == "failed",
++                timeout=5,
++                what="background image detail failure settles",
++            )
++            detail_task = get_background_image(tmp_path, detail_id)
++            assert detail_task is not None
++            assert detail_task.error == "upstream quota details"
++            assert has_active_background_images(tmp_path) is False
++
++            unexpected_payload = json.loads(submit_background_image(
++                grant,
++                ImageWork(
++                    prompt="second failure",
++                    aspect_ratio="landscape",
++                    upscale=None,
++                    image_url=None,
++                    reference_image_urls=(),
++                    controls={},
++                ),
++                call_id="call-typeerror",
++                turn_id="turn-2",
++            ))
++            assert unexpected_payload["success"] is True
++            unexpected_id = unexpected_payload["task_id"]
++            wait_until(
++                lambda: (task := get_background_image(tmp_path, unexpected_id)) is not None and task.status == "failed",
++                timeout=5,
++                what="background image TypeError failure settles",
++            )
++            unexpected_task = get_background_image(tmp_path, unexpected_id)
++            assert unexpected_task is not None
++            assert "not JSON serializable" in unexpected_task.error
++            assert has_active_background_images(tmp_path) is False
++
++        assert any(
++            record.levelno == logging.WARNING and "Background image failed (ValueError)" in record.message
++            for record in caplog.records
++        )
++        assert any(
++            record.levelno == logging.WARNING and "Background image failed (TypeError)" in record.message
++            for record in caplog.records
++        )
++    finally:
++        image_gen_registry.restore_registration(provider.name, provider, previous, scope=scope)  # type: ignore[attr-defined]
++
++
++def test_background_image_reconciles_terminal_status_after_sqlite_lock_timeout(
++    tmp_path, monkeypatch, caplog,
++):
++    import logging
++    from threading import Event
++    from agent import image_gen_registry
++    from agent.image_gen_provider import ImageGenProvider
++    from tools.background_image import (
++        ImageWork,
++        get_background_image,
++        has_active_background_images,
++        list_background_images,
++        submit_background_image,
++    )
++    from tests.waiting import wait_until
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    tmp_path.joinpath("config.yaml").write_text(
++        "image_gen:\n  provider: test-bg-lock\n", encoding="utf-8",
++    )
++    gen_started = Event()
++    allow_finish = Event()
++
++    class _BlockingImageProvider(ImageGenProvider):
++        @property
++        def name(self) -> str:
++            return "test-bg-lock"
++
++        def is_available(self) -> bool:
++            return True
++
++        def generate(self, prompt, aspect_ratio="landscape", *, image_url=None, reference_image_urls=None, **kwargs):
++            gen_started.set()
++            assert allow_finish.wait(timeout=10)
++            return {"success": False, "error_type": "provider_error", "error": "provider failed under lock"}
++
++    provider = _BlockingImageProvider()
++    scope = str(tmp_path.resolve())
++    previous = image_gen_registry.snapshot_registration(provider.name, scope=scope)  # type: ignore[attr-defined]
++    image_gen_registry.register_provider(provider, scope=scope)  # type: ignore[attr-defined]
++    grant = _background_grant()
++    blocker = None
++    try:
++        with caplog.at_level(logging.WARNING):
++            payload = json.loads(submit_background_image(
++                grant,
++                ImageWork(
++                    prompt="locked terminal update",
++                    aspect_ratio="landscape",
++                    upscale=None,
++                    image_url=None,
++                    reference_image_urls=(),
++                    controls={},
++                ),
++                call_id="call-lock",
++                turn_id="turn-lock",
++            ))
++            task_id = payload["task_id"]
++            assert gen_started.wait(timeout=5)
++            # Hold a real SQLite write transaction on a second connection so _produce's terminal UPDATE hits database is locked.
++            blocker = sqlite3.connect(tmp_path / "background_images.db", isolation_level=None)
++            blocker.execute("BEGIN IMMEDIATE")
++            allow_finish.set()
++            wait_until(
++                lambda: any(
++                    record.levelno == logging.WARNING
++                    and "Failed to persist background image status" in record.message
++                    for record in caplog.records
++                ),
++                timeout=12,
++                what="worker hits real SQLite database-is-locked timeout",
++            )
++            row = blocker.execute("SELECT status FROM background_images WHERE id=?", (task_id,)).fetchone()
++            assert row is not None and row[0] == "running"
++            blocker.execute("ROLLBACK")
++            blocker.close()
++            blocker = None
++
++        wait_until(
++            lambda: has_active_background_images(tmp_path) is False,
++            timeout=5,
++            what="same-process reconciliation flushes locked terminal status",
++        )
++        recovered = get_background_image(tmp_path, task_id)
++        assert recovered is not None
++        assert recovered.status == "failed"
++        assert recovered.error == "provider failed under lock"
++        listed = list_background_images(tmp_path)
++        assert [t.status for t in listed] == ["failed"]
++    finally:
++        if blocker is not None:
++            blocker.close()
++        image_gen_registry.restore_registration(provider.name, provider, previous, scope=scope)  # type: ignore[attr-defined]
++
++
++def run_ready_lock_case(home: Path) -> None:
++    import logging
++    import os
++    from threading import Event
++    from agent import image_gen_registry
++    from agent.image_gen_provider import ImageGenProvider
++    from tools.background_image import (
++        ImageWork,
++        get_background_image,
++        has_active_background_images,
++        list_background_images,
++        submit_background_image,
++    )
++    from tests.waiting import wait_until
++
++    assert Path(os.environ["HERMES_HOME"]).resolve() == home.resolve()
++    home.mkdir(parents=True, exist_ok=True)
++    home.joinpath("config.yaml").write_text(
++        "image_gen:\n  provider: test-bg-ready-lock\n", encoding="utf-8",
++    )
++    source_png = home / "cache" / "images" / "source.png"
++    source_png.parent.mkdir(parents=True, exist_ok=True)
++    source_bytes = b"\x89PNG\r\n\x1a\nready-fixture"
++    source_png.write_bytes(source_bytes)
++
++    gen_started = Event()
++    allow_finish = Event()
++
++    class _BlockingReadyProvider(ImageGenProvider):
++        @property
++        def name(self) -> str:
++            return "test-bg-ready-lock"
++
++        def is_available(self) -> bool:
++            return True
++
++        def generate(self, prompt, aspect_ratio="landscape", *, image_url=None, reference_image_urls=None, **kwargs):
++            gen_started.set()
++            assert allow_finish.wait(timeout=10)
++            return {"success": True, "image": str(source_png)}
++
++    class _WarningCapture(logging.Handler):
++        def __init__(self) -> None:
++            super().__init__(logging.WARNING)
++            self.messages: list[str] = []
++
++        def emit(self, record: logging.LogRecord) -> None:
++            self.messages.append(record.getMessage())
++
++    provider = _BlockingReadyProvider()
++    scope = str(home.resolve())
++    previous = image_gen_registry.snapshot_registration(provider.name, scope=scope)  # type: ignore[attr-defined]
++    image_gen_registry.register_provider(provider, scope=scope)  # type: ignore[attr-defined]
++    grant = _background_grant()
++    blocker = None
++    capture = _WarningCapture()
++    bg_logger = logging.getLogger("tools.background_image")
++    bg_logger.addHandler(capture)
++    try:
++        payload = json.loads(submit_background_image(
++            grant,
++            ImageWork(
++                prompt="locked ready update",
++                aspect_ratio="landscape",
++                upscale=None,
++                image_url=None,
++                reference_image_urls=(),
++                controls={},
++            ),
++            call_id="call-ready-lock",
++            turn_id="turn-ready-lock",
++        ))
++        task_id = payload["task_id"]
++        assert gen_started.wait(timeout=5)
++        blocker = sqlite3.connect(home / "background_images.db", isolation_level=None)
++        blocker.execute("BEGIN IMMEDIATE")
++        allow_finish.set()
++        wait_until(
++            lambda: any("Failed to persist background image status" in msg for msg in capture.messages),
++            timeout=12,
++            what="ready worker hits real SQLite database-is-locked timeout",
++        )
++        # A read/reconcile while the writer lock is still held must not drop _pending_terminal on rollback.
++        during_lock = get_background_image(home, task_id)
++        assert during_lock is not None
++        assert during_lock.status == "running"
++        blocker.execute("ROLLBACK")
++        blocker.close()
++        blocker = None
++
++        recovered = get_background_image(home, task_id)
++        assert recovered is not None
++        assert recovered.status == "ready"
++        assert recovered.path
++        assert Path(recovered.path).is_file()
++        assert Path(recovered.path).read_bytes() == source_bytes
++        assert has_active_background_images(home) is False
++        assert [t.status for t in list_background_images(home)] == ["ready"]
++    finally:
++        bg_logger.removeHandler(capture)
++        if blocker is not None:
++            blocker.close()
++        image_gen_registry.restore_registration(provider.name, provider, previous, scope=scope)  # type: ignore[attr-defined]
++
++
++_REPO_ROOT = Path(__file__).resolve().parents[2]
++
++
++def test_background_image_reconcile_under_lock_preserves_ready_outcome_and_artifact(
++    tmp_path: Path,
++) -> None:
++    import os
++    import subprocess
++    import sys
++
++    home = tmp_path / "hermes-home"
++    home.mkdir(parents=True, exist_ok=True)
++    env = dict(os.environ)
++    env["HERMES_HOME"] = str(home)
++    env["HERMES_TEST_ISOLATION"] = str(home)
++    existing_pp = env.get("PYTHONPATH", "")
++    repo_str = str(_REPO_ROOT)
++    env["PYTHONPATH"] = f"{repo_str}{os.pathsep}{existing_pp}" if existing_pp else repo_str
++    code = (
++        "import sys; "
++        "from pathlib import Path; "
++        "from tests.tools.test_background_image_lifecycle import run_ready_lock_case; "
++        "run_ready_lock_case(Path(sys.argv[1]))"
++    )
++    proc = subprocess.run(
++        [sys.executable, "-c", code, str(home)],
++        cwd=repo_str,
++        env=env,
++        capture_output=True,
++        text=True,
++        timeout=60,
++        check=False,
++    )
++    assert proc.returncode == 0, (
++        f"isolated child failed (rc={proc.returncode}):\n"
++        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
++    )
+diff --git a/tools/background_image.py b/tools/background_image.py
+index cca3a36f1..a018d9a3c 100644
+--- a/tools/background_image.py
++++ b/tools/background_image.py
+@@ -19,13 +19,16 @@ from uuid import uuid4
+ from gateway.direct_conversation import DirectConversationRoute
+ from gateway.platforms.base import validate_media_delivery_path
+ from hermes_constants import get_hermes_home
+-from hermes_host_contracts import TurnEnvelope, current_turn_envelope
++from hermes_host_contracts import (
++    BackgroundImageGrant, BackgroundImageTask, ImagePolicy, current_turn_envelope,
++)
+ 
+ logger = logging.getLogger(__name__)
+ _WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="background-image")
+ _PROCESS = uuid4().hex
+ _lock = RLock()
+ _scheduled: set[tuple[Path, str]] = set()
++_pending_terminal: dict[tuple[Path, str], tuple[str, str, str, float]] = {}
+ _SCHEMA = """
+ CREATE TABLE IF NOT EXISTS background_images (
+     id TEXT PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, route TEXT NOT NULL,
+@@ -34,19 +37,6 @@ CREATE TABLE IF NOT EXISTS background_images (
+     path TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT ''
+ )
+ """
+-ImageSource = Literal["requested", "autonomous"]
+-
+-
+-@dataclass(frozen=True)
+-class BackgroundImageGrant:
+-    route: DirectConversationRoute
+-    owner: str
+-    kind: ImageSource
+-    quota_key: str = ""
+-    daily_limit: int = 0
+-    reference_roots: tuple[Path, ...] = ()
+-
+-
+ @dataclass(frozen=True)
+ class ImageWork:
+     prompt: str
+@@ -57,21 +47,6 @@ class ImageWork:
+     controls: dict[str, Any]
+ 
+ 
+-@dataclass(frozen=True)
+-class BackgroundImageTask:
+-    id: str
+-    owner: str
+-    route: DirectConversationRoute
+-    kind: ImageSource
+-    prompt: str
+-    status: str
+-    created: float
+-    updated: float
+-    path: str
+-    error: str
+-
+-
+-ImagePolicy = Callable[[TurnEnvelope], BackgroundImageGrant | None]
+ _policies: dict[Path, ImagePolicy] = {}
+ 
+ 
+@@ -101,6 +76,7 @@ def active_background_image_grant() -> BackgroundImageGrant | None:
+ def _connection(home: Path) -> sqlite3.Connection:
+     db = sqlite3.connect(home / "background_images.db", timeout=5)
+     db.row_factory = sqlite3.Row
++    db.execute("PRAGMA journal_mode=WAL")
+     db.execute(_SCHEMA)
+     return db
+ 
+@@ -117,9 +93,58 @@ def _task(row: sqlite3.Row) -> BackgroundImageTask:
+     )
+ 
+ 
++def _reconcile_same_process(home: Path) -> None:
++    home = home.resolve()
++    if not (home / "background_images.db").exists():
++        return
++    with _lock:
++        pending = [
++            (task_id, outcome) for (path_key, task_id), outcome in _pending_terminal.items()
++            if path_key == home
++        ]
++        in_flight = (
++            {task_id for (path_key, task_id) in _scheduled if path_key == home}
++            | {task_id for task_id, _ in pending}
++        )
++        flushed: list[tuple[str, tuple[str, str, str, float]]] = []
++        try:
++            with closing(_connection(home)) as db, db:
++                for task_id, outcome in pending:
++                    kind, path, error, ts = outcome
++                    db.execute(
++                        "UPDATE background_images SET status=?,path=?,error=?,updated=?,payload='' "
++                        "WHERE id=? AND status='running' AND worker=?",
++                        (kind, path, error, ts, task_id, _PROCESS),
++                    )
++                    flushed.append((task_id, outcome))
++                running = [
++                    row["id"] for row in db.execute(
++                        "SELECT id FROM background_images WHERE status='running' AND worker=?",
++                        (_PROCESS,),
++                    )
++                ]
++                orphaned = [task_id for task_id in running if task_id not in in_flight]
++                if orphaned:
++                    now = time.time()
++                    for task_id in orphaned:
++                        db.execute(
++                            "UPDATE background_images SET status='unknown',updated=?,error='generation_interrupted' "
++                            "WHERE id=? AND status='running' AND worker=?",
++                            (now, task_id, _PROCESS),
++                        )
++        except sqlite3.Error:
++            logger.warning("Failed to reconcile same-process background image status for %s", home, exc_info=True)
++            return
++        for task_id, outcome in flushed:
++            if _pending_terminal.get((home, task_id)) == outcome:
++                del _pending_terminal[(home, task_id)]
++
++
+ def list_background_images(home: Path, *, owner: str = "") -> tuple[BackgroundImageTask, ...]:
++    home = home.resolve()
+     if not (home / "background_images.db").exists():
+         return ()
++    _reconcile_same_process(home)
+     query = "SELECT * FROM background_images WHERE status IN ('queued','running','ready','failed','unknown')"
+     params = (owner,) if owner else ()
+     if params:
+@@ -128,18 +153,35 @@ def list_background_images(home: Path, *, owner: str = "") -> tuple[BackgroundIm
+         return tuple(_task(row) for row in db.execute(query + " ORDER BY created", params))
+ 
+ 
++def get_background_image(home: Path, task_id: str) -> BackgroundImageTask | None:
++    """Load one durable image job for a host-side receipt check."""
++    home = home.resolve()
++    if not task_id or not (home / "background_images.db").exists():
++        return None
++    _reconcile_same_process(home)
++    with closing(_connection(home)) as db:
++        row = db.execute("SELECT * FROM background_images WHERE id=?", (task_id,)).fetchone()
++    return _task(row) if row is not None else None
++
++
+ def has_active_background_images(home: Path) -> bool:
++    home = home.resolve()
+     if not (home / "background_images.db").exists():
+         return False
++    _reconcile_same_process(home)
+     with closing(_connection(home)) as db:
+         return db.execute("SELECT 1 FROM background_images WHERE status IN ('queued','running') LIMIT 1").fetchone() is not None
+ 
+ 
+ def settle_background_image(
+     home: Path, task: BackgroundImageTask, *,
+-    status: Literal["delivered", "retained", "reported", "unknown", "delivery_failed"],
++    status: Literal["delivered", "retained", "reported", "unknown", "delivery_failed", "generation_failed"],
+     error: str | None = None,
+ ) -> bool:
++    if status == "generation_failed" and task.status != "failed":
++        return False
++    if status == "retained" and task.status != "ready":
++        return False
+     with closing(_connection(home)) as db, db:
+         return db.execute(
+             "UPDATE background_images SET status=?,updated=?,error=COALESCE(?,error) "
+@@ -149,6 +191,7 @@ def settle_background_image(
+ 
+ 
+ def _start_worker(home: Path, task_id: str) -> None:
++    home = home.resolve()
+     key = home, task_id
+     with _lock:
+         if key in _scheduled:
+@@ -158,8 +201,10 @@ def _start_worker(home: Path, task_id: str) -> None:
+ 
+ 
+ def resume_background_images(home: Path) -> None:
++    home = home.resolve()
+     if not (home / "background_images.db").exists():
+         return
++    _reconcile_same_process(home)
+     with closing(_connection(home)) as db, db:
+         db.execute(
+             "UPDATE background_images SET status='unknown',updated=?,error='generation_interrupted' "
+@@ -244,6 +289,8 @@ def _produce(home: Path, task_id: str) -> None:
+     from gateway.run import _profile_runtime_scope
+     from tools.image_generation_tool import generate_image_work
+ 
++    home = home.resolve()
++    pending_outcome: tuple[str, str, str, float] | None = None
+     try:
+         with closing(_connection(home)) as db, db:
+             row = db.execute(
+@@ -267,15 +314,20 @@ def _produce(home: Path, task_id: str) -> None:
+             kind = "failed"
+             error = detail or str(exc)[:200] or type(exc).__name__
+             logger.warning("Background image failed (%s)", type(exc).__name__, exc_info=True)
++        ts = time.time()
++        pending_outcome = (kind, path, error, ts)
+         try:
+             with closing(_connection(home)) as db, db:
+                 db.execute(
+                     "UPDATE background_images SET status=?,path=?,error=?,updated=?,payload='' "
+                     "WHERE id=? AND status='running' AND worker=?",
+-                    (kind, path, error, time.time(), task_id, _PROCESS),
++                    (kind, path, error, ts, task_id, _PROCESS),
+                 )
++            pending_outcome = None
+         except Exception:
+             logger.warning("Failed to persist background image status for %s", task_id, exc_info=True)
+     finally:
+         with _lock:
+             _scheduled.discard((home, task_id))
++            if pending_outcome is not None:
++                _pending_terminal[(home, task_id)] = pending_outcome

@@ -1,0 +1,12 @@
+diff --git a/gateway/run_turn_prepare.py b/gateway/run_turn_prepare.py
+index dcdf8225a..56f30fc86 100644
+--- a/gateway/run_turn_prepare.py
++++ b/gateway/run_turn_prepare.py
+@@ -717,6 +717,7 @@ class GatewayTurnPrepareMixin:
+                         _evt_tz,
+                         history=history,
+                         internal=bool(getattr(event, "internal", False)),
++                        now_epoch=time.time(),
+                     )
+                     if _cog_policy is not None and not getattr(event, "internal", False)
+                     else None

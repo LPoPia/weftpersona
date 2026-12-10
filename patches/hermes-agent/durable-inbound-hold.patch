@@ -1,0 +1,640 @@
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index e472f4d79..c6756cdd3 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -22,7 +22,7 @@ from gateway.session_events import SessionEvents
+ from gateway.session_pending_controls import PendingControls
+ from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
+ from hermes_state_runtime import (
+-    STEERING, RuntimeStoreError, admit_session_input, begin_runtime_epoch,
++    STEERING, PendingIngressHold, RuntimeStoreError, admit_session_input, begin_runtime_epoch,
+     cancel_session_input, claim_session_input, get_session_admission,
+     list_session_admissions, recover_session_inputs, resolve_unknown_session_input,
+ )
+@@ -576,6 +576,8 @@ class SessionAuthority:
+         )
+         identity = json.dumps([source.profile, source.platform.value, source.chat_id,
+                                source.thread_id, source.user_id], separators=(',', ':'))
++        from gateway.session_ingress_hold import get_inbound_hold_policy
++        hold_policy_enabled = get_inbound_hold_policy() is not None
+         request_id = str(payload['native_text_v1']['event']['message_id'] or uuid.uuid4().hex)
+         if revision := payload['native_text_v1']['event'].get('edit_revision'):
+             request_id += ':edit:' + revision  # an edit is its own input, not a changed replay of the send
+@@ -588,7 +590,7 @@ class SessionAuthority:
+             committed[0] = SessionRef(self.profile_id, row.get('target_session_id') or ref.session_id)
+             if rewrite is not None and rewrite.applied:
+                 rewrite.on_commit()
+-            return self._admitted(committed[0], event, row)
++            return self._resolve_native_hold(event, payload, row, committed[0])
+         from gateway.session_ingress_media import _lease_scope
+         if (scope := _lease_scope.get()) is not None:
+             scope.write_started = True
+@@ -597,12 +599,83 @@ class SessionAuthority:
+             self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
+             request_id=request_id, payload=payload,
+             authorize=session_retry_admission.compose(rewrite, self._admission_gate(fence)),
++            hold_policy_enabled=hold_policy_enabled,
++            command=getattr(event.message_type, 'value', '') == 'command',
+             raw=getattr(event, 'raw_message', None)),
+             then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]))
+ 
+-    def _admit_native_write(self, *, principal_id, session_id, request_id, payload, authorize, raw=None):
++    def _resolve_native_hold(self, event, payload, row, ref):
++        import json
++        import time
++        from gateway.session_ingress_hold import HeldSignal, InboundHoldRequest, decide_inbound_hold
++        from hermes_state_runtime import list_ingress_holds, resolve_ingress_policy
++        hold_id = 'pending:' + row['admission_id']
++        markers = list_ingress_holds(self.db, session_id=ref.session_id)
++        pending = next((h for h in markers if h.get('admission_id') == row['admission_id']
++                        and h.get('policy_pending') == 1), None)
++        if pending is None:
++            return self._admitted(ref, event, row)
++        source = event.source
++        envelope = payload['native_text_v1']
++        canonical_route = self.runner.session_store._generate_session_key(source)
++        if canonical_route != envelope['route']:
++            from hermes_state_runtime import RuntimeStoreError
++            raise RuntimeStoreError('permission_denied', field='route')
++        timestamp = float(pending['arrived_at'])
++        now = time.time()
++        route_source = json.dumps(
++            payload['native_text_v1']['source'], ensure_ascii=False, separators=(',', ':'), sort_keys=True)
++        active_held = (marker for marker in markers if marker.get('route_source') == route_source
++                       and marker.get('admission_id') != row['admission_id']
++                       and marker.get('released_at') is None and marker.get('policy_pending') == 0
++                       and float(marker.get('held_until') or 0) > now)
++        held = tuple(HeldSignal(str(marker['message_id']), float(marker['arrived_at']))
++                     for marker in active_held)
++        from gateway.config import Platform
++        personal = source.platform not in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK,
++                                            Platform.MSGRAPH_WEBHOOK) and source.chat_type == 'dm' and bool(source.user_id)
++        live_async = False
++        if personal:
++            from tools.async_delegation import has_live_for_session
++            route = self.runner._session_key_for_source(source)
++            live_async = has_live_for_session(session_key=route)
++        decision = decide_inbound_hold(InboundHoldRequest(
++            session_id=ref.session_id, route_source=source, arrived_at=timestamp,
++            message_id=str(envelope['event'].get('message_id') or row['request_id']),
++            held_messages=held, responding=ref.session_id in self.executing,
++            live_personal_async_work=live_async))
++        resolve_ingress_policy(
++            self.db,
++            hold_id=hold_id,
++            held_until=decision.held_until,
++            now=now,
++            held_messages=[(signal.message_id, signal.arrived_at) for signal in held],
++            release_existing=bool(decision.release_existing),
++        )
++        if decision.held_until is not None:
++            self._schedule_ingress_wakeup(ref, float(decision.held_until))
++        return self._admitted(ref, event, row)
++
++    def _schedule_ingress_wakeup(self, ref, held_until):
++        timers = getattr(self, '_ingress_wakeup_timers', None)
++        if timers is None:
++            timers = self._ingress_wakeup_timers = {}
++        previous = timers.pop(ref.session_id, None)
++        if previous is not None:
++            previous.cancel()
++        delay = max(0.0, held_until - __import__('time').time())
++        def wake():
++            timers.pop(ref.session_id, None)
++            if ref.session_id in self.sessions:
++                self._schedule(ref)
++        timers[ref.session_id] = asyncio.get_running_loop().call_later(delay, wake)
++
++    def _admit_native_write(self, *, principal_id, session_id, request_id, payload, authorize,
++                            hold_policy_enabled=False, command=False, raw=None):
+         # Off the loop and in admission order: the redelivery reconcile reads the ledger it decides
+         # against, so a concurrent first delivery of the same message cannot slip between them.
++        import json
++        import time
+         from gateway.session_ingress_media import drop_capture_lease, reconcile_native_retry, release_unheld_media
+         fresh = payload.get('native_text_v1', {}).get('media', [])
+         session_id = self._current_owner(session_id)
+@@ -610,8 +683,23 @@ class SessionAuthority:
+             payload, session_id = reconcile_native_retry(
+                 self.db, principal_id=principal_id, session_id=session_id, request_id=request_id,
+                 payload=payload, raw=raw, store=self.runner.session_store)
+-            return admit_session_input(self.db, epoch=self.epoch, principal_id=principal_id, session_id=session_id,
+-                                       request_id=request_id, payload=payload, _authorize_write=authorize)
++            # Keep the FIFO head unclaimable in the same transaction that admits it. The caller
++            # resolves this marker after the receipt returns; a crash leaves a durable barrier.
++            pending_hold: PendingIngressHold | None = None
++            if 'native_text_v1' in payload and not command and hold_policy_enabled:
++                pending_hold = PendingIngressHold(
++                    route_source=json.dumps(
++                        payload['native_text_v1']['source'], ensure_ascii=False,
++                        separators=(',', ':'), sort_keys=True,
++                    ),
++                    arrived_at=time.time(),
++                    message_id=request_id,
++                )
++            return admit_session_input(
++                self.db, epoch=self.epoch, principal_id=principal_id, session_id=session_id,
++                request_id=request_id, payload=payload, _authorize_write=authorize,
++                pending_ingress_hold=pending_hold,
++            )
+         except Exception:
+             # A refused admission owns nothing it captured (unless another admission holds the same bytes).
+             drop_capture_lease()
+@@ -1069,6 +1157,25 @@ class SessionAuthority:
+     async def _claim_next(self, ref, live):
+         # False asks the pump to re-read after a queued head changed during preflight.
+         async with live.claim_gate, live.mutation_lock:
++            # Durable plugin-owned ingress holds are checked before any turn-boundary preflight,
++            # local recovery, route validation, or claim can touch the main execution path.
++            import time
++            from hermes_state_runtime import active_ingress_hold
++            pending = [h for h in __import__('hermes_state_runtime').list_ingress_holds(
++                self.db, session_id=ref.session_id) if h.get('policy_pending')]
++            for marker in pending:
++                admission = get_session_admission(self.db, admission_id=marker['admission_id'])
++                if admission is None or admission['status'] != 'queued' or 'native_text_v1' not in admission['payload']:
++                    from hermes_state_runtime import resolve_ingress_policy
++                    resolve_ingress_policy(self.db, hold_id=marker['hold_id'], held_until=None, now=time.time())
++                    continue
++                from gateway.session_envelope import restore_native
++                recovered_event = restore_native(admission['payload'], self.runner)
++                self._resolve_native_hold(recovered_event, admission['payload'], admission, ref)
++            hold = active_ingress_hold(self.db, session_id=ref.session_id, now=time.time())
++            if hold is not None:
++                self._schedule_ingress_wakeup(ref, float(hold['held_until']))
++                raise RuntimeStoreError('ingress_held')
+             pending = list_session_admissions(self.db, session_id=ref.session_id)
+             if any(row['status'] == 'unknown' for row in pending):
+                 raise RuntimeStoreError('unknown_execution')
+@@ -1146,13 +1253,26 @@ class SessionAuthority:
+             # The row these checks validated, never whichever is first when the write runs: a
+             # cancellation commits from a worker thread and can advance the FIFO at any point.
+             row = await tracked_write(self, partial(claim_session_input, self.db, epoch=self.epoch,
+-                                                    session_id=ref.session_id, _guard=self._admission_gate(),
++                                                    session_id=ref.session_id, _guard=self._ingress_claim_gate(ref.session_id),
+                                                     head=first['admission_id'] if first is not None else None),
+                                       then=partial(self._stamp_claim, ref, live))
+             # Input scheduled while this claim's transaction ran may postdate its read: re-read
+             # instead of letting the drain exit idle over a committed admission.
+             return (False if row is None and live.rescan else row), first
+ 
++    def _ingress_claim_gate(self, session_id):
++        """Recheck the durable ingress hold in the same transaction that claims a FIFO head."""
++        gate = self._admission_gate()
++        def check(conn):
++            gate(conn)
++            import time
++            held = conn.execute('''SELECT 1 FROM session_ingress_holds
++                WHERE session_id=? AND released_at IS NULL AND (policy_pending=1 OR held_until>?) LIMIT 1''',
++                (session_id, time.time())).fetchone()
++            if held is not None:
++                raise RuntimeStoreError('ingress_held')
++        return check
++
+     def _stamp_claim(self, ref, live, row):
+         """The claim's execution stamp, in the same tracked task as its commit: no observer (or
+         retirement's join) ever sees a committed claim that no execution stamp names."""
+@@ -1238,6 +1358,12 @@ class SessionAuthority:
+                             refusing = None
+                             if refused:
+                                 continue
++                    if exc.reason == 'ingress_held':
++                        # The FIFO head is durably queued behind the ingress policy window.
++                        # Release its delivery waiter without turning this expected gate into a
++                        # user-facing failure or a warning; the hold timer will schedule a retry.
++                        self._pause(ref, exc.reason)
++                        return None
+                     import logging
+                     logging.getLogger(__name__).warning('Session %s paused: %s', ref.session_id, exc.reason)
+                     self._pause(ref, exc.reason)
+diff --git a/gateway/session_ingress.py b/gateway/session_ingress.py
+index e2c0192c5..a59c4f1df 100644
+--- a/gateway/session_ingress.py
++++ b/gateway/session_ingress.py
+@@ -96,6 +96,8 @@ async def admit_message(authority, event):
+             # The drain refused this head (``_refuse_head``): cancelled, not saved behind a pause.
+             return (f'⚠️ Hermes did not answer this message ({exc.reason}): the conversation it was '
+                     'queued for moved, so it was dropped. Send it again to continue.')
++        if exc.reason == 'ingress_held':
++            return None  # held ingress is durably queued; no pause/failure reply is owed
+         return pause_notice(authority, receipt.ref, exc.reason)
+     finally:
+         if adopters.get(receipt.admission_id) is event:
+diff --git a/gateway/session_ingress_hold.py b/gateway/session_ingress_hold.py
+new file mode 100644
+index 000000000..222be49de
+--- /dev/null
++++ b/gateway/session_ingress_hold.py
+@@ -0,0 +1,12 @@
++"""Compatibility import surface for the public host inbound-hold contract."""
++from hermes_host_contracts import (
++    HeldSignal, InboundHoldDecision, InboundHoldPolicy, InboundHoldRequest,
++    decide_inbound_hold, get_inbound_hold_policy, register_inbound_hold_policy,
++    unregister_inbound_hold_policy,
++)
++
++__all__ = [
++    'HeldSignal', 'InboundHoldDecision', 'InboundHoldPolicy', 'InboundHoldRequest',
++    'decide_inbound_hold', 'get_inbound_hold_policy', 'register_inbound_hold_policy',
++    'unregister_inbound_hold_policy',
++]
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index e244cd081..61855c230 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -12,6 +12,7 @@ unforgeable execution boundary:
+ 3. Verified Platform Transport Delivery Receipt & Raw Platform Message Observer
+    (``DeliveryReceipt``, ``PlatformMessageEvent``).
+ 4. Inbound Consecutive Message Merge Policy Delegation (``InboundMergePolicy``).
++5. Durable Native Inbound Hold Policy (``InboundHoldRequest`` and ``InboundHoldDecision``).
+ 
+ No persona names, user-specific identifiers, or cognitive business rules live here.
+ """
+@@ -1688,6 +1689,71 @@ def get_inbound_merge_policy() -> InboundMergePolicy | None:
+         return _INBOUND_MERGE_POLICY
+ 
+ 
++@dataclass(frozen=True)
++class HeldSignal:
++    message_id: str
++    arrived_at: float
++
++
++@dataclass(frozen=True)
++class InboundHoldRequest:
++    session_id: str
++    route_source: Any
++    arrived_at: float
++    message_id: str
++    held_messages: tuple[HeldSignal, ...]
++    responding: bool
++    live_personal_async_work: bool
++
++
++@dataclass(frozen=True)
++class InboundHoldDecision:
++    held_until: float | None = None
++    release_existing: bool = False
++
++
++InboundHoldPolicy = Callable[[InboundHoldRequest], InboundHoldDecision]
++_INBOUND_HOLD_POLICIES: dict[str, InboundHoldPolicy] = {}
++
++
++def _active_contract_home_key() -> str:
++    return str(get_hermes_home().resolve()).casefold()
++
++
++def register_inbound_hold_policy(policy: InboundHoldPolicy) -> None:
++    if not callable(policy):
++        raise TypeError('policy must be callable')
++    with _REGISTRY_LOCK:
++        _INBOUND_HOLD_POLICIES[_active_contract_home_key()] = policy
++
++
++def unregister_inbound_hold_policy(policy: InboundHoldPolicy | None = None) -> None:
++    key = _active_contract_home_key()
++    with _REGISTRY_LOCK:
++        current = _INBOUND_HOLD_POLICIES.get(key)
++        if policy is None or current is policy:
++            _INBOUND_HOLD_POLICIES.pop(key, None)
++
++
++def get_inbound_hold_policy() -> InboundHoldPolicy | None:
++    with _REGISTRY_LOCK:
++        return _INBOUND_HOLD_POLICIES.get(_active_contract_home_key())
++
++
++def decide_inbound_hold(request: InboundHoldRequest) -> InboundHoldDecision:
++    policy = get_inbound_hold_policy()
++    if policy is None:
++        return InboundHoldDecision()
++    decision = policy(request)
++    if not isinstance(decision, InboundHoldDecision):
++        raise TypeError('inbound hold policy must return InboundHoldDecision')
++    if decision.held_until is not None and type(decision.held_until) not in (int, float):
++        raise TypeError('held_until must be an absolute epoch timestamp')
++    if type(decision.release_existing) is not bool:
++        raise TypeError('release_existing must be bool')
++    return decision
++
++
+ def mark_uncached_check_fn(check_fn: Callable[[], bool]) -> Callable[[], bool]:
+     """Opt a turn-scoped plugin tool availability probe out of host TTL/grace caching."""
+     try:
+@@ -1726,3 +1792,4 @@ def clear_all_contract_registrations() -> None:
+         register_group_reply_policy(None)
+         register_memory_mutation_gate(None)
+         register_inbound_merge_policy(None)
++        _INBOUND_HOLD_POLICIES.clear()
+diff --git a/hermes_state_common.py b/hermes_state_common.py
+index c31526f02..c799b3f07 100644
+--- a/hermes_state_common.py
++++ b/hermes_state_common.py
+@@ -605,6 +605,20 @@ CREATE TABLE IF NOT EXISTS session_admissions (
+     UNIQUE (principal_id, target_session_id, request_id),
+     CHECK (status != 'started' OR (owner_epoch IS NOT NULL AND generation IS NOT NULL))
+ );
++CREATE TABLE IF NOT EXISTS session_ingress_holds (
++    hold_id TEXT PRIMARY KEY,
++    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
++    admission_id TEXT,
++    policy_pending INTEGER NOT NULL DEFAULT 0,
++    route_source TEXT NOT NULL,
++    arrived_at REAL NOT NULL,
++    message_id TEXT NOT NULL,
++    held_messages_json TEXT NOT NULL,
++    held_until REAL NOT NULL,
++    released_at REAL
++);
++CREATE INDEX IF NOT EXISTS session_ingress_holds_active
++    ON session_ingress_holds(session_id, held_until, released_at);
+ CREATE INDEX IF NOT EXISTS session_admissions_pending
+     ON session_admissions(target_session_id, status, seq);
+ -- Cron run history finds a job's unified-runtime runs by the scheduler principal's request ids
+diff --git a/hermes_state_runtime.py b/hermes_state_runtime.py
+index 49207f550..3201ba0cc 100644
+--- a/hermes_state_runtime.py
++++ b/hermes_state_runtime.py
+@@ -3,6 +3,7 @@
+ No execution, transport, or authority objects live here. Every mutation uses the
+ SessionDB transaction owner, including its inode guard and SQLite retry policy.
+ """
++from dataclasses import dataclass
+ import json
+ import uuid
+ from typing import NamedTuple, Optional
+@@ -20,6 +21,14 @@ class SessionGoneEvent(NamedTuple):
+     reason: str
+ 
+ 
++@dataclass(frozen=True)
++class PendingIngressHold:
++    """Durable pending ingress hold marker attached atomically to a native admission."""
++    route_source: str
++    arrived_at: float
++    message_id: str
++
++
+ class RuntimeStoreError(ValueError):
+     """A refusal by the state authority. ``reason`` is the bounded wire code (callers compare it as a
+     string); ``field`` and ``detail`` name the check that fired and why, so a client and the gateway
+@@ -127,9 +136,30 @@ def begin_runtime_epoch(db, *, instance_id: str) -> int:
+ ADMISSION_QUEUE_MAX = 32
+ 
+ 
++def _ensure_pending_ingress_hold(
++    conn, *, row: dict | None, session_id: str, spec: PendingIngressHold | None,
++) -> None:
++    if spec is None or row is None:
++        return
++    prior = conn.execute(
++        'SELECT hold_id FROM session_ingress_holds WHERE admission_id=?',
++        (row['admission_id'],),
++    ).fetchone()
++    if prior is None:
++        conn.execute(
++            '''INSERT INTO session_ingress_holds
++               (hold_id,session_id,admission_id,policy_pending,route_source,arrived_at,message_id,
++                held_messages_json,held_until)
++               VALUES(?,?,?,1,?,?,?,?,0)''',
++            ('pending:' + row['admission_id'], session_id, row['admission_id'],
++             spec.route_source, float(spec.arrived_at), spec.message_id, '[]'),
++        )
++
++
+ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
+                         request_id: str, payload: dict, intent: str = 'queue',
+-                        _authorize_write=None, _replay_guard=None) -> dict:
++                        pending_ingress_hold: PendingIngressHold | None = None,
++                        _authorize_write=None, _replay_guard=None, _on_admit=None) -> dict:
+     """Admit input; the trusted private guard raises to refuse a NEW write.
+ 
+     The guard receives the owning transaction connection, must not commit it or
+@@ -142,6 +172,14 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
+         _text(value)
+     if intent not in ('queue', 'steer', 'redirect'):
+         raise RuntimeStoreError('invalid_params')
++    if pending_ingress_hold is not None:
++        if (not isinstance(pending_ingress_hold, PendingIngressHold)
++                or not isinstance(pending_ingress_hold.route_source, str)
++                or not pending_ingress_hold.route_source
++                or type(pending_ingress_hold.arrived_at) not in (int, float)
++                or not isinstance(pending_ingress_hold.message_id, str)
++                or not pending_ingress_hold.message_id):
++            raise RuntimeStoreError('invalid_params')
+     encoded = _json(payload)
+     from hermes_state_terminal import retry_terminal_admission
+     retired = retry_terminal_admission(db, epoch=epoch, principal_id=principal_id, session_id=session_id,
+@@ -159,7 +197,11 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
+                 raise RuntimeStoreError('admission_conflict', **ADMITTED_REQUEST_CONFLICT)
+             if _replay_guard is not None:
+                 _replay_guard(conn)
+-            return _row(old)
++            old_row = _row(old)
++            _ensure_pending_ingress_hold(conn, row=old_row, session_id=session_id, spec=pending_ingress_hold)
++            if _on_admit is not None:
++                _on_admit(conn, old_row)
++            return old_row
+         queued = conn.execute('''SELECT COUNT(*) FROM session_admissions WHERE target_session_id=?
+             AND status='queued' ''', (session_id,)).fetchone()[0]
+         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
+@@ -173,7 +215,11 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
+             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
+             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
+             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), encoded, digest, intent, epoch))
+-        return _row(_admission(conn, admission_id))
++        row = _row(_admission(conn, admission_id))
++        _ensure_pending_ingress_hold(conn, row=row, session_id=session_id, spec=pending_ingress_hold)
++        if _on_admit is not None:
++            _on_admit(conn, row)
++        return row
+     return db._execute_write(write)
+ 
+ 
+@@ -200,6 +246,109 @@ def list_session_admissions(db, *, session_id: str, pending_only: bool = True) -
+         return [_row(row) for row in conn.execute(sql, (session_id,))]
+ 
+ 
++def create_ingress_hold(db, *, session_id: str, route_source: str, arrived_at: float,
++                        message_id: str, held_messages: list[tuple[str, float]], held_until: float) -> dict:
++    """Persist a route-scoped ingress gate. ``held_until`` is an absolute epoch timestamp."""
++    _text(session_id); _text(route_source); _text(message_id)
++    if type(arrived_at) not in (int, float) or type(held_until) not in (int, float):
++        raise RuntimeStoreError('invalid_params')
++    if not isinstance(held_messages, list) or any(not isinstance(item, (tuple, list)) or len(item) != 2
++            or not isinstance(item[0], str) or not item[0] or type(item[1]) not in (int, float)
++            for item in held_messages):
++        raise RuntimeStoreError('invalid_params')
++    hold_id = uuid.uuid4().hex
++    ids_json = json.dumps([[item[0], float(item[1])] for item in held_messages], ensure_ascii=False,
++                          separators=(',', ':'), sort_keys=True)
++    def write(conn):
++        _session(conn, session_id)
++        conn.execute('''INSERT INTO session_ingress_holds
++            (hold_id,session_id,route_source,arrived_at,message_id,held_messages_json,held_until)
++            VALUES(?,?,?,?,?,?,?)''',
++            (hold_id, session_id, route_source, float(arrived_at), message_id, ids_json, float(held_until)))
++        return _ingress_hold(conn.execute('SELECT * FROM session_ingress_holds WHERE hold_id=?', (hold_id,)).fetchone())
++    return db._execute_write(write)
++
++
++def _ingress_hold(row):
++    if row is None:
++        return None
++    result = dict(row)
++    result['held_messages'] = json.loads(result.pop('held_messages_json'))
++    return result
++
++
++def list_ingress_holds(db, *, session_id: str) -> list[dict]:
++    with db._read_ctx() as conn:
++        return [_ingress_hold(row) for row in conn.execute(
++            'SELECT * FROM session_ingress_holds WHERE session_id=? ORDER BY arrived_at, hold_id', (session_id,))]
++
++
++def active_ingress_hold(db, *, session_id: str, now: float) -> dict | None:
++    if type(now) not in (int, float):
++        raise RuntimeStoreError('invalid_params')
++    with db._read_ctx() as conn:
++        return _ingress_hold(conn.execute('''SELECT * FROM session_ingress_holds
++            WHERE session_id=? AND released_at IS NULL AND (policy_pending=1 OR held_until>?) ORDER BY held_until DESC LIMIT 1''',
++            (session_id, float(now))).fetchone())
++
++
++def release_ingress_hold(db, *, hold_id: str, now: float) -> dict | None:
++    _text(hold_id)
++    if type(now) not in (int, float):
++        raise RuntimeStoreError('invalid_params')
++    def write(conn):
++        conn.execute('UPDATE session_ingress_holds SET released_at=? WHERE hold_id=? AND released_at IS NULL',
++                     (float(now), hold_id))
++        return _ingress_hold(conn.execute('SELECT * FROM session_ingress_holds WHERE hold_id=?', (hold_id,)).fetchone())
++    return db._execute_write(write)
++
++
++def resolve_ingress_policy(db, *, hold_id: str, held_until: float | None, now: float,
++                           held_messages: list[tuple[str, float]] | None = None,
++                           release_existing: bool = False) -> dict | None:
++    """Resolve a pending ingress policy without opening a claim gap."""
++    _text(hold_id)
++    if type(now) not in (int, float) or (held_until is not None and type(held_until) not in (int, float)):
++        raise RuntimeStoreError('invalid_params')
++    if held_messages is not None and (not isinstance(held_messages, list) or any(
++            not isinstance(item, (tuple, list)) or len(item) != 2 or not isinstance(item[0], str)
++            or type(item[1]) not in (int, float) for item in held_messages)):
++        raise RuntimeStoreError('invalid_params')
++    def write(conn):
++        row = conn.execute('SELECT * FROM session_ingress_holds WHERE hold_id=?', (hold_id,)).fetchone()
++        if row is None or not row['policy_pending']:
++            return _ingress_hold(row)
++        if held_messages is not None:
++            encoded = json.dumps([[mid, float(at)] for mid, at in held_messages], ensure_ascii=False,
++                                 separators=(',', ':'), sort_keys=True)
++            conn.execute('UPDATE session_ingress_holds SET held_messages_json=? WHERE hold_id=?',
++                         (encoded, hold_id))
++        if held_until is None:
++            conn.execute('UPDATE session_ingress_holds SET policy_pending=0,released_at=? WHERE hold_id=?',
++                         (float(now), hold_id))
++        else:
++            conn.execute('UPDATE session_ingress_holds SET policy_pending=0,held_until=? WHERE hold_id=?',
++                         (float(held_until), hold_id))
++        if release_existing:
++            conn.execute(
++                '''UPDATE session_ingress_holds SET released_at=? WHERE session_id=?
++                   AND released_at IS NULL AND policy_pending=0 AND hold_id!=?''',
++                (float(now), row['session_id'], hold_id),
++            )
++        return _ingress_hold(conn.execute('SELECT * FROM session_ingress_holds WHERE hold_id=?', (hold_id,)).fetchone())
++    return db._execute_write(write)
++
++
++def release_route_ingress_holds(db, *, session_id: str, now: float, except_hold_id: str | None = None) -> int:
++    _text(session_id)
++    if type(now) not in (int, float):
++        raise RuntimeStoreError('invalid_params')
++    return db._execute_write(lambda conn: conn.execute(
++        '''UPDATE session_ingress_holds SET released_at=? WHERE session_id=? AND released_at IS NULL
++           AND policy_pending=0 AND (? IS NULL OR hold_id!=?)''',
++        (float(now), session_id, except_hold_id, except_hold_id)).rowcount)
++
++
+ _ANY_HEAD = object()
+ 
+ 
+diff --git a/tests/hermes_state/test_session_ingress_holds.py b/tests/hermes_state/test_session_ingress_holds.py
+new file mode 100644
+index 000000000..ecfa6139b
+--- /dev/null
++++ b/tests/hermes_state/test_session_ingress_holds.py
+@@ -0,0 +1,41 @@
++from hermes_state import SessionDB
++import hermes_state_runtime as rt
++
++
++def test_ingress_hold_persists_until_epoch_or_early_release(tmp_path):
++    with SessionDB(tmp_path / 'state.db') as db:
++        db.create_session('held', source='cli')
++        hold = rt.create_ingress_hold(db, session_id='held', route_source='native:dm', arrived_at=10.0,
++            message_id='m2', held_messages=[('m1', 8.0), ('m2', 10.0)], held_until=25.0)
++        assert hold['held_messages'] == [['m1', 8.0], ['m2', 10.0]]
++        assert rt.active_ingress_hold(db, session_id='held', now=24.9)['hold_id'] == hold['hold_id']
++        assert rt.active_ingress_hold(db, session_id='held', now=25.0) is None
++
++        rt.release_ingress_hold(db, hold_id=hold['hold_id'], now=12.0)
++        assert rt.active_ingress_hold(db, session_id='held', now=12.1) is None
++        # Metadata survives restart because it is part of the canonical SQLite state.
++        assert rt.list_ingress_holds(db, session_id='held')[0]['released_at'] == 12.0
++
++
++def test_pending_ingress_policy_is_a_durable_claim_barrier(tmp_path):
++    with SessionDB(tmp_path / 'state.db') as db:
++        db.create_session('held', source='cli')
++        rt.begin_runtime_epoch(db, instance_id='owner')
++        receipt = rt.admit_session_input(
++            db,
++            epoch=1,
++            principal_id='messaging:test',
++            session_id='held',
++            request_id='m1',
++            payload={'text': 'hello'},
++            pending_ingress_hold=rt.PendingIngressHold(
++                route_source='native:dm',
++                arrived_at=10.0,
++                message_id='m1',
++            ),
++        )
++        pending = rt.active_ingress_hold(db, session_id='held', now=11.0)
++        assert pending['admission_id'] == receipt['admission_id']
++        rt.resolve_ingress_policy(db, hold_id=pending['hold_id'], held_until=25.0, now=11.0)
++        assert rt.active_ingress_hold(db, session_id='held', now=24.9)['hold_id'] == pending['hold_id']
++        assert rt.active_ingress_hold(db, session_id='held', now=25.0) is None
+diff --git a/tests/test_host_extension_contracts.py b/tests/test_host_extension_contracts.py
+index 47f9fb6d2..53328ea8f 100644
+--- a/tests/test_host_extension_contracts.py
++++ b/tests/test_host_extension_contracts.py
+@@ -1395,3 +1395,24 @@ def test_memory_mutation_gate_blocks_and_stages_memory_and_skills(tmp_path, monk
+     approved_out = handle_pending_subcommand("skills", ["approve", pid])
+     assert "Approved 1 skills write(s)." in approved_out
+     assert (tmp_path / "skills" / "persona-rules" / "SKILL.md").is_file()
++
++
++def test_inbound_hold_policy_registry_is_profile_scoped(monkeypatch, tmp_path):
++    from hermes_host_contracts import (
++        InboundHoldDecision, get_inbound_hold_policy, register_inbound_hold_policy,
++        unregister_inbound_hold_policy,
++    )
++    first = tmp_path / 'profile-a'
++    second = tmp_path / 'profile-b'
++    first.mkdir()
++    second.mkdir()
++    policy = lambda request: InboundHoldDecision(held_until=42.0)
++    monkeypatch.setenv('HERMES_HOME', str(first))
++    register_inbound_hold_policy(policy)
++    assert get_inbound_hold_policy() is policy
++    monkeypatch.setenv('HERMES_HOME', str(second))
++    assert get_inbound_hold_policy() is None
++    monkeypatch.setenv('HERMES_HOME', str(first))
++    assert get_inbound_hold_policy() is policy
++    unregister_inbound_hold_policy(policy)
++    assert get_inbound_hold_policy() is None

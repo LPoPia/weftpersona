@@ -5,15 +5,17 @@ import functools
 import hashlib
 import json
 import sqlite3
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
-from . import meme_assets, meme_context, meme_search
-from ..infra.archive import _append_fsynced_jsonl
+from . import meme_assets, meme_context
+from ..infra.atomic_io import _append_fsynced_jsonl
 from .meme_assets import MemeChatCopyError
 from ..storage.sqlite_facade import SqliteFacade
+from ..infra.status_store import StatusScope
 from ..infra.textutil import (
     _cosine,
     _embed_text,
@@ -23,49 +25,37 @@ from ..infra.textutil import (
     _unpack_vector,
 )
 
-def known_inbound_images(paths: list[str]) -> dict[str, str]:
-    """Resolve exact known images without opening a writable store or invoking a model."""
-    from ..infra.host_bridge import get_hermes_home
-
-    from ..governance.source_context import current_chat_scope, in_public_interaction, resolve_chat_identity
-    from ..infra.textutil import _bool, _load_plugin_config
-    config = _load_plugin_config()
-    if in_public_interaction() or _bool(config.get("shadow"), False):
-        return {}
-    root = Path(config.get("data_dir") or get_hermes_home() / "sanae-mem").expanduser()
-    scope = current_chat_scope()
-    if scope.visibility == "private":
-        identity = resolve_chat_identity(scope, config)
-        owner_key = identity.private_owner_key
-        read_owners = identity.private_read_owner_keys
-        allow_legacy_blank = bool(identity.maintainer and owner_key)
-    else:
-        owner_key = ""
-        read_owners = ()
-        allow_legacy_blank = False
-    return meme_context.known_inbound_images(
-        paths, root / "sanae.db", owner_key=owner_key,
-        owner_keys=read_owners, allow_legacy_blank_owner=allow_legacy_blank,
-    )
-
-
 def _meme_now() -> str:
     return datetime.now().astimezone().isoformat()
+
+
+class MemeScope(StatusScope, Protocol):
+    def home_path(self) -> Path: ...
+    def shadow_enabled(self) -> bool: ...
+    def private_chat_owner(self) -> str: ...
+    def association_read_owner(self) -> str: ...
+    def write_owner(self) -> str: ...
+    def is_configured_private_owner(self) -> bool: ...
+    def inbound_image_exclusions(self, session_id: str, turn_id: str) -> tuple[frozenset[int], frozenset[str]]: ...
 
 
 @dataclass(frozen=True)
 class MemeRuntime:
     """Resolve the current profile and trusted identity when a meme operation needs them."""
 
-    data_dir: Callable[[], Path]
-    archive_home: Callable[[], Path]
-    session_id: Callable[[], str]
-    shadow_enabled: Callable[[], bool]
-    private_chat_owner: Callable[[], str]
-    association_read_owner: Callable[[], str]
-    write_owner: Callable[[], str]
+    scope: MemeScope
     read_owner_keys: Callable[[str], Sequence[str]]
-    is_configured_private_owner: Callable[[], bool]
+
+
+@dataclass(frozen=True)
+class ReviewedPrivateMeme:
+    owner_key: str
+    historical_owner_keys: tuple[str, ...]
+    title: str
+    meaning: str
+    event_id: int
+    mention_ids: tuple[int, int, int]
+    reviewed_at: datetime
 
 
 class MemeStore:
@@ -93,7 +83,7 @@ class MemeStore:
 
     @staticmethod
     def _meme_text_fingerprint(title: str, aliases: List[str], meaning: str) -> str:
-        text = meme_search.record_text(title, aliases, meaning)
+        text = meme_context.record_text(title, aliases, meaning)
         return _fingerprint(text) if text else ""
 
     @staticmethod
@@ -136,17 +126,18 @@ class MemeStore:
         vector: Optional[bytes],
         owner_key: str,
         now: Optional[str] = None,
+        evidence_status: str = "uncertain",
     ) -> Tuple[int, str]:
         now = now or _meme_now()
         cursor = self._sqlite.execute(
             "INSERT INTO meme_records "
             "(title, meaning, aliases, source, source_ref, source_time, "
-            " created_at, updated_at, vec, owner_key, session_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " created_at, updated_at, vec, owner_key, session_id, evidence_status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 title, meaning, json.dumps(aliases, ensure_ascii=False),
                 source, source_ref, source_time, now, now, vector,
-                owner_key, self._runtime.session_id(),
+                owner_key, self._runtime.scope.session_id, evidence_status,
             ),
         )
         assert cursor.lastrowid is not None
@@ -154,15 +145,16 @@ class MemeStore:
 
     def _meme_find_text_duplicate(
         self, title: str, aliases: List[str], meaning: str, *, owner_key: str,
-        allow_legacy_blank_owner: bool = False,
+        allow_legacy_blank_owner: bool = False, historical_owner_keys: Sequence[str] = (),
     ) -> Optional[int]:
         if not self._sqlite.is_open:
             return None
         wanted = self._meme_text_identity(title, aliases, meaning)
-        owner_clause = "owner_key=?"
-        params: tuple[Any, ...] = (owner_key,)
+        owners = [owner_key, *historical_owner_keys]
         if allow_legacy_blank_owner:
-            owner_clause = "(owner_key=? OR owner_key='')"
+            owners.append("")
+        params = tuple(dict.fromkeys(owners))
+        owner_clause = "owner_key IN (%s)" % ",".join("?" for _ in params)
         rows = self._sqlite.fetchall(
             "SELECT id, title, aliases, meaning FROM meme_records WHERE "
             "visibility_scope='private' AND tier='common' AND " + owner_clause + " ORDER BY id",
@@ -170,7 +162,7 @@ class MemeStore:
         )
         for row in rows:
             if self._meme_text_identity(
-                row["title"], meme_search.parse_aliases(row["aliases"]), row["meaning"]
+                row["title"], meme_context.parse_aliases(row["aliases"]), row["meaning"]
             ) == wanted:
                 return int(row["id"])
         return None
@@ -199,7 +191,7 @@ class MemeStore:
                 continue
             archived_title = str(record.get("title") or "")
             archived_meaning = str(record.get("meaning") or "")
-            archived_aliases = meme_search.parse_aliases(record.get("aliases"))
+            archived_aliases = meme_context.parse_aliases(record.get("aliases"))
             if self._meme_text_identity(
                 archived_title, archived_aliases, archived_meaning
             ) == wanted:
@@ -223,8 +215,8 @@ class MemeStore:
         restore_deleted: bool,
         owner_key: str,
     ) -> Dict[str, Any]:
-        text = meme_search.record_text(title, aliases, meaning)
-        vector = _pack_vector(_embed_text(text, data_dir=self._runtime.data_dir())[0])
+        text = meme_context.record_text(title, aliases, meaning)
+        vector = _pack_vector(_embed_text(text, data_dir=self._runtime.scope.data_dir)[0])
         outcome = "forgotten"
         record_id: Optional[int] = None
         restored = False
@@ -238,7 +230,7 @@ class MemeStore:
             if not (text_forgotten and not restore_deleted):
                 duplicate_id = self._meme_find_text_duplicate(
                     title, aliases, meaning, owner_key=owner_key,
-                    allow_legacy_blank_owner=bool(self._runtime.is_configured_private_owner()))
+                    allow_legacy_blank_owner=bool(self._runtime.scope.is_configured_private_owner()))
                 if duplicate_id is not None:
                     outcome, record_id = "duplicate", duplicate_id
                 else:
@@ -307,6 +299,73 @@ class MemeStore:
             payload["restored_fingerprints"] = restored_fps
         return payload
 
+    def save_reviewed_private_meme(self, meme: ReviewedPrivateMeme) -> None:
+        """Record a generated nickname within the same transaction as its source decision."""
+        if not self._sqlite.tx_depth:
+            raise RuntimeError("nightly meme save requires the source decision transaction")
+        if (self.is_forgotten(self._meme_text_fingerprint(meme.title, [], meme.meaning))
+                or self.is_forgotten(self.identity_fingerprint(meme.title, [], meme.meaning))):
+            return
+        if self._meme_find_text_duplicate(
+            meme.title, [], meme.meaning, owner_key=meme.owner_key, allow_legacy_blank_owner=True,
+            historical_owner_keys=meme.historical_owner_keys,
+        ) is not None:
+            return
+        vector = _pack_vector(_embed_text(
+            meme_context.record_text(meme.title, [], meme.meaning), data_dir=self._runtime.scope.data_dir,
+        )[0])
+        stamp = meme.reviewed_at.isoformat(timespec="seconds")
+        self._meme_insert_record(
+            title=meme.title, meaning=meme.meaning, aliases=[],
+            source=meme_context.NIGHTLY_MEME_SOURCE,
+            source_ref=json.dumps({"event_id": meme.event_id, "mention_ids": meme.mention_ids}),
+            source_time=stamp, vector=vector, owner_key=meme.owner_key,
+            now=stamp, evidence_status=meme_context.NIGHTLY_MEME_EVIDENCE,
+        )
+
+    def save_staged_text_meme(
+        self,
+        *,
+        owner_key: str,
+        title: str,
+        meaning: str,
+        source: str,
+        source_ref: str,
+        source_time: str,
+    ) -> bool:
+        """Persist one text-only private meme hint settled from staging without image evidence."""
+        clean_owner = str(owner_key or "").strip()
+        clean_title = str(title or "").strip()
+        clean_meaning = str(meaning or "").strip()
+        if not clean_owner or not clean_meaning or not self._sqlite.is_open:
+            return False
+        text_fp = self._meme_text_fingerprint(clean_title, [], clean_meaning)
+        identity_fp = self.identity_fingerprint(clean_title, [], clean_meaning)
+        if self.is_forgotten(text_fp) or self.is_forgotten(identity_fp):
+            return False
+        with self._sqlite.transaction():
+            duplicate_id = self._meme_find_text_duplicate(
+                clean_title, [], clean_meaning, owner_key=clean_owner, allow_legacy_blank_owner=True,
+            )
+            if duplicate_id is not None:
+                return True
+            vector = _pack_vector(_embed_text(
+                meme_context.record_text(clean_title, [], clean_meaning),
+                data_dir=self._runtime.scope.data_dir,
+            )[0])
+            self._meme_insert_record(
+                title=clean_title,
+                meaning=clean_meaning,
+                aliases=[],
+                source=source,
+                source_ref=source_ref,
+                source_time=source_time,
+                vector=vector,
+                owner_key=clean_owner,
+                evidence_status="confirmed",
+            )
+        return True
+
     def is_forgotten(self, fingerprint: str) -> bool:
         if not fingerprint or not self._sqlite.is_open:
             return False
@@ -333,7 +392,7 @@ class MemeStore:
                 )
 
     def _meme_archive_root(self) -> Path:
-        root = self._runtime.archive_home() / "memory-archive"
+        root = self._runtime.scope.home_path() / "memory-archive"
         root.mkdir(parents=True, exist_ok=True)
         return root
 
@@ -350,7 +409,7 @@ class MemeStore:
                 "id": int(row["id"]),
                 "title": str(row["title"] or ""),
                 "meaning": str(row["meaning"] or ""),
-                "aliases": meme_search.parse_aliases(row["aliases"]),
+                "aliases": meme_context.parse_aliases(row["aliases"]),
                 "source": str(row["source"] or ""),
                 "source_ref": str(row["source_ref"] or ""),
                 "source_time": str(row["source_time"] or ""),
@@ -359,7 +418,7 @@ class MemeStore:
             },
             "assets": [
                 meme_assets.copy_asset(
-                    self._runtime.data_dir(), self._meme_archive_root(), int(row["id"]), asset)
+                    self._runtime.scope.data_dir, self._meme_archive_root(), int(row["id"]), asset)
                 for asset in assets
             ],
         }
@@ -368,7 +427,7 @@ class MemeStore:
 
     def _meme_archive_asset(self, record_id: int, asset: sqlite3.Row) -> Dict[str, Any]:
         archived = meme_assets.copy_asset(
-            self._runtime.data_dir(), self._meme_archive_root(), int(record_id), asset)
+            self._runtime.scope.data_dir, self._meme_archive_root(), int(record_id), asset)
         self._meme_append_archive({
             "archived_at": _meme_now(),
             "kind": "asset_deleted",
@@ -388,7 +447,7 @@ class MemeStore:
     def _meme_owned_record_row(self, record_id: int, owner_key: str) -> Optional[sqlite3.Row]:
         if not self._sqlite.is_open or not owner_key:
             return None
-        allow_legacy = bool(self._runtime.is_configured_private_owner())
+        allow_legacy = bool(self._runtime.scope.is_configured_private_owner())
         # Mutation stays on the current write anchor; historical accounts are read-only.
         owner_clause = "owner_key=?"
         params: tuple[Any, ...] = (int(record_id), owner_key)
@@ -403,11 +462,11 @@ class MemeStore:
     def _meme_tool_owner(self) -> str:
         from ..governance.source_context import current_chat_scope
         scope = current_chat_scope()
-        owner = self._runtime.private_chat_owner() if scope.visibility == "private" else ""
-        if not owner or self._runtime.association_read_owner() != owner:
+        owner = self._runtime.scope.private_chat_owner() if scope.visibility == "private" else ""
+        if not owner or self._runtime.scope.association_read_owner() != owner:
             return ""
         try:
-            write_owner = self._runtime.write_owner()
+            write_owner = self._runtime.scope.write_owner()
             return write_owner if write_owner == owner else ""
         except PermissionError:
             return ""
@@ -427,7 +486,7 @@ class MemeStore:
         )
 
     def _meme_asset_payload(self, row: sqlite3.Row, *, purpose: str = "original") -> Dict[str, Any]:
-        original = str(meme_assets.asset_path(self._runtime.data_dir(), str(row["path"])))
+        original = str(meme_assets.asset_path(self._runtime.scope.data_dir, str(row["path"])))
         payload: Dict[str, Any] = {
             "asset_id": int(row["id"]),
             "path": original,
@@ -443,7 +502,7 @@ class MemeStore:
         if purpose != "chat_sticker":
             raise ValueError(f"unsupported meme purpose: {purpose}")
         try:
-            chat_path, send_width, send_height = meme_assets.chat_copy(self._runtime.data_dir(), row)
+            chat_path, send_width, send_height = meme_assets.chat_copy(self._runtime.scope.data_dir, row)
         except MemeChatCopyError as exc:
             raise MemeChatCopyError(
                 f"cannot prepare chat_sticker copy for asset {int(row['id'])}: {exc}. "
@@ -462,7 +521,7 @@ class MemeStore:
         self, row: sqlite3.Row, assets: Optional[List[sqlite3.Row]] = None, *,
         score: Optional[float] = None, match: str = "", purpose: str = "original",
     ) -> Dict[str, Any]:
-        aliases = meme_search.parse_aliases(row["aliases"])
+        aliases = meme_context.parse_aliases(row["aliases"])
         payload: Dict[str, Any] = {
             "record_id": int(row["id"]),
             "title": str(row["title"] or ""),
@@ -569,7 +628,7 @@ class MemeStore:
                 raise RuntimeError("meme asset points to a missing record")
             if not (row["visibility_scope"] == "private" and row["tier"] == "common"
                     and (row["owner_key"] == owner_key or
-                         (not row["owner_key"] and self._runtime.is_configured_private_owner()))):
+                         (not row["owner_key"] and self._runtime.scope.is_configured_private_owner()))):
                 return {"stored": False, "reason": "asset_in_other_scope"}
             duplicate_rows.append({
                 "asset_id": int(existing_asset["id"]),
@@ -610,8 +669,8 @@ class MemeStore:
             return payload
 
         now = _meme_now()
-        text = meme_search.record_text(title, aliases, meaning)
-        vector = _pack_vector(_embed_text(text, data_dir=self._runtime.data_dir())[0])
+        text = meme_context.record_text(title, aliases, meaning)
+        vector = _pack_vector(_embed_text(text, data_dir=self._runtime.scope.data_dir)[0])
         forgotten_fps = {f"image:{entry['sha256']}" for entry in forgotten_images}
         restored_fps = [
             f"image:{entry['sha256']}" for entry in new_prepared
@@ -635,7 +694,7 @@ class MemeStore:
                 )
                 for entry in new_prepared:
                     rel, was_created = meme_assets.store_file(
-                        meme_assets.asset_root(self._runtime.data_dir()), entry["data"],
+                        meme_assets.asset_root(self._runtime.scope.data_dir), entry["data"],
                         entry["sha256"], entry["ext"])
                     if was_created:
                         created_files.append(rel)
@@ -652,7 +711,7 @@ class MemeStore:
                     self._meme_clear_forgotten(restored_fps)
         except Exception:
             for rel in created_files:
-                meme_assets.remove_file(self._runtime.data_dir(), rel)
+                meme_assets.remove_file(self._runtime.scope.data_dir, rel)
             raise
 
         row = self._meme_record_row(record_id)
@@ -678,7 +737,7 @@ class MemeStore:
 
         title = str(row["title"] or "")
         meaning = str(row["meaning"] or "")
-        aliases = meme_search.parse_aliases(row["aliases"])
+        aliases = meme_context.parse_aliases(row["aliases"])
         if "title" in args:
             title = str(args.get("title") or "").strip()
         if "meaning" in args:
@@ -743,6 +802,11 @@ class MemeStore:
         source = str(row["source"] or "")
         source_ref = str(row["source_ref"] or "")
         source_time = str(row["source_time"] or "")
+        if row["evidence_status"] == meme_context.NIGHTLY_MEME_EVIDENCE and any(
+            key in args and str(args.get(key) or "").strip() != current
+            for key, current in (("source", source), ("source_ref", source_ref), ("source_time", source_time))
+        ):
+            raise ValueError("夜间拟写的出处来自已确认送达的对话，请保留这些来源字段。")
         if "source" in args:
             source = str(args.get("source") or "").strip()
         if "source_ref" in args:
@@ -751,15 +815,15 @@ class MemeStore:
             source_time = str(args.get("source_time") or "").strip()
 
         now = _meme_now()
-        text = meme_search.record_text(title, aliases, meaning)
-        vector = _pack_vector(_embed_text(text, data_dir=self._runtime.data_dir())[0])
+        text = meme_context.record_text(title, aliases, meaning)
+        vector = _pack_vector(_embed_text(text, data_dir=self._runtime.scope.data_dir)[0])
         removed_rels: List[str] = []
         removed_assets: List[sqlite3.Row] = []
         archived_assets: List[str] = []
         created_files: List[str] = []
         try:
             with self._sqlite.transaction() as conn:
-                allow_legacy = bool(self._runtime.is_configured_private_owner())
+                allow_legacy = bool(self._runtime.scope.is_configured_private_owner())
                 owner_clause = "owner_key=?"
                 owner_params: tuple[Any, ...] = (owner_key,)
                 if allow_legacy:
@@ -791,7 +855,7 @@ class MemeStore:
                         )
                 for entry in prepared:
                     rel, was_created = meme_assets.store_file(
-                        meme_assets.asset_root(self._runtime.data_dir()), entry["data"],
+                        meme_assets.asset_root(self._runtime.scope.data_dir), entry["data"],
                         entry["sha256"], entry["ext"])
                     if was_created:
                         created_files.append(rel)
@@ -806,13 +870,13 @@ class MemeStore:
                     )
         except Exception:
             for rel in created_files:
-                meme_assets.remove_file(self._runtime.data_dir(), rel)
+                meme_assets.remove_file(self._runtime.scope.data_dir, rel)
             raise
 
         for rel in removed_rels:
-            meme_assets.remove_file(self._runtime.data_dir(), rel)
+            meme_assets.remove_file(self._runtime.scope.data_dir, rel)
         for asset in removed_assets:
-            meme_assets.remove_chat_copy(self._runtime.data_dir(), asset)
+            meme_assets.remove_chat_copy(self._runtime.scope.data_dir, asset)
         row = self._meme_record_row(record_id)
         payload = self._meme_payload(row) if row is not None else {}
         payload.update({
@@ -833,7 +897,7 @@ class MemeStore:
                 "SELECT a.* FROM meme_assets a JOIN meme_records r ON r.id=a.record_id "
                 "WHERE a.id=? AND r.visibility_scope='private' AND r.tier='common' "
                 "AND (r.owner_key=? OR (? AND r.owner_key=''))",
-                (int(asset_id), owner_key, int(bool(self._runtime.is_configured_private_owner()))),
+                (int(asset_id), owner_key, int(bool(self._runtime.scope.is_configured_private_owner()))),
             )
             if asset is None:
                 raise ValueError("meme asset not found in this private scope")
@@ -847,10 +911,10 @@ class MemeStore:
                 "AND r.visibility_scope='private' AND r.tier='common' "
                 "AND (r.owner_key=? OR (? AND r.owner_key='')))",
                 (int(asset_id), int(asset["record_id"]), int(asset["record_id"]),
-                 owner_key, int(bool(self._runtime.is_configured_private_owner()))),
+                 owner_key, int(bool(self._runtime.scope.is_configured_private_owner()))),
             )
-            meme_assets.remove_chat_copy(self._runtime.data_dir(), asset)
-            meme_assets.remove_file(self._runtime.data_dir(), rel)
+            meme_assets.remove_chat_copy(self._runtime.scope.data_dir, asset)
+            meme_assets.remove_file(self._runtime.scope.data_dir, rel)
             return {
                 "deleted_asset": int(asset_id),
                 "record_id": int(asset["record_id"]),
@@ -869,7 +933,7 @@ class MemeStore:
         fingerprints = [
             self._meme_text_fingerprint(
                 str(row["title"] or ""),
-                meme_search.parse_aliases(row["aliases"]),
+                meme_context.parse_aliases(row["aliases"]),
                 str(row["meaning"] or ""),
             )
         ]
@@ -877,7 +941,7 @@ class MemeStore:
             fingerprints.append(
                 self.identity_fingerprint(
                     str(row["title"] or ""),
-                    meme_search.parse_aliases(row["aliases"]),
+                    meme_context.parse_aliases(row["aliases"]),
                     str(row["meaning"] or ""),
                 )
             )
@@ -886,7 +950,7 @@ class MemeStore:
             self._meme_mark_forgotten(fingerprints)
             owner_clause = "owner_key=?"
             owner_params: tuple[Any, ...] = (owner_key,)
-            if self._runtime.is_configured_private_owner():
+            if self._runtime.scope.is_configured_private_owner():
                 owner_clause = "(owner_key=? OR owner_key='')"
             changed = conn.execute(
                 "DELETE FROM meme_records WHERE id=? AND visibility_scope='private' "
@@ -896,8 +960,8 @@ class MemeStore:
             if changed.rowcount != 1:
                 raise ValueError("meme record not found or not deletable in this private scope")
         for asset in assets:
-            meme_assets.remove_chat_copy(self._runtime.data_dir(), asset)
-            meme_assets.remove_file(self._runtime.data_dir(), str(asset["path"]))
+            meme_assets.remove_chat_copy(self._runtime.scope.data_dir, asset)
+            meme_assets.remove_file(self._runtime.scope.data_dir, str(asset["path"]))
         return {
             "deleted_record": record_id,
             "deleted_assets": len(assets),
@@ -906,77 +970,127 @@ class MemeStore:
         }
 
 
-    def available_sticker_summary(self) -> str:
+    def inbound_image_exclusions(
+        self, *, session_id: str = "", turn_id: str = "",
+    ) -> tuple[frozenset[int], frozenset[str]]:
+        return self._runtime.scope.inbound_image_exclusions(session_id, turn_id)
+
+    def available_sticker_summary(
+        self,
+        *,
+        exclude_record_ids: Optional[Collection[int]] = None,
+        exclude_asset_ids: Optional[Collection[int | str]] = None,
+    ) -> str:
         from ..governance.source_context import current_chat_scope, in_public_interaction
         scope = current_chat_scope()
-        owner = self._runtime.private_chat_owner() if scope.visibility == "private" else ""
-        if not owner or self._runtime.association_read_owner() != owner:
+        owner = self._runtime.scope.private_chat_owner() if scope.visibility == "private" else ""
+        if not owner or self._runtime.scope.association_read_owner() != owner:
             owner = ""
         return self._sqlite.read_optional(
             lambda conn: meme_context.available_sticker_summary(
-                conn, shadow=self._runtime.shadow_enabled(), public=in_public_interaction(),
+                conn, shadow=self._runtime.scope.shadow_enabled(), public=in_public_interaction(),
                 owner_key=owner, owner_keys=self._runtime.read_owner_keys(owner) if owner else (),
-                allow_legacy_blank_owner=bool(owner and self._runtime.is_configured_private_owner()),
+                allow_legacy_blank_owner=bool(owner and self._runtime.scope.is_configured_private_owner()),
+                exclude_record_ids=exclude_record_ids,
+                exclude_asset_ids=exclude_asset_ids,
             )
         )
 
     def known_meme_terms(self, parts: List[str]) -> List[str]:
         return self._sqlite.read_optional(
-            lambda conn: meme_context.known_meme_terms(conn, parts, shadow=self._runtime.shadow_enabled())
+            lambda conn: meme_context.known_meme_terms(conn, parts, shadow=self._runtime.scope.shadow_enabled())
         )
 
     def public_meme_senses(self, parts: List[str]) -> List[Dict[str, Any]]:
         return self._sqlite.read_optional(
-            lambda conn: meme_context.public_meme_senses(conn, parts, shadow=self._runtime.shadow_enabled())
+            lambda conn: meme_context.public_meme_senses(conn, parts, shadow=self._runtime.scope.shadow_enabled())
         )
 
     def meme_context_for_public_material(self, parts: List[str], *, public_only: bool = False) -> str:
         from ..governance.source_context import current_chat_scope, in_public_interaction
         scope = current_chat_scope()
-        owner = self._runtime.private_chat_owner() if scope.visibility == "private" else ""
-        if owner and self._runtime.association_read_owner() != owner:
+        owner = self._runtime.scope.private_chat_owner() if scope.visibility == "private" else ""
+        if owner and self._runtime.scope.association_read_owner() != owner:
             owner = ""
         return self._sqlite.read_optional(
             lambda conn: meme_context.context_for_public_material(
-                conn, parts, shadow=self._runtime.shadow_enabled(),
+                conn, parts, shadow=self._runtime.scope.shadow_enabled(),
                 public=in_public_interaction(), public_only=public_only,
                 owner_key=owner, owner_keys=self._runtime.read_owner_keys(owner) if owner else (),
-                allow_legacy_blank_owner=bool(owner and self._runtime.is_configured_private_owner()),
+                allow_legacy_blank_owner=bool(owner and self._runtime.scope.is_configured_private_owner()),
             )
         )
 
-    def meme_context_for_turn(self, user_message: Any, *, known_context: Any = None) -> str:
+    def collect_turn_memes(
+        self,
+        user_message: meme_context.TurnMessageInput,
+        *,
+        known_context: meme_context.TurnMessageInput = None,
+        trusted_notes: meme_context.TrustedKnownNotesMap | None = None,
+    ) -> meme_context.CollectedTurnMemes:
         from ..governance.source_context import current_chat_scope, in_public_interaction
         scope = current_chat_scope()
-        owner = self._runtime.private_chat_owner() if scope.visibility == "private" else ""
-        if owner and self._runtime.association_read_owner() != owner:
+        owner = self._runtime.scope.private_chat_owner() if scope.visibility == "private" else ""
+        if owner and self._runtime.scope.association_read_owner() != owner:
             owner = ""
         return self._sqlite.read_optional(
-            lambda conn: meme_context.context_for_turn(
-                conn, user_message, known_context=known_context,
-                shadow=self._runtime.shadow_enabled(), public=in_public_interaction(),
-                owner_key=owner, owner_keys=self._runtime.read_owner_keys(owner) if owner else (),
-                allow_legacy_blank_owner=bool(owner and self._runtime.is_configured_private_owner()),
+            lambda conn: meme_context.collect_turn_memes(
+                conn,
+                user_message,
+                known_context=known_context,
+                trusted_known_notes=trusted_notes or {},
+                shadow=self._runtime.scope.shadow_enabled(),
+                public=in_public_interaction(),
+                owner_key=owner,
+                owner_keys=self._runtime.read_owner_keys(owner) if owner else (),
+                allow_legacy_blank_owner=bool(owner and self._runtime.scope.is_configured_private_owner()),
             )
         )
 
-    def search(self, args: Dict[str, Any]) -> List[Dict[str, Any]]:
-        if self._runtime.shadow_enabled() or not self._sqlite.is_open:
+    def meme_context_for_turn(
+        self,
+        user_message: meme_context.TurnMessageInput,
+        *,
+        known_context: meme_context.TurnMessageInput = None,
+    ) -> str:
+        return self.collect_turn_memes(
+            user_message, known_context=known_context,
+        ).rendered
+
+    def search(
+        self,
+        args: Dict[str, Any],
+        *,
+        exclude_record_ids: Optional[Collection[int]] = None,
+        exclude_asset_ids: Optional[Collection[int | str]] = None,
+        personal_cron_owner: str = "",
+    ) -> List[Dict[str, Any]]:
+        if self._runtime.scope.shadow_enabled() or not self._sqlite.is_open:
             return []
         query = str(args.get("query") or "").strip()
         top_k = max(1, min(10, int(args.get("top_k", 5))))
         purpose = str(args.get("purpose") or "chat_sticker").strip().lower()
         if purpose not in {"chat_sticker", "original"}:
             raise ValueError("purpose must be 'chat_sticker' or 'original'")
+        if purpose == "chat_sticker":
+            if exclude_record_ids is None and exclude_asset_ids is None:
+                excluded_records, excluded_assets = self.inbound_image_exclusions()
+            else:
+                excluded_records = meme_context.normalize_exclude_record_ids(exclude_record_ids)
+                excluded_assets = meme_context.normalize_exclude_asset_ids(exclude_asset_ids)
+        else:
+            excluded_records = frozenset()
+            excluded_assets = frozenset()
         from ..governance.source_context import current_chat_scope
         scope = current_chat_scope()
-        owner = self._runtime.private_chat_owner() if scope.visibility == "private" else ""
-        if owner and self._runtime.association_read_owner() != owner:
+        owner = self._runtime.scope.private_chat_owner() if scope.visibility == "private" else ""
+        if owner and self._runtime.scope.association_read_owner() != owner:
             owner = ""
+        owner = owner or personal_cron_owner
         if owner:
             owners = self._runtime.read_owner_keys(owner)
             owner_clause = "owner_key IN (%s)" % ",".join("?" for _ in owners)
-            if self._runtime.is_configured_private_owner():
+            if personal_cron_owner or self._runtime.scope.is_configured_private_owner():
                 owner_clause = f"({owner_clause} OR owner_key='')"
             sql = (
                 "SELECT * FROM meme_records WHERE "
@@ -991,22 +1105,186 @@ class MemeStore:
             )
             params = ()
 
-        def _snapshot(conn: sqlite3.Connection) -> Tuple[List[sqlite3.Row], set[int]]:
+        def _snapshot(conn: sqlite3.Connection) -> Tuple[List[sqlite3.Row], dict[int, List[sqlite3.Row]], set[int]]:
             snapshot_rows = conn.execute(sql, params).fetchall()
-            fts_hits = meme_search.fts_ids(conn, query) if query else set()
-            return snapshot_rows, fts_hits
+            eligible_rows: List[sqlite3.Row] = []
+            assets_by_record: dict[int, List[sqlite3.Row]] = {}
+            for row in snapshot_rows:
+                record_id = int(row["id"])
+                if record_id in excluded_records:
+                    continue
+                if excluded_assets:
+                    raw_assets = conn.execute(
+                        "SELECT * FROM meme_assets WHERE record_id=? ORDER BY id",
+                        (record_id,),
+                    ).fetchall()
+                    filtered_assets = [
+                        asset for asset in raw_assets
+                        if str(int(asset["id"])) not in excluded_assets
+                    ]
+                    if raw_assets and not filtered_assets:
+                        continue
+                    assets_by_record[record_id] = filtered_assets
+                eligible_rows.append(row)
+            fts_hits = meme_context.fts_ids(conn, query) if query else set()
+            return eligible_rows, assets_by_record, fts_hits
 
-        rows, matched_fts_ids = self._sqlite.read(_snapshot)
-        ranked = meme_search.rank_records(
-            None, query, top_k,
-            embed_text=functools.partial(_embed_text, data_dir=self._runtime.data_dir()),
+        rows, assets_by_record, matched_fts_ids = self._sqlite.read(_snapshot)
+        ranked = meme_context.rank_records(
+            query, top_k,
+            embed_text=functools.partial(_embed_text, data_dir=self._runtime.scope.data_dir),
             tokens=_tokens,
             cosine=_cosine, unpack_vector=_unpack_vector,
             rows=rows, matched_fts_ids=matched_fts_ids,
         )
         return [
             self._meme_payload(
-                item["row"], score=item["score"], match=item["match"], purpose=purpose,
+                item["row"],
+                assets=assets_by_record.get(int(item["row"]["id"])),
+                score=item["score"],
+                match=item["match"],
+                purpose=purpose,
             )
             for item in ranked
         ]
+
+
+MEME_SAVE_SCHEMA = {
+    "name": "sanae_meme_save",
+    "description": (
+        "把文字梗/黑话、别名、完整解释和 0 到多张普通图片/GIF 收进我自己的‘梗与表情记忆区’。"
+        "这不是普通事件，不写 events。解释必须非空：普通图片也要写视觉描述和用途，不要为了凑梗"
+        "强行编造含义，也不要把给自己的说话规矩写进解释里。保存前可先用现有 web_search/web_extract 找到原图 URL，必要时用现有"
+        "vision_analyze 理解图片，再把原图和解释一起保存；我可以自己决定收藏，不要求对方逐次批准。"
+        "同一张图按原始字节 SHA-256 去重；多图保存只写入非重复图，重复素材通过 duplicates 返回"
+        "所属记录，不搬走或改写原记录。没有有效图片时，完全相同的文字梗按标题（有标题时）或别名集合"
+        "（空标题时）加完整解释去重，返回 duplicate_text 和原记录；别名增减、换序或来源/会话不同"
+        "不新建，增补别名请调用 sanae_meme_update。整条删除后默认拒绝写回；只有我主动决定恢复或"
+        "对方明确要求时才传 restore_deleted=true，成功后只清理本次实际恢复内容的墓碑，归档原文件"
+        "继续保留。图片可以是本地路径、http(s) URL 或 data: URL；原文件会复制到持久素材目录，"
+        "不引用临时 cache。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "短名称，例如‘无语’、‘猫猫震惊’；可空"},
+            "meaning": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "必填且非空：完整解释，写清实际意思/解压缩内容、语气、适用场景、必要来历。"
+                    "普通图片也要写视觉描述和用途，不强行编造梗含义。"
+                ),
+            },
+            "aliases": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "同一梗的多文字形式/别名/黑话，越多越利于收到文字时自动关联",
+            },
+            "images": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "0 到多张图片：本地路径、http(s) URL 或 data: URL；GIF 保留原文件",
+            },
+            "restore_deleted": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "默认 false：曾被整条删除的内容不写回。只有她主动决定恢复或用户明确要求时传 true；"
+                    "成功后才移除本次实际恢复文字/素材的墓碑，不影响其他墓碑或归档。"
+                ),
+            },
+            "source": {
+                "type": "string",
+                "description": "来源：qq_favorite / local / web / unknown 等自由文本",
+            },
+            "source_ref": {
+                "type": "string",
+                "description": "来源定位：原消息、网页 URL、本地文件名等，可空",
+            },
+            "source_time": {
+                "type": "string",
+                "description": "来源时间（ISO 8601）；缺省为保存时间",
+            },
+        },
+        "required": ["meaning"],
+    },
+}
+
+MEME_SEARCH_SCHEMA = {
+    "name": "sanae_meme_search",
+    "description": (
+        "按意思、语气、场景、别名或文字梗反向查找她的梗与表情记忆。默认 purpose=chat_sticker："
+        "这是本次作为聊天表情使用，返回的 path 已由代码准备为最长边 300 的发送副本，"
+        "无需模型自己缩放或转换；同时返回 original_path、原 width/height 和 sha256。"
+        "普通照片、截图、正式图片交付必须传 purpose=original，path 直接返回原图原字节，"
+        "不要用聊天表情副本冒充正式交付。发送时在最终回复里使用 MEDIA:<path>，"
+        "由现有 QQ 图片发送链路处理；不要另造发送工具或通道。query 为空时按最近记录返回。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "想表达的意思、场景、情绪或梗的文字形式；可空"},
+            "top_k": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+            "purpose": {
+                "type": "string",
+                "enum": ["chat_sticker", "original"],
+                "default": "chat_sticker",
+                "description": (
+                    "chat_sticker（默认）：本次作为聊天表情发送，path 自动指最长边 300 的发送副本；"
+                    "original：普通照片/截图/正式交付，path 返回原图原字节。"
+                ),
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+MEME_UPDATE_SCHEMA = {
+    "name": "sanae_meme_update",
+    "description": (
+        "修改一条梗/表情记录：改名称、完整解释、别名、来源，追加图片或删除单张素材。"
+        "解释不得清空；不需要改解释时不要传 meaning。add_images 遇到已删除的墓碑图会明确拒绝，"
+        "不会静默跳过；要恢复请用 sanae_meme_save 并传 restore_deleted=true。"
+        "删除整条记录请用 sanae_meme_delete。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "record_id": {"type": "integer", "minimum": 1},
+            "title": {"type": "string"},
+            "meaning": {"type": "string", "minLength": 1},
+            "aliases": {"type": "array", "items": {"type": "string"}},
+            "add_images": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "追加的图片：本地路径、http(s) URL 或 data: URL",
+            },
+            "remove_asset_ids": {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 1},
+                "description": "要删除的素材 id（只删图，不删整条记录）",
+            },
+            "source": {"type": "string"},
+            "source_ref": {"type": "string"},
+            "source_time": {"type": "string"},
+        },
+        "required": ["record_id"],
+    },
+}
+
+MEME_DELETE_SCHEMA = {
+    "name": "sanae_meme_delete",
+    "description": (
+        "删除梗/表情记忆：给 asset_id 只删单张素材；给 record_id 删整条（先归档再删，"
+        "并阻止同内容被自动写回）。两者只给一个。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "record_id": {"type": "integer", "minimum": 1},
+            "asset_id": {"type": "integer", "minimum": 1},
+        },
+        "anyOf": [{"required": ["record_id"]}, {"required": ["asset_id"]}],
+    },
+}

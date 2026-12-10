@@ -1,0 +1,87 @@
+diff --git a/gateway/profile_detached_turn.py b/gateway/profile_detached_turn.py
+new file mode 100644
+index 000000000..9b0d0542c
+--- /dev/null
++++ b/gateway/profile_detached_turn.py
+@@ -0,0 +1,80 @@
++"""Resolve an authorized detached turn against a live profile's primary model."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, replace
++from pathlib import Path
++from typing import Any
++
++from agent.detached_turn import DetachedTurnRequest, DetachedTurnResult, run_detached_turn
++from run_agent import AIAgent
++
++from .detached_delivery import ConversationSnapshot, verified_delivery_source, capture_bound_conversation
++from .run import _load_gateway_config, _platform_config_key, _profile_runtime_scope
++from .session import SessionSource
++from .session_cron import owner_for_home
++
++
++@dataclass(frozen=True)
++class ProfileDetachedRun:
++    request: DetachedTurnRequest
++    detached_session_id: str
++    toolsets: tuple[str, ...]
++    parent: ConversationSnapshot | None = None
++
++
++def _cold_agent(runner: Any, plan: ProfileDetachedRun, source: SessionSource | None) -> AIAgent:
++    config = _load_gateway_config()
++    parent_key = plan.parent.route.session_key if plan.parent is not None else None
++    model, runtime = runner._resolve_session_agent_runtime(source=source, session_key=parent_key, user_config=config)
++    tier = runner._resolve_session_service_tier(source=source, session_key=parent_key)
++    route = runner._resolve_turn_agent_config("", model, runtime, tier=tier)
++    reasoning = runner._resolve_session_reasoning_config(source=source, session_key=parent_key, model=model)
++    routing = runner._provider_routing
++    return AIAgent(
++        model=route["model"], **route["runtime"], quiet_mode=True, verbose_logging=False,
++        enabled_toolsets=[*plan.toolsets, "no_mcp"], skip_memory=True, skip_context_files=True,
++        skip_background_review=True, max_iterations=plan.request.max_iterations,
++        reasoning_config=reasoning, service_tier=tier, request_overrides=route.get("request_overrides"),
++        providers_allowed=routing.get("only"), providers_ignored=routing.get("ignore"),
++        providers_order=routing.get("order"), provider_sort=routing.get("sort"),
++        provider_require_parameters=routing.get("require_parameters", False),
++        provider_data_collection=routing.get("data_collection"), fallback_model=runner._refresh_fallback_model(),
++        session_id=plan.detached_session_id, platform=_platform_config_key(source.platform) if source else "cron",
++    )
++
++
++def run_profile_detached_turn(home: Path, plan: ProfileDetachedRun) -> DetachedTurnResult:
++    """Use a verified parent if supplied and keep unbound work on an isolated runtime."""
++    home = home.resolve()
++    owner = owner_for_home(home)
++    if owner is None:
++        raise RuntimeError("No live Gateway owns the requested profile")
++    if not plan.detached_session_id:
++        raise ValueError("Detached runtime requires a distinct session id")
++    if plan.request.history:
++        raise PermissionError("Only a verified Gateway snapshot can provide detached history")
++
++    authority, _ = owner
++    runner = authority.runner
++    parent: AIAgent | None = None
++    request = plan.request
++    source = None
++    with _profile_runtime_scope(home):
++        if plan.parent is not None:
++            if plan.detached_session_id == plan.parent.route.session_id:
++                raise PermissionError("A cold detached runtime cannot share a parent session id")
++            source = verified_delivery_source(authority, home, plan.parent.route)
++            observed = capture_bound_conversation(home, plan.parent.route)
++            if observed.watermark != plan.parent.watermark:
++                raise PermissionError("The bound parent changed before detached execution")
++            request = replace(request, history=observed.history)
++            parent = runner._cached_agent_for(plan.parent.route.session_key)
++            if parent is not None and parent.session_id != plan.parent.route.session_id:
++                parent = None
++        elif not request.policy.override_system_prompt:
++            raise PermissionError("A detached turn without a parent requires an independent prompt")
++
++        return run_detached_turn(
++            request, parent=parent, cold_agent_factory=lambda: _cold_agent(runner, plan, source),
++        )
+\ No newline at end of file

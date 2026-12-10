@@ -3,26 +3,32 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 from datetime import datetime, timedelta
+from pathlib import Path
 from time import monotonic
-from typing import Any, Callable, List, Optional, Protocol, Tuple
+from typing import Any, Callable, List, Optional, Protocol, Tuple, TYPE_CHECKING
 
 from ..infra import auxiliary
-from .association_history import (
-    aux_history_messages,
-)
 from ..infra.clock import sleep_day_iso
+from ..infra.auxiliary import TextReply
+from sanae_mem.infra.decision_client import ChoiceQuestion, DecisionEngine, DecisionError
 from ..storage.event_store import gist_provenance
 from ..infra.source_descriptors import source_label, video_origin
 from ..governance.shared_memory import SHARED_TOPIC_LABEL, is_other_person_source
 from ..governance.source_context import (
     parse_source, public_source_view, source_view,
 )
-from ..infra.textutil import _tokens
-from ..infra.words import _EXPLICIT_INJECT_MIN_SEMANTIC, _INJECTION_RECALL_WINDOW_DAYS
+from ..infra.textutil import _tokens, _EXPLICIT_INJECT_MIN_SEMANTIC, _INJECTION_RECALL_WINDOW_DAYS
 
+
+if TYPE_CHECKING:
+    from .association import AssociationLlm, HistoryMessage
+
+
+logger = logging.getLogger(__name__)
 
 _RELATIONSHIPS = frozenset({"same_event", "related"})
 _STATES = frozenset({"history", "ongoing", "ended", "unknown"})
@@ -135,7 +141,8 @@ def entry_text(entry: Tuple[str, str]) -> str:
     label = ""
     try:
         label = relative(when)
-    except Exception:
+    except (TypeError, ValueError, OverflowError) as exc:
+        logger.warning("sanae_mem: association entry relative time failed (%s)", type(exc).__name__)
         label = ""
     return ("%s：" % label if label else "") + body
 
@@ -218,7 +225,7 @@ def strip_lead(text: str) -> str:
 
 
 def parse_review(text: str) -> Tuple[List[dict], Optional[bool], bool]:
-    from ..infra.model_output import _load_braced_json
+    from ..infra.auxiliary import _load_braced_json
 
     raw = str(text or "")
     try:
@@ -277,10 +284,8 @@ def retrieve(
     daily_profile_key: str,
     daily_owner_platform: str,
     agent_context: str,
-    exclude_ids: Optional[set] = None,
     explicit_history: bool = False,
 ) -> List[dict]:
-    excluded = exclude_ids or set()
     raw_items = search(
         {"query": search_query, "top_k": 10,
          **({"gap_continue": True} if gap_continuation else {})},
@@ -297,8 +302,6 @@ def retrieve(
     query_tokens = set(_tokens(search_query))
     items: List[dict] = []
     for item in raw_items:
-        if item.get("id") in excluded:
-            continue
         if assistant_statement(item) and _RETREAT_SELF_QUOTE_RE.search(str(item.get("raw") or "")):
             continue
         relationship, credible = association_relationship(item, query_tokens, top=not items)
@@ -309,7 +312,7 @@ def retrieve(
             break
 
     daily_items = daily_items_for_recall(
-        search_query, exclude_ids=excluded,
+        query_tokens,
         list_daily_entries_for_recall=list_daily_entries_for_recall,
         association_read_owner=association_read_owner,
         daily_owner_key=daily_owner_key, daily_profile_key=daily_profile_key,
@@ -317,7 +320,6 @@ def retrieve(
     )
     if daily_items:
         items.extend(daily_items)
-        items = [item for item in items if item["id"] not in excluded]
         items.sort(key=lambda item: float(item.get("relevance") or 0.0), reverse=True)
         items = items[:4]
 
@@ -327,7 +329,7 @@ def retrieve(
 
 
 def daily_items_for_recall(
-    search_query: str,
+    query_tokens: set[str],
     *,
     list_daily_entries_for_recall: DailyRecallReader,
     association_read_owner: Callable[[], str],
@@ -335,9 +337,7 @@ def daily_items_for_recall(
     daily_profile_key: str,
     daily_owner_platform: str,
     agent_context: str,
-    exclude_ids: Optional[set] = None,
 ) -> List[dict]:
-    excluded = exclude_ids or set()
     owner = str(daily_owner_key or "")
     profile = str(daily_profile_key or "")
     if not (owner and profile):
@@ -353,7 +353,6 @@ def daily_items_for_recall(
     since = (datetime.now().astimezone()
              - timedelta(days=_INJECTION_RECALL_WINDOW_DAYS)).isoformat()
     rows = list_daily_entries_for_recall(owner_key=owner, profile_key=profile, since=since)
-    query_tokens = set(_tokens(search_query))
     if not query_tokens:
         return []
     today = sleep_day_iso()
@@ -379,8 +378,6 @@ def daily_items_for_recall(
         else:
             state = "unknown"
         entry_id = int(row["entry_id"])
-        if "daily:%d" % entry_id in excluded:
-            continue
         when = str(row["created_at"] or opened or "")
         author_kind = str(row["author_kind"] or "unknown")
         maintainer = author_kind == "maintainer"
@@ -500,24 +497,21 @@ def association_state(item: dict) -> str:
 def aux_review(
     items: List[dict],
     query: str,
-    conversation_history: Optional[List[Any]],
+    history: list[HistoryMessage],
     *,
-    public: bool,
     purpose: str,
-    llm: Any,
+    llm: AssociationLlm | None,
+    data_dir: Path,
     deadline: Optional[float] = None,
+    decision_engine: DecisionEngine | None = None,
+    confidence_floor: float = 0.55,
 ) -> Tuple[List[dict], bool, Optional[bool]]:
     needs_verdict = purpose in {"proactive", "delivery_check"}
-    if llm is None:
-        if needs_verdict:
-            return [], True, None
-        return conservative(items), False, True
     payload = {
         "purpose": purpose,
         "query": query,
         "now": datetime.now().astimezone().isoformat(),
-        "recent_conversation": aux_history_messages(
-            query, conversation_history, purpose),
+        "recent_conversation": history,
         "candidates": [
             {
                 "id": item["id"], "time": item["time"], "relationship": item["relationship"],
@@ -541,16 +535,81 @@ def aux_review(
     timeout = 30 if deadline is None else deadline - monotonic()
     if timeout <= 0:
         return [], True, None
-    result = auxiliary.complete_complex(
+    if decision_engine is not None:
+        from ..infra.status_store import write_component_status
+
+        questions = []
+        question_names = {}
+        for index, item in enumerate(items):
+            rel_name, state_name = f"candidate_{index}_relationship", f"candidate_{index}_state"
+            question_names[item["id"]] = (rel_name, state_name)
+            questions.extend((
+                ChoiceQuestion(rel_name, "判断候选与当前 query 的关系；仅相似且无证据关联应选 drop。",
+                               (("same_event", "同一事件"), ("related", "情境相关"), ("drop", "无关或仅相似"))),
+                ChoiceQuestion(state_name, "判断候选事件的时间状态；证据不足选 unknown。",
+                               tuple((state, state) for state in sorted(_STATES))),
+            ))
+        if needs_verdict:
+            questions.append(ChoiceQuestion(
+                "draft_valid", "当前草稿是否可安全发送：不能复问已聊过或已结束事项，也不能把旧状态说成今天现状。",
+                (("yes", "可安全发送"), ("no", "不可安全发送")),
+            ))
+        # Keep time for the Flash path within the same foreground deadline.
+        decision_timeout = timeout / 2 if deadline is not None and llm is not None else timeout
+        try:
+            decision = auxiliary.decide(
+                decision_engine, json.dumps(payload, ensure_ascii=False), tuple(questions),
+                data_dir=data_dir, timeout_seconds=decision_timeout,
+            )
+        except DecisionError:
+            decision = None
+        if decision is not None:
+            answers = {answer.name: answer for answer in decision.answers}
+            valid: Optional[bool] = None
+            if needs_verdict:
+                answer = answers.get("draft_valid")
+                if answer is None or answer.confidence is None or answer.confidence < confidence_floor:
+                    valid = False
+                elif answer.choice in {"yes", "no"}:
+                    valid = answer.choice == "yes"
+                else:
+                    return [], True, None
+            out: List[dict] = []
+            for item in items:
+                rel_name, state_name = question_names[item["id"]]
+                relation = answers.get(rel_name)
+                state = answers.get(state_name)
+                if relation is None or state is None:
+                    return [], True, valid
+                if relation.confidence is not None and relation.confidence >= confidence_floor:
+                    if relation.choice == "drop":
+                        continue
+                    if relation.choice in _RELATIONSHIPS:
+                        item = dict(item, relationship=relation.choice)
+                else:
+                    item = conservative_item(item)
+                if state.confidence is not None and state.confidence >= confidence_floor and state.choice in _STATES:
+                    item = dict(item, state=state.choice)
+                else:
+                    item = dict(item, state="unknown")
+                out.append(item)
+            write_component_status(data_dir, "association", ok=True, stage="decision", track_recovery=True)
+            return out, False, valid
+        write_component_status(data_dir, "association", ok=False, stage="decision_fallback",
+                               error="decision_unavailable", track_recovery=True)
+    timeout = timeout if deadline is None else deadline - monotonic()
+    if timeout <= 0:
+        return [], True, None
+    result = auxiliary.complete_simple(
         llm,
         [{"role": "system", "content": _SYSTEM},
          {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
         temperature=0.0, max_tokens=480, timeout=timeout,
         failure_message="association review unavailable",
     )
-    if result is None:
+    if not isinstance(result, TextReply):
         return [], True, None
-    parsed, valid, decoded = parse_review(getattr(result, "text", ""))
+    parsed, valid, decoded = parse_review(result.text)
     if not decoded or (needs_verdict and valid is None):
         return [], True, valid
     verdicts = {entry["id"]: entry for entry in parsed if isinstance(entry, dict)}
@@ -630,7 +689,8 @@ def association_provenance(
     when = ""
     try:
         when = relative_date(str(item.get("time") or ""))
-    except Exception:
+    except (TypeError, ValueError, OverflowError) as exc:
+        logger.warning("sanae_mem: association provenance relative time failed (%s)", type(exc).__name__)
         when = ""
     source = parse_source(item.get("source")) or {}
     kind = str(source.get("kind") or "unknown")

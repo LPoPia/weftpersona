@@ -2,54 +2,70 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import threading
 import time
-from collections import deque
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
+from ..governance.account_binding import current_profile
 from ..governance.group_scope import GroupGrant, member_impression_owner, member_impression_read_owners
+from ..governance.free_think_state import current_personal_cron
+from ..infra.mood_axes import live_axes
+from .state.free_think_material import familiar_material
+from ..storage.inner_state_store import read_free_think_axes
+from ..governance.prompt_presenter import render_impression, render_private_or_cron_turn
 from ..governance.source_context import current_chat_scope, source_json
-from ..infra.atomic_io import atomic_json_write, file_lock
-from ..infra.clock import shanghai_datetime
+from ..domains.commitments import Commitments
+from ..governance.memory_axis import MemoryAxis
+from sanae_mem.infra.decision_client import DecisionEngine
 from ..infra.contracts import CasConflictError
-from ..infra.host_bridge import (
-    ctx_bound,
-    current_cron_binding,
-    is_delegated_child_turn,
-    is_test_isolated_turn,
-    spawn_context_thread,
+from ..infra.status_store import ComponentFailure, StatusStore
+from ..infra.host_bridge import current_cron_binding, is_delegated_child_turn
+from ..storage import background_tasks
+from ..storage.impression_store import (
+    Impression, compose_impression_sections, read_impression, read_impression_snapshot, write_impression,
 )
-from ..infra.status_store import _STATUS_WRITER, _component_error_code, read_status_file
-from ..storage.background_tasks import BackgroundTasks
 from ..storage.sqlite_facade import SqliteFacade
 from .daily_inputs import delivered_user_input
-from .impression import read_impression, render_impression, write_impression
-from .inner_state_life import INNER_STATE_MARKER
+from .daily_context import DailyContext
+from .daily_state import DailyState
+from .inner_state import InnerStatePersona, InnerStateService
 from .inner_state_spark import consume_pending_spark
-from .inner_state_types import InnerState, InnerStateTarget
-from .life_context import collect_life_experiences, collect_recent_activities
+from ..storage.inner_state_store import InnerStateTarget
+from .life_context import collect_life_experiences
+from .night_meme import delivered_exchange_proof
 from .previous_session import PreviousSessionQuery, read_previous_session_tail
-from .self_utterances import HEADER as _SELF_HEADER, recent_self_utterances
-from .turn_user_context import record_turn_user_context
+from .private_cues import PrivateCues
+from .public_aftertaste import PublicAftertaste
+from sanae_mem.cognitive.state.activity_slot import ActivitySlot
+from sanae_mem.cognitive.state.bridge_recall import BridgeRecall
+from sanae_mem.cognitive.state.commitment_slot import CommitmentSlot
+from sanae_mem.cognitive.state.contracts import (
+    ChatDeliveryCompletion,
+    ImpressionSnapshot,
+    SlotSettleOutcome,
+    TurnScene,
+    StateRenderContext,
+    TurnScope,
+    TurnStateSnapshot,
+)
+from sanae_mem.cognitive.state.curiosity_slot import CuriositySlot, CuriositySlotDependencies
+from sanae_mem.cognitive.state.flash import StateFlashModel
+from sanae_mem.cognitive.state.hub import StateHub, StateHubSettleResult
+from sanae_mem.cognitive.state.impression_slot import ImpressionSlot, ImpressionSlotDependencies
+from sanae_mem.cognitive.state.mood_slot import MoodSlot
+from sanae_mem.cognitive.state.partner_daily_slot import PartnerDailySlot
+from sanae_mem.cognitive.state.turn_snapshot import (
+    effective_snapshot_turn_id,
+    get_scoped_turn_snapshot,
+    get_turn_snapshot,
+    record_turn_read_failures,
+    snapshot_scope_matches,
+    update_turn_snapshot,
+)
 
 logger = logging.getLogger(__name__)
-
-_ACTIVITY_LEAD = (
-    "（以下是我自己的空闲经历；顺口提起时只先丢半句引子或一句简单印象，留白看他接不接茬；"
-    "哪怕正聊在共同兴头上，也只用一两句日常大白话带过核心意思，绝不照抄下面的书面术语或分步说明）\n我这阵子刚做完的事："
-)
-_WAIT_SECONDS = 3.0
-_RECEIPT_WAIT_SECONDS = 30.0
-_RECEIPT_POLL_SECONDS = 0.1
-BackgroundLane = Literal["private", "group", "cron"]
-_LegacyTarget = tuple[Path, str]
-_QueueTarget = tuple[Path, str, BackgroundLane]
-_Target = _QueueTarget
-_TargetLike = _QueueTarget | _LegacyTarget
-
 
 INNER_STATE_SCHEMA = {
     "name": "sanae_inner_state",
@@ -70,347 +86,31 @@ INNER_STATE_SCHEMA = {
 }
 
 
+class InnerTurnScope(Protocol):
+    @property
+    def data_dir(self) -> Path: ...
+    @property
+    def daily_profile_key(self) -> str: ...
+    @property
+    def read_owner_keys(self) -> tuple[str, ...]: ...
+    def home_path(self) -> Path: ...
+    def inner_persona(self) -> InnerStatePersona: ...
+    def private_inner_turn_owner(self, session_id: str) -> str: ...
+    def authorized_personal_cron_owner(self, session_id: str) -> str: ...
+    def is_configured_private_owner(self) -> bool: ...
+    def group_scope_grant(self) -> GroupGrant | None: ...
+    def live_group_config(self) -> Mapping[str, object] | None: ...
+
+
 @dataclass(frozen=True)
-class _QueuedJob:
-    run: Callable[[], None]
-    finished: threading.Event
-    background_tasks: BackgroundTasks
-    test_isolated: bool
+class VerifiedDeliveryOutcome:
+    """Aggregated Step-5 settlement result from ``StateHub.settle_turn``."""
 
-    def __post_init__(self) -> None:
-        if self.background_tasks is None:
-            raise ValueError("background job requires a background task registry")
-
-
-@dataclass
-class _Updates:
-    queue: deque[_QueuedJob]
-    latest: threading.Event
-
-
-_updates_lock = threading.Lock()
-_updates: dict[_QueueTarget, _Updates] = {}
-
-
-@dataclass(eq=False)
-class _ReceiptWatch:
-    target: _TargetLike
-    probe: Callable[[], tuple[bool, float | None]]
-    apply: Callable[[float], None]
-    expires: float
-    background_tasks: BackgroundTasks
-
-    def __post_init__(self) -> None:
-        if self.background_tasks is None:
-            raise ValueError("background delivery watch requires a background task registry")
-
-
-_receipts_lock = threading.Lock()
-_receipt_watches: dict[_ReceiptWatch, None] = {}
-_receipt_worker_running = False
-
-
-def _normalize_lane(lane: str) -> BackgroundLane:
-    if lane == "private":
-        return "private"
-    if lane == "group":
-        return "group"
-    if lane == "cron":
-        return "cron"
-    raise ValueError(f"unsupported background queue lane: {lane!r}")
-
-
-def _normalize_queue_target(
-    target: _TargetLike,
-    *,
-    default_lane: BackgroundLane = "private",
-) -> _QueueTarget:
-    if len(target) == 3:
-        data_dir, profile_key, lane = target
-        return (Path(data_dir).expanduser().resolve(), str(profile_key), _normalize_lane(lane))
-    if len(target) == 2:
-        data_dir, profile_key = target
-        return (Path(data_dir).expanduser().resolve(), str(profile_key), default_lane)
-    raise ValueError(f"expected (data_dir, profile_key[, lane]) target, got {target!r}")
-
-
-def _parse_target_filter(
-    target: _TargetLike | None,
-    lane: BackgroundLane | None,
-) -> tuple[tuple[Path, str] | None, BackgroundLane | None]:
-    normalized_lane = _normalize_lane(lane) if lane is not None else None
-    if target is None:
-        return None, normalized_lane
-    if len(target) == 3:
-        data_dir, profile_key, target_lane = target
-        resolved_lane = _normalize_lane(target_lane)
-        if normalized_lane is not None and normalized_lane != resolved_lane:
-            raise ValueError(
-                f"conflicting lanes: target has {resolved_lane!r}, lane argument has {normalized_lane!r}"
-            )
-        return (Path(data_dir).expanduser().resolve(), str(profile_key)), resolved_lane
-    if len(target) == 2:
-        data_dir, profile_key = target
-        return (Path(data_dir).expanduser().resolve(), str(profile_key)), normalized_lane
-    raise ValueError(f"expected (data_dir, profile_key[, lane]) target, got {target!r}")
-
-
-def _matches_queue_target(
-    queue_target: _QueueTarget,
-    owner_filter: tuple[Path, str] | None,
-    lane_filter: BackgroundLane | None,
-) -> bool:
-    if owner_filter is not None and (queue_target[0], queue_target[1]) != owner_filter:
-        return False
-    if lane_filter is not None and queue_target[2] != lane_filter:
-        return False
-    return True
-
-
-def _record_background_failure(target: _QueueTarget, exc: BaseException) -> None:
-    """Persist background worker failure metadata to *data_dir*/status.json without chat text."""
-    data_dir, _profile_key, lane = target
-    path = Path(data_dir).expanduser().resolve() / "status.json"
-    error_code = _component_error_code(type(exc).__name__)
-    recorded_at = shanghai_datetime(None).isoformat(timespec="seconds")
-    try:
-        with _STATUS_WRITER, file_lock(path.with_suffix(".lock")):
-            latest = read_status_file(path)
-            raw_components = latest.get("components")
-            components: dict[str, object] = (
-                dict(raw_components) if isinstance(raw_components, dict) else {}
-            )
-            previous = components.get("background_worker")
-            prev_count = previous.get("failure_count") if isinstance(previous, dict) else 0
-            components["background_worker"] = {
-                "ok": False,
-                "stage": "drain",
-                "lane": lane,
-                "error": error_code,
-                "at": recorded_at,
-                "failure_count": (prev_count if type(prev_count) is int else 0) + 1,
-            }
-            latest["components"] = components
-            atomic_json_write(path, latest)
-    except OSError as status_exc:
-        logger.warning(
-            "sanae_mem: background worker status write failed (lane=%s, error=%s)",
-            lane,
-            type(status_exc).__name__,
-        )
-
-
-def _collect_deliveries(
-    target: _TargetLike | None = None,
-    *,
-    lane: BackgroundLane | None = None,
-) -> None:
-    """Probe without blocking; confirmed turns queue chronologically per owner lane."""
-    owner_filter, lane_filter = _parse_target_filter(target, lane)
-    with _receipts_lock:
-        watches = [
-            watch
-            for watch in _receipt_watches
-            if _matches_queue_target(_normalize_queue_target(watch.target), owner_filter, lane_filter)
-        ]
-    ready: list[tuple[_ReceiptWatch, float | None]] = []
-    for watch in watches:
-        try:
-            terminal, delivered_at = watch.probe()
-        except Exception as exc:
-            logger.warning("sanae_mem: delivery receipt read failed (%s)", type(exc).__name__)
-            terminal, delivered_at = True, None
-        if terminal or time.monotonic() >= watch.expires:
-            ready.append((watch, delivered_at))
-    with _receipts_lock:
-        ready_by_target: dict[_QueueTarget, list[tuple[_ReceiptWatch, float]]] = {}
-        for watch, delivered_at in ready:
-            if watch not in _receipt_watches:
-                continue
-            del _receipt_watches[watch]
-            if delivered_at is not None:
-                queue_target = _normalize_queue_target(watch.target)
-                ready_by_target.setdefault(queue_target, []).append((watch, delivered_at))
-
-        for queue_target, queued in ready_by_target.items():
-            for watch, delivered_at in sorted(queued, key=lambda item: item[1]):
-                _submit(
-                    watch.background_tasks,
-                    queue_target,
-                    lambda w=watch, at=delivered_at: w.apply(at),
-                )
-
-
-def _poll_delivery_receipts() -> None:
-    global _receipt_worker_running
-    while True:
-        _collect_deliveries()
-        with _receipts_lock:
-            if not _receipt_watches:
-                _receipt_worker_running = False
-                return
-        time.sleep(_RECEIPT_POLL_SECONDS)
-
-
-def _watch_delivery(
-    target: _TargetLike,
-    probe: Callable[[], tuple[bool, float | None]],
-    apply: Callable[[float], None],
-    *,
-    background_tasks: BackgroundTasks,
-) -> None:
-    global _receipt_worker_running
-    if background_tasks is None:
-        raise ValueError("background delivery watch requires a background task registry")
-    queue_target = _normalize_queue_target(target)
-    watch = _ReceiptWatch(
-        queue_target,
-        probe,
-        ctx_bound(apply),
-        time.monotonic() + _RECEIPT_WAIT_SECONDS,
-        background_tasks=background_tasks,
-    )
-    with _receipts_lock:
-        _receipt_watches[watch] = None
-        if not _receipt_worker_running:
-            _receipt_worker_running = True
-            try:
-                spawn_context_thread(_poll_delivery_receipts, name="sanae-delivery-receipts").start()
-            except Exception:
-                del _receipt_watches[watch]
-                _receipt_worker_running = False
-                raise
-
-
-def _drain(target: _QueueTarget, updates: _Updates) -> None:
-    while True:
-        with _updates_lock:
-            if not updates.queue:
-                del _updates[target]
-                return
-            queued = updates.queue.popleft()
-        try:
-            queued.run()
-        except Exception as exc:
-            logger.warning(
-                "sanae_mem: background worker failed (lane=%s, error=%s)",
-                target[2],
-                type(exc).__name__,
-            )
-            if not queued.test_isolated:
-                _record_background_failure(target, exc)
-        finally:
-            try:
-                queued.background_tasks.complete()
-            finally:
-                queued.finished.set()
-
-
-def _submit(
-    background_tasks: BackgroundTasks,
-    target: _TargetLike,
-    job: Callable[[], None],
-) -> bool:
-    if background_tasks is None:
-        raise ValueError("background queue submission requires a background task registry")
-    queue_target = _normalize_queue_target(target)
-    if not background_tasks.try_register():
-        logger.warning(
-            "sanae_mem: rejected background job after provider shutdown (lane=%s)",
-            queue_target[2],
-        )
-        return False
-    try:
-        finished = threading.Event()
-        queued = _QueuedJob(
-            run=ctx_bound(job),
-            finished=finished,
-            background_tasks=background_tasks,
-            test_isolated=is_test_isolated_turn(),
-        )
-        with _updates_lock:
-            updates = _updates.get(queue_target)
-            if updates is not None:
-                updates.queue.append(queued)
-                updates.latest = finished
-                return True
-            updates = _updates[queue_target] = _Updates(deque([queued]), finished)
-            try:
-                spawn_context_thread(
-                    _drain,
-                    name=f"sanae-bg-{queue_target[2]}",
-                    args=(queue_target, updates),
-                ).start()
-            except BaseException:
-                del _updates[queue_target]
-                raise
-    except BaseException:
-        background_tasks.complete()
-        raise
-    return True
-
-
-def _wait_for_pending(
-    target: _TargetLike,
-    *,
-    lane: BackgroundLane | None = None,
-    timeout: float = _WAIT_SECONDS,
-) -> None:
-    # The next turn can start before the poller's next tick. Recheck actual receipts now.
-    wait_for_pending_updates(target, lane=lane, timeout=timeout)
-
-
-def wait_for_pending_updates(
-    target: _TargetLike | None = None,
-    *,
-    lane: BackgroundLane | None = None,
-    timeout: float = _WAIT_SECONDS,
-) -> bool:
-    """Wait deterministically for queued background updates matching *target* and *lane*."""
-    owner_filter, lane_filter = _parse_target_filter(target, lane)
-    _collect_deliveries(target, lane=lane)
-    with _updates_lock:
-        events = [
-            updates.latest
-            for queue_target, updates in _updates.items()
-            if _matches_queue_target(queue_target, owner_filter, lane_filter)
-        ]
-    if not events:
-        return True
-    deadline = time.monotonic() + max(0.0, timeout)
-    for event in events:
-        remaining = max(0.0, deadline - time.monotonic())
-        if not event.wait(remaining):
-            return False
-    return True
-
-
-class _RenderInnerState(Protocol):
-    def __call__(
-        self, *, target: InnerStateTarget, owner_key: str, session_id: str, internal: bool,
-    ) -> str: ...
-
-
-class _WriteInnerState(Protocol):
-    def __call__(self, text: str, /, *, turn_id: str, owner_key: str, internal: bool) -> InnerState: ...
-
-
-class _UpdateInnerState(Protocol):
-    def __call__(
-        self, *, turn_id: str, user_text: str, assistant_text: str, experiences: str,
-        image_context: str, session_id: str, now: float, target: InnerStateTarget,
-        impression_target: tuple[Path, str, str], owner_key: str,
-    ) -> bool: ...
-
-
-class _RecordInnerStateFailure(Protocol):
-    def __call__(self, reason: str, /, *, session_id: str, target: InnerStateTarget) -> None: ...
-
-
-class _RecordDeliveredRementions(Protocol):
-    def __call__(
-        self, *, owner_key: str, user_text: str, assistant_text: str, turn_id: str, delivered_at: float,
-    ) -> Mapping[str, object]: ...
+    daily_recorded: bool
+    daily_reason: str
+    commitments_updated: bool
+    inner_state_updated: bool
+    hub_result: StateHubSettleResult | None = None
 
 
 class InnerWiring:
@@ -418,72 +118,76 @@ class InnerWiring:
         self,
         sqlite: SqliteFacade,
         *,
-        current_home: Callable[[], Path],
-        current_data_dir: Callable[[], Path],
-        current_profile: Callable[[], str],
-        read_owners: Callable[[], tuple[str, ...]],
-        partner_name: str,
-        partner_role: str,
-        private_turn_owner: Callable[[str], str],
-        authorized_cron_owner: Callable[[str], str],
-        is_maintainer: Callable[[], bool],
-        group_grant: Callable[[], GroupGrant | None],
-        render_maintainer_daily_facts: Callable[[], str],
-        render_commitments: Callable[[str], str],
-        inner_state_target: Callable[[], InnerStateTarget],
-        latest_inner_state: Callable[[InnerStateTarget], InnerState | None],
-        render_inner_state: _RenderInnerState,
-        write_inner_state: _WriteInnerState,
-        update_inner_state: _UpdateInnerState,
-        record_inner_state_failure: _RecordInnerStateFailure,
-        record_delivered_rementions: _RecordDeliveredRementions,
-        resolve_explored_curiosity: Callable[[str], int],
+        scope: InnerTurnScope,
+        inner_state: InnerStateService,
+        memory_axis: MemoryAxis,
+        mood: MoodSlot,
+        current_model: Callable[[], StateFlashModel | None],
+        status: StatusStore,
+        daily_state: DailyState,
+        daily_context: DailyContext,
+        commitments: Commitments,
     ) -> None:
         self._sqlite = sqlite
-        self._current_home = current_home
-        self._current_data_dir = current_data_dir
-        self._current_profile = current_profile
-        self._read_owners = read_owners
-        self._partner_name = partner_name
-        self._partner_role = partner_role
-        self._private_turn_owner = private_turn_owner
-        self._authorized_cron_owner = authorized_cron_owner
-        self._is_maintainer = is_maintainer
-        self._group_grant = group_grant
-        self._render_maintainer_daily_facts = render_maintainer_daily_facts
-        self._render_commitments = render_commitments
-        self._inner_state_target = inner_state_target
-        self._latest_inner_state = latest_inner_state
-        self._render_inner_state = render_inner_state
-        self._write_inner_state = write_inner_state
-        self._update_inner_state = update_inner_state
-        self._record_inner_state_failure = record_inner_state_failure
-        self._record_delivered_rementions = record_delivered_rementions
-        self._resolve_explored_curiosity = resolve_explored_curiosity
+        self._scope = scope
+        self._inner_state = inner_state
+        self._memory_axis = memory_axis
+        self._status = status
+        self._public_aftertaste = PublicAftertaste(sqlite)
+        self._private_cues = PrivateCues(sqlite, daily_state, commitments)
+        self._bridge_recall = BridgeRecall(sqlite, None)
+        self._state_hub = StateHub(
+            mood=mood,
+            impression=ImpressionSlot(
+                ImpressionSlotDependencies(
+                    current_model=current_model,
+                    partner_name=lambda: scope.inner_persona().partner_name,
+                    partner_role=lambda: scope.inner_persona().partner_role,
+                    partner_pronoun=lambda: scope.inner_persona().partner_pronoun,
+                    write_maintenance_status=status.write_maintenance,
+                )
+            ),
+            activity=ActivitySlot(),
+            commitment=CommitmentSlot(commitments),
+            partner_daily=PartnerDailySlot(daily_context, status),
+            curiosity=CuriositySlot(
+                CuriositySlotDependencies(
+                    daily_state=daily_state,
+                    write_maintenance_status=status.write_maintenance,
+                )
+            ),
+            current_model=current_model,
+        )
 
-    def reconfigure(self, *, partner_name: str, partner_role: str) -> None:
-        self._partner_name = partner_name
-        self._partner_role = partner_role
+    @property
+    def state_hub(self) -> StateHub:
+        return self._state_hub
+
+    def reconfigure_decision_engine(
+        self, engine: DecisionEngine | None, *, confidence_floor: float,
+    ) -> None:
+        self._bridge_recall.reconfigure_decision_engine(engine)
+        self._state_hub.mood.reconfigure_decision_engine(engine, confidence_floor=confidence_floor)
 
     def cron_inner_scope(
         self, *, session_id: str, synthetic: bool,
     ) -> tuple[str, str] | None:
         if synthetic or not session_id:
             return None
-        owner = self._authorized_cron_owner(session_id)
-        return (owner, self._current_profile()) if owner else None
+        owner = self._scope.authorized_personal_cron_owner(session_id)
+        return (owner, self._scope.daily_profile_key) if owner else None
 
     def inner_turn_scope(
         self, *, session_id: str, turn_id: str, synthetic: bool = False,
     ) -> tuple[str, str] | None:
         if synthetic or not turn_id or turn_id == "system-prompt" or not session_id:
             return None
-        owner = self._private_turn_owner(session_id)
-        return (owner, self._current_profile()) if owner else None
+        owner = self._scope.private_inner_turn_owner(session_id)
+        return (owner, self._scope.daily_profile_key) if owner else None
 
     def current_turn_context(
         self, *, session_id: str, turn_id: str, synthetic: bool, sender_id: str,
-        sender_id_alt: str, durable_native_thread: bool,
+        sender_id_alt: str, durable_native_thread: bool, authored_user_message: str | None = None,
     ) -> str:
         person_scope = self.inner_turn_scope(session_id=session_id, turn_id=turn_id, synthetic=synthetic)
         cron_scope = None if person_scope is not None else self.cron_inner_scope(
@@ -492,8 +196,8 @@ class InnerWiring:
         scope = person_scope or cron_scope
         if scope is None:
             return ""
-        target = self._inner_state_target()
-        _wait_for_pending((target[0], target[1], "cron" if cron_scope is not None else "private"))
+        target = self._inner_state.inner_state_target()
+        background_tasks.wait_for_pending_updates((target[0], target[1], "cron" if cron_scope is not None else "private"))
         person_scope = self.inner_turn_scope(session_id=session_id, turn_id=turn_id, synthetic=synthetic)
         cron_scope = None if person_scope is not None else self.cron_inner_scope(
             session_id=session_id, synthetic=synthetic,
@@ -503,129 +207,187 @@ class InnerWiring:
             return ""
         is_cron = cron_scope is not None
         current_owner = scope[0]
-        is_maintainer = not is_cron and self._is_maintainer()
-
-        state = self._latest_inner_state(target)
-        block = self._render_inner_state(
-            target=target, owner_key=current_owner, session_id=session_id,
-            internal=is_cron,
+        is_maintainer = not is_cron and self._scope.is_configured_private_owner()
+        persona = self._scope.inner_persona()
+        partner_name = persona.partner_name
+        partner_role = persona.partner_role
+        sender_label = "" if is_cron else str(sender_id or sender_id_alt or current_owner[:8])
+        if not is_cron and is_maintainer:
+            partner_name = partner_name or sender_label
+        view = StateRenderContext(
+            is_maintainer=is_maintainer,
+            partner_name=partner_name,
+            partner_role=partner_role,
+            sender_label=sender_label,
+            include_impression=not durable_native_thread,
         )
 
-        partner_name = self._partner_name
-        partner_role = self._partner_role
-
-        world_items: list[str] = []
-
-        if not is_cron:
-            sender = str(sender_id or sender_id_alt or current_owner[:8])
-            if is_maintainer:
-                partner_name = partner_name or sender
-                identity_line = (
-                    f"现在跟我说话的是{partner_name}，我的{partner_role}。"
-                    "下面他今天的活动，是他自己的事。"
-                )
-            else:
-                identity_line = f"现在跟我说话的是{sender}。"
-            world_items.append(f"〔现在跟我说话的人〕\n{identity_line}")
-
-        facts = self._recent_activities(
-            current_owner, state, session_id=session_id, allow_trusted_cron=is_cron,
-            private_experience=is_cron or is_maintainer,
+        home_path = self._scope.home_path()
+        delegated_child = is_delegated_child_turn()
+        effective_tid = effective_snapshot_turn_id(home_path, session_id, turn_id)
+        if is_cron and not delegated_child:
+            binding = current_cron_binding()
+            if binding is not None and binding[0] == session_id:
+                _, job_id, execution_id = binding
+                effective_tid = f"cron:{job_id}:{execution_id}"
+        chat_scope = current_chat_scope()
+        scene: TurnScene = (
+            "personal_cron"
+            if is_cron
+            else ("private_maintainer" if is_maintainer else "private_external")
         )
-        raw_outbound = ""
-        outbound = ""
-        if not is_cron:
-            home_path = self._current_home()
-            try:
-                raw_outbound = recent_self_utterances(
-                    current_owner, session_id, home=home_path, data_dir=self._current_data_dir(),
-                    unconsumed_only=True,
-                    read_owners=self._read_owners(),
-                )
-                if raw_outbound:
-                    outbound = "\n".join(
-                        line for line in raw_outbound.splitlines()
-                        if line.strip() and line.strip() != _SELF_HEADER)
-            except (OSError, sqlite3.Error) as exc:
-                logger.warning("sanae_mem: recent self utterances read failed (%s)", type(exc).__name__)
-                raw_outbound = ""
-                outbound = ""
-            if raw_outbound:
-                record_turn_user_context(
-                    home_path,
-                    session_id,
-                    turn_id,
-                    self_utterances=raw_outbound,
-                )
-        clean_facts = facts.strip()
-        clean_outbound = outbound.strip()
-        merged_activities = []
-        if clean_facts:
-            merged_activities.append(clean_facts)
-        if clean_outbound and clean_outbound not in clean_facts:
-            merged_activities.append(clean_outbound)
-        if merged_activities:
-            world_items.append("\n".join((_ACTIVITY_LEAD, "\n".join(merged_activities))))
+        turn_scope = TurnScope(
+            profile_home=home_path.resolve(),
+            data_dir=self._scope.data_dir.resolve(),
+            profile_key=self._scope.daily_profile_key,
+            session_id=session_id,
+            turn_id=effective_tid,
+            scene=scene,
+            read_owner_keys=self._scope.read_owner_keys,
+            write_owner_key=current_owner,
+            is_maintainer=is_maintainer,
+            is_delegated_child=delegated_child,
+            durable_native_thread=durable_native_thread,
+            platform=chat_scope.platform or ("cron" if is_cron else ""),
+            profile=current_profile(home_path, chat_scope),
+            session_key=chat_scope.session_key,
+            scope_id=chat_scope.scope_id,
+            chat_type=chat_scope.chat_type or ("cron" if is_cron else ""),
+            chat_id=chat_scope.chat_id,
+            thread_id=chat_scope.thread_id,
+            sender_id=chat_scope.actor,
+            sender_id_alt=chat_scope.actor_alt,
+            is_bot=chat_scope.is_bot,
+        )
 
+        cached = get_scoped_turn_snapshot(turn_scope)
+        aftertaste = self._public_aftertaste.current(
+            turn_scope, now=time.time(), config=self._scope.live_group_config() if not is_cron else None,
+        )
+        if cached is not None and cached.heart_collected:
+            current_snapshot = update_turn_snapshot(
+                turn_scope,
+                merge=lambda entry: replace(
+                    entry, snapshot=replace(entry.snapshot, public_aftertaste=aftertaste),
+                ),
+            ).snapshot
+            blocks = render_private_or_cron_turn(
+                current_snapshot,
+                self._state_hub.render_blocks(current_snapshot, view),
+                view,
+                include_previous_tail=not delegated_child,
+            )
+            return "\n\n".join(blocks)
+
+        captured_at = time.time()
+        collected = self._state_hub.collect_snapshot(
+            turn_scope, authored_user_message=authored_user_message,
+        )
         try:
-            commitments = self._render_commitments(current_owner).strip()
-        except (OSError, sqlite3.Error) as exc:
-            logger.warning("sanae_mem: render_pending_commitments failed (%s)", type(exc).__name__)
-            commitments = ""
-        if commitments:
-            world_items.append(f"〔我答应过还没办完的事〕\n{commitments}")
-
-        if is_maintainer:
-            maintainer_facts = self._render_maintainer_daily_facts()
-            if maintainer_facts:
-                world_items.append(f"〔{partner_name}的今日活动〕\n{maintainer_facts}")
-
-        if not is_cron and not is_delegated_child_turn():
+            if not self._state_hub.mood.decision_enabled:
+                cues = self._private_cues.prepare(
+                    collected, authored_user_message, now=captured_at, decision_enabled=False,
+                )
+                collected = replace(collected, private_cue=cues.literal or cues.fallback)
+            else:
+                deep_sea_candidate = self._bridge_recall.collect_deep_sea(
+                    turn_scope, collected, authored_user_message, now=captured_at,
+                )
+                if deep_sea_candidate is not None:
+                    collected = replace(
+                        collected, private_cue=None, bridge_recall=deep_sea_candidate,
+                        spark=None, displayed_spark_id="",
+                    )
+                else:
+                    cues = self._private_cues.prepare(
+                        collected, authored_user_message, now=captured_at, decision_enabled=True,
+                    )
+                    bridge_candidate = None if cues.literal is not None else self._bridge_recall.collect(
+                        turn_scope, collected, authored_user_message, now=captured_at,
+                    )
+                    collected = replace(
+                        collected,
+                        private_cue=cues.literal or (None if bridge_candidate is not None else cues.fallback),
+                        bridge_recall=bridge_candidate,
+                        spark=None,
+                        displayed_spark_id="",
+                    )
+        except sqlite3.Error as exc:
+            logger.warning("sanae_mem: private cue read failed (%s)", type(exc).__name__)
+            record_turn_read_failures(turn_scope, (ComponentFailure("private_cue", "collect", "db_read_failed"),))
+        if is_cron and not delegated_child:
+            config = self._scope.live_group_config()
+            identity = current_personal_cron(config, session_id) if config is not None else None
+            if identity is not None and identity.is_free_think and identity.owner_key == current_owner:
+                collected = self.collect_free_think(collected)
+        previous_tail = ""
+        if not is_cron and not delegated_child:
             previous_tail = read_previous_session_tail(
                 PreviousSessionQuery(
-                    home=self._current_home(),
+                    home=home_path,
                     current_session_id=session_id,
                     current_owner=current_owner,
-                    read_owners=self._read_owners(),
-                    scope=current_chat_scope(),
+                    read_owners=self._scope.read_owner_keys,
+                    scope=chat_scope,
                     is_maintainer=is_maintainer,
                     partner_name=partner_name,
                 )
-            )
-            if previous_tail:
-                world_items.append(previous_tail)
+            ).strip()
 
-        if not is_cron and not durable_native_thread:
-            imp = read_impression((target[0], scope[1], current_owner), owners=self._read_owners())
-            if imp and (imp.text or imp.baseline or imp.recent):
-                rendered_imp = render_impression(
-                    imp, is_maintainer=is_maintainer, partner_name=partner_name, partner_role=partner_role,
-                )
-                if rendered_imp:
-                    world_items.append(rendered_imp)
+        merged_snapshot = update_turn_snapshot(
+            turn_scope,
+            merge=lambda entry: entry if entry.heart_collected else replace(
+                entry,
+                snapshot=replace(
+                    collected,
+                    previous_session_tail=previous_tail,
+                    recalled_events_text=entry.snapshot.recalled_events_text,
+                    recalled_event_ids=entry.snapshot.recalled_event_ids,
+                    recall_via=entry.snapshot.recall_via,
+                    gap_continuation=entry.snapshot.gap_continuation,
+                    inbound_memes=entry.snapshot.inbound_memes,
+                    inbound_image_record_ids=entry.snapshot.inbound_image_record_ids,
+                    inbound_image_asset_ids=entry.snapshot.inbound_image_asset_ids,
+                    available_sticker_titles=entry.snapshot.available_sticker_titles,
+                    captured_at=captured_at,
+                    public_aftertaste=aftertaste,
+                ),
+                heart_collected=True,
+            ),
+        ).snapshot
 
-        if not world_items and not block:
-            return ""
-        outer = "[我眼中的世界]\n" + "\n\n".join(world_items) if world_items else ""
-        inner = "[我内心的感受]\n" + (block or INNER_STATE_MARKER)
-        return "\n\n".join(part for part in (outer, inner) if part)
+        blocks = render_private_or_cron_turn(
+            merged_snapshot,
+            self._state_hub.render_blocks(merged_snapshot, view),
+            view,
+            include_previous_tail=not delegated_child,
+        )
+        return "\n\n".join(blocks)
 
-    def _recent_activities(
-        self, owner: str, state: InnerState | None, *, session_id: str,
-        allow_trusted_cron: bool, private_experience: bool,
-    ) -> str:
-        since = state.processed_at if state is not None else None
+    def collect_free_think(self, snapshot: TurnStateSnapshot) -> TurnStateSnapshot:
+        scope = snapshot.scope
         try:
-            return collect_recent_activities(
-                home=self._current_home(), data_dir=self._current_data_dir(), owner_key=owner,
-                session_id=session_id, since=since, through=time.time(),
-                allow_trusted_cron=allow_trusted_cron,
-                private_experience=private_experience,
-                read_owners=self._read_owners(),
-            )
+            axes = read_free_think_axes(scope.data_dir / "sanae.db", scope.profile_key, scope.write_owner_key)
         except (OSError, sqlite3.Error) as exc:
-            logger.warning("sanae_mem: recent activity read failed (%s)", type(exc).__name__)
-            return ""
+            logger.warning("sanae_mem: free think axes read failed (%s)", type(exc).__name__)
+            self._status.write_maintenance("free_think", ok=False, stage="axes", error=type(exc).__name__)
+            return replace(snapshot, free_think_mode="quiet", recent_activities=(), curiosity_threads=())
+
+        now = time.time()
+        live = live_axes(axes.head, axes.private, now)
+        defense = live.private.defense if live.private is not None else 0
+        if defense >= 20 or live.head.mood <= -45 or live.head.tension not in {"play", "relaxed"}:
+            return replace(snapshot, free_think_mode="quiet", recent_activities=(), curiosity_threads=())
+        if live.head.focus_out >= 35:
+            return replace(snapshot, free_think_mode="explore")
+
+        try:
+            recent = familiar_material(scope.data_dir / "sanae.db", scope, now)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("sanae_mem: free think material read failed (%s)", type(exc).__name__)
+            self._status.write_maintenance("free_think", ok=False, stage="material", error=type(exc).__name__)
+            return replace(snapshot, free_think_mode="explore")
+        return replace(snapshot, free_think_mode="wander", free_think_familiar=recent)
 
     def group_impression_target(self, grant: GroupGrant | None) -> tuple[Path, str, str] | None:
         """The member impression row of this group turn, or ``None`` when not authorized.
@@ -637,12 +399,12 @@ class InnerWiring:
         owner = member_impression_owner(grant)
         if not owner:
             return None
-        return (self._current_data_dir(), self._current_profile(), owner)
+        return (self._scope.data_dir, self._scope.daily_profile_key, owner)
 
     def tool_impression(
         self, *, operation: object, text: object, session_id: str, turn_id: str, synthetic: bool,
     ) -> dict[str, str]:
-        grant = self._group_grant()
+        grant = self._scope.group_scope_grant()
         group_target = self.group_impression_target(grant)
         if grant is not None and group_target is not None:
             if operation == "read":
@@ -661,36 +423,38 @@ class InnerWiring:
                         source_context=source_json(grant.source))
                 except CasConflictError as exc:
                     logger.warning("sanae_mem: group impression CAS conflict (%s)", exc)
-                    self._record_inner_state_failure(
+                    self._inner_state.record_inner_state_failure(
                         "impression_cas_conflict",
                         session_id=session_id,
-                        target=self._inner_state_target(),
+                        target=self._inner_state.inner_state_target(),
                     )
                     raise
                 return {"text": state.text, "note": "我已记下新版，下一轮就能带上。"}
             raise ValueError("请选择 read 或 write。")
-        scope = self.inner_turn_scope(session_id=session_id, turn_id=turn_id, synthetic=synthetic)
-        if scope is None:
+        # The host memory tool router binds the current session in its trusted
+        # envelope; it does not always forward a turn_id to provider tools.
+        chat = current_chat_scope()
+        owner = self._scope.private_inner_turn_owner(session_id or chat.session_id)
+        if not owner or synthetic or turn_id == "system-prompt" or is_delegated_child_turn():
             raise PermissionError("对他的印象只在本人的私聊中使用。")
-        owner, profile = scope
-        target = (self._inner_state_target()[0], profile, owner)
+        profile = self._scope.daily_profile_key
+        target = (self._inner_state.inner_state_target()[0], profile, owner)
         if operation == "read":
-            state = read_impression(target, owners=self._read_owners())
-            return {"text": state.text if state is not None else ""}
+            read = read_impression_snapshot(
+                target, owners=self._scope.read_owner_keys, include_night_recent=True,
+            )
+            state = read.impression
+            if not read.habit_recent:
+                return {"text": state.text if state is not None else ""}
+            ordinary = read.projected_recent
+            if ordinary is None:
+                ordinary = state.recent if state else ""
+            recent = "\n".join(filter(None, (ordinary, read.habit_recent)))
+            return {"text": compose_impression_sections(state.baseline if state else "", recent)}
         if operation == "write":
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("请写下我对他的印象。")
-            try:
-                state = write_impression(target, text.strip(), turn_id=turn_id)
-            except CasConflictError as exc:
-                logger.warning("sanae_mem: private impression CAS conflict (%s)", exc)
-                self._record_inner_state_failure(
-                    "impression_cas_conflict",
-                    session_id=session_id,
-                    target=self._inner_state_target(),
-                )
-                raise
-            return {"text": state.text, "note": "我已记下新版，下一轮就能带上。"}
+            return {"impression_proposal": text.strip(), "note": "已提交手写稿，回复送达后核对。"}
         raise ValueError("请选择 read 或 write。")
 
     def tool_inner_state(
@@ -705,8 +469,8 @@ class InnerWiring:
             raise PermissionError("心里话只在本人的私聊中使用。")
         internal = cron_scope is not None
         if operation == "read":
-            return {"text": self._render_inner_state(
-                target=self._inner_state_target(), owner_key=scope[0], session_id=session_id,
+            return {"text": self._inner_state.render_inner_state(
+                target=self._inner_state.inner_state_target(), owner_key=scope[0], session_id=session_id,
                 internal=internal,
             )}
         if operation == "write":
@@ -719,20 +483,131 @@ class InnerWiring:
                 _, job_id, execution_id = binding
                 turn_id = f"cron:{job_id}:{execution_id}"
             try:
-                state = self._write_inner_state(
+                state = self._inner_state.write_inner_state(
                     text, turn_id=turn_id, owner_key=scope[0], internal=internal)
             except CasConflictError as exc:
                 logger.warning("sanae_mem: inner_state CAS conflict (%s)", exc)
-                self._record_inner_state_failure(
+                self._inner_state.record_inner_state_failure(
                     "inner_state_cas_conflict",
                     session_id=session_id,
-                    target=self._inner_state_target(),
+                    target=self._inner_state.inner_state_target(),
                 )
                 raise
             return {"text": state.text}
         raise ValueError("请选择 read 或 write。")
 
-    def apply_verified_delivery(
+    def _write_reply_watermark(
+        self, *, owner_key: str, session_id: str, delivered_at: float, turn_id: str,
+        target: tuple[Path, str],
+    ) -> bool:
+        try:
+            self._sqlite.execute(
+                "INSERT INTO session_reply_watermarks(owner_key, session_id, platform, delivered_at, turn_id) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner_key, session_id) DO UPDATE SET "
+                "platform=excluded.platform, turn_id=excluded.turn_id, delivered_at=excluded.delivered_at "
+                "WHERE excluded.delivered_at >= session_reply_watermarks.delivered_at "
+                "AND excluded.turn_id <> session_reply_watermarks.turn_id",
+                (owner_key, session_id, current_chat_scope().platform, delivered_at, turn_id),
+            )
+        except sqlite3.Error as exc:
+            logger.warning("sanae_mem: session reply watermark write failed (%s)", type(exc).__name__)
+            self._inner_state.record_inner_state_failure("watermark_write_failed", session_id=session_id, target=target)
+            return False
+        return True
+
+    def settle_group_impression(
+        self,
+        *,
+        target: tuple[Path, str, str],
+        base: Impression | None,
+        candidate: Mapping[str, object],
+        turn_id: str,
+        now: float,
+        user_text: str,
+        assistant_text: str,
+        source_context: str,
+        session_id: str,
+    ) -> SlotSettleOutcome:
+        """Route group member impression writes through Layer-3A ``ImpressionSlot``."""
+        data_dir, profile_key, write_owner = target
+        scope = TurnScope(
+            profile_home=self._scope.home_path().resolve(),
+            data_dir=data_dir,
+            profile_key=profile_key,
+            session_id=session_id,
+            turn_id=turn_id,
+            scene="managed_group",
+            write_owner_key=write_owner,
+            platform="group",
+            chat_type="group",
+            chat_id=write_owner,
+        )
+        imp_snap = (
+            ImpressionSnapshot(
+                owner_key=write_owner,
+                display_revision=base.revision,
+                write_owner_head_revision=base.revision,
+                text=base.text,
+                baseline=base.baseline,
+                recent=base.recent,
+                recent_updated_at=base.recent_updated_at,
+                updated_at=base.updated_at,
+                speaker=base.speaker,
+                evidence=base.evidence,
+                turn_id=base.turn_id,
+                source_context=base.source_context,
+            )
+            if base is not None
+            else None
+        )
+        snapshot = TurnStateSnapshot(scope=scope, impression=imp_snap, captured_at=now)
+        completion = ChatDeliveryCompletion(
+            profile_home=scope.profile_home,
+            session_id=session_id,
+            turn_id=turn_id,
+            platform="group",
+            chat_type="group",
+            chat_id=write_owner,
+            sender_id=write_owner,
+            user_message=user_text,
+            assistant_response=assistant_text,
+            delivered_at=now,
+            user_message_authored=True,
+        )
+        return self._state_hub.impression.settle(
+            scope,
+            snapshot,
+            completion,
+            {"impression": candidate, "_impression_source_context": source_context},
+        )
+
+    def private_delivery_turn_scope(self, *, session_id: str, turn_id: str) -> TurnScope | None:
+        scope = self.inner_turn_scope(session_id=session_id, turn_id=turn_id)
+        if scope is None:
+            return None
+        data_dir, profile_key = self._inner_state.inner_state_target()
+        chat = current_chat_scope()
+        is_maintainer = self._scope.is_configured_private_owner()
+        return TurnScope(
+            profile_home=self._scope.home_path().resolve(),
+            data_dir=data_dir.resolve(),
+            profile_key=profile_key,
+            session_id=session_id,
+            turn_id=turn_id,
+            scene="private_maintainer" if is_maintainer else "private_external",
+            read_owner_keys=self._scope.read_owner_keys,
+            write_owner_key=scope[0],
+            is_maintainer=is_maintainer,
+            is_delegated_child=is_delegated_child_turn(),
+            platform=chat.platform,
+            chat_type=chat.chat_type,
+            chat_id=chat.chat_id,
+            thread_id=chat.thread_id,
+            sender_id=chat.actor,
+            sender_id_alt=chat.actor_alt,
+        )
+
+    def settle_verified_delivery(
         self,
         *,
         session_id: str,
@@ -741,51 +616,156 @@ class InnerWiring:
         assistant_response: str,
         delivered_at: float,
         has_native_image: bool = False,
-    ) -> bool:
-        scope = self.inner_turn_scope(session_id=session_id, turn_id=turn_id)
-        if scope is None:
-            return False
-        target = self._inner_state_target()
-        record_failure = self._record_inner_state_failure
-        try:
-            previous = self._latest_inner_state(target)
-            watermark = self._sqlite.fetchone(
-                "SELECT delivered_at, turn_id FROM session_reply_watermarks "
-                "WHERE owner_key=? AND session_id=?",
-                (scope[0], session_id),
+        displayed_spark_id: str | None = None,
+        snapshot_unavailable: bool = False,
+        snapshot: TurnStateSnapshot | None = None,
+        completion: ChatDeliveryCompletion | None = None,
+        enabled_slots: frozenset[str] | None = None,
+        plugin_user_context: str = "",
+        clean_user_text: str = "",
+        tool_results: Sequence[Mapping[str, object]] = (),
+        turn_event_ids: Sequence[int] = (),
+    ) -> VerifiedDeliveryOutcome:
+        """Settle the delivered turn's Step-5 state slots via ``StateHub``."""
+        effective_scope = self.private_delivery_turn_scope(session_id=session_id, turn_id=turn_id)
+        if effective_scope is None:
+            return VerifiedDeliveryOutcome(
+                daily_recorded=False,
+                daily_reason="daily_skipped",
+                commitments_updated=False,
+                inner_state_updated=False,
             )
-            stale_receipt = (
-                (previous is not None and previous.updated_at > delivered_at)
-                or (
-                    watermark is not None
-                    and (
-                        float(watermark["delivered_at"] or 0.0) > delivered_at
-                        or (bool(turn_id) and str(watermark["turn_id"] or "") == turn_id)
+        target = self._inner_state.inner_state_target()
+        record_failure = self._inner_state.record_inner_state_failure
+        private_experience = effective_scope.is_maintainer
+        home_path = effective_scope.profile_home
+        owner = effective_scope.write_owner_key
+
+        if snapshot is None:
+            cached = get_turn_snapshot(home_path, session_id, turn_id)
+            snapshot = cached.snapshot if cached is not None else None
+        prior_scope_changed = snapshot is not None and not snapshot_scope_matches(
+            snapshot.scope, effective_scope,
+        )
+        if snapshot is None or prior_scope_changed:
+            effective_snapshot = TurnStateSnapshot(
+                scope=effective_scope, captured_at=delivered_at, snapshot_unavailable=True,
+            )
+        else:
+            effective_scope = replace(
+                effective_scope, durable_native_thread=snapshot.scope.durable_native_thread,
+            )
+            effective_snapshot = replace(snapshot, scope=effective_scope)
+
+        if snapshot_unavailable and not effective_snapshot.snapshot_unavailable:
+            effective_snapshot = replace(effective_snapshot, snapshot_unavailable=True)
+
+        displayed = effective_snapshot.public_aftertaste
+        if displayed is not None:
+            current = self._public_aftertaste.current(
+                effective_scope, now=delivered_at, config=self._scope.live_group_config(),
+            )
+            if (
+                current is None or current.turn_id != displayed.turn_id
+                or current.delivered_at != displayed.delivered_at
+                or effective_snapshot.snapshot_unavailable
+                or not effective_snapshot.captured_at <= delivered_at
+            ):
+                effective_snapshot = replace(effective_snapshot, public_aftertaste=None)
+
+        effective_completion = (
+            completion
+            if completion is not None
+            else ChatDeliveryCompletion(
+                profile_home=home_path,
+                session_id=session_id,
+                turn_id=turn_id,
+                platform=effective_scope.platform or "private",
+                chat_type=effective_scope.chat_type or "dm",
+                chat_id=effective_scope.chat_id or owner,
+                sender_id=effective_scope.sender_id or owner,
+                user_message=user_message,
+                assistant_response=assistant_response,
+                delivered_at=delivered_at,
+                has_native_image=has_native_image,
+            )
+        )
+        extra_context: dict[str, object] = {
+            "_plugin_user_context": "" if prior_scope_changed else plugin_user_context,
+            "_clean_user_text": clean_user_text,
+            "_tool_results": tuple(tool_results),
+            "_turn_event_ids": tuple(turn_event_ids),
+        }
+
+        snapshot_unavailable = effective_snapshot.snapshot_unavailable
+        cue_ok = True
+        if completion is not None:
+            try:
+                self._private_cues.settle(effective_snapshot, completion)
+            except (sqlite3.Error, OSError) as exc:
+                cue_ok = False
+                logger.warning("sanae_mem: private cue settlement failed (%s)", type(exc).__name__)
+                self._status.write_maintenance(
+                    "private_cue", ok=False, stage="settle", error="db_write_failed", track_recovery=True,
+                )
+        active = enabled_slots
+        if active is None:
+            active = frozenset(slot.slot_name for slot in self._state_hub.slots)
+        mood_error = ""
+        previous = None
+        already_processed = False
+        try:
+            previous = self._inner_state.latest_inner_state(target=target)
+            already_processed = self._sqlite.fetchone(
+                "SELECT 1 FROM inner_state_revisions "
+                "WHERE profile_key=? AND turn_id=? AND source <> 'manual' LIMIT 1",
+                (target[1], turn_id),
+            ) is not None
+            if not already_processed and not snapshot_unavailable:
+                watermark = self._sqlite.fetchone(
+                    "SELECT delivered_at, turn_id FROM session_reply_watermarks "
+                    "WHERE owner_key=? AND session_id=?",
+                    (owner, session_id),
+                )
+                stale_receipt = (
+                    (previous is not None and previous.revision_at > delivered_at)
+                    or (
+                        watermark is not None
+                        and (
+                            float(watermark["delivered_at"] or 0.0) > delivered_at
+                            or (bool(turn_id) and str(watermark["turn_id"] or "") == turn_id)
+                        )
                     )
                 )
-            )
-            if not stale_receipt:
-                consume_pending_spark(
-                    target[0] / "sanae.db",
-                    target,
-                    owner_key=scope[0],
-                    exclude_turn_id=turn_id,
-                    delivered_at=delivered_at,
-                )
-        except sqlite3.Error as exc:
+                if not stale_receipt:
+                    consume_pending_spark(
+                        target[0] / "sanae.db",
+                        target,
+                        owner_key=owner,
+                        exclude_turn_id=turn_id,
+                        delivered_at=delivered_at,
+                        displayed_spark_id=displayed_spark_id,
+                    )
+        except (OSError, sqlite3.Error) as exc:
             logger.warning("sanae_mem: pending spark consume failed (%s)", type(exc).__name__)
             record_failure("spark_consume_failed", session_id=session_id, target=target)
-            return False
-        private_experience = self._is_maintainer()
+            mood_error = "spark_consume_failed"
+
         user_text, image_context = delivered_user_input(
             user_message, has_native_image=has_native_image,
         )
         remention_ok = True
         if user_text.strip():
             try:
-                remention_res = self._record_delivered_rementions(
-                    owner_key=scope[0], user_text=user_text, assistant_text=assistant_response,
+                remention_res = self._memory_axis.record_delivered_rementions(
+                    owner_key=owner, user_text=user_text, assistant_text=assistant_response,
                     turn_id=turn_id, delivered_at=delivered_at,
+                    proof=delivered_exchange_proof(effective_scope, effective_completion),
+                    recalled_event_ids=(
+                        effective_snapshot.recalled_event_ids
+                        if (not snapshot_unavailable or effective_snapshot.recalled_event_ids)
+                        else None
+                    ),
                 )
             except (OSError, sqlite3.Error) as exc:
                 remention_ok = False
@@ -797,40 +777,108 @@ class InnerWiring:
                         "sanae_mem: delivered remention failed (%s)",
                         str(remention_res.get("reason") or "unknown"),
                     )
-        try:
-            experiences = collect_life_experiences(
-                home=self._current_home(), data_dir=target[0], owner_key=scope[0], session_id=session_id,
-                since=previous.processed_at if previous is not None else None,
-                through=delivered_at, private_experience=private_experience,
-                read_owners=self._read_owners(),
+        if not remention_ok:
+            self._status.write_maintenance(
+                "delivered_rementions", ok=False, stage="skipped", error="remention_failed",
+                track_recovery=True,
             )
-        except (OSError, sqlite3.Error) as exc:
-            logger.warning("sanae_mem: life context failed during verified delivery (%s)", type(exc).__name__)
-            record_failure("life_context_failed", session_id=session_id, target=target)
-            return False
-        if experiences:
+        experiences = ""
+        if not snapshot_unavailable and (
+            "curiosity" in active or ("mood" in active and not already_processed and not mood_error)
+        ):
+            since = (
+                previous.processed_at
+                if previous is not None and previous.revision_at <= delivered_at and not already_processed
+                else effective_snapshot.mood.processed_at if effective_snapshot.mood is not None else None
+            )
             try:
-                self._resolve_explored_curiosity(experiences)
+                experiences = collect_life_experiences(
+                    home=home_path, data_dir=target[0], owner_key=owner, session_id=session_id,
+                    since=since,
+                    through=delivered_at, private_experience=private_experience,
+                    read_owners=self._scope.read_owner_keys,
+                )
             except (OSError, sqlite3.Error) as exc:
-                logger.warning("sanae_mem: curiosity thread resolve failed (%s)", type(exc).__name__)
-        try:
-            self._sqlite.execute(
-                "INSERT INTO session_reply_watermarks(owner_key, session_id, platform, delivered_at, turn_id) "
-                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner_key, session_id) DO UPDATE SET "
-                "platform=excluded.platform, "
-                "turn_id=CASE WHEN excluded.delivered_at >= session_reply_watermarks.delivered_at "
-                "THEN excluded.turn_id ELSE session_reply_watermarks.turn_id END, "
-                "delivered_at=MAX(session_reply_watermarks.delivered_at, excluded.delivered_at)",
-                (scope[0], session_id, current_chat_scope().platform, delivered_at, turn_id),
-            )
-        except sqlite3.Error as exc:
-            logger.warning("sanae_mem: session reply watermark write failed (%s)", type(exc).__name__)
-            record_failure("watermark_write_failed", session_id=session_id, target=target)
-            return False
-        inner_state_ok = self._update_inner_state(
-            turn_id=turn_id, user_text=user_text, assistant_text=assistant_response,
-            experiences=experiences, image_context=image_context,
-            session_id=session_id, now=delivered_at, target=target,
-            impression_target=(target[0], scope[1], scope[0]), owner_key=scope[0],
+                logger.warning("sanae_mem: life context failed during verified delivery (%s)", type(exc).__name__)
+                record_failure("life_context_failed", session_id=session_id, target=target)
+                mood_error = mood_error or "life_context_failed"
+        if not mood_error and not already_processed and not self._write_reply_watermark(
+            owner_key=owner, session_id=session_id, delivered_at=delivered_at,
+            turn_id=turn_id, target=target,
+        ):
+            mood_error = "watermark_write_failed"
+
+        hub_result = self._state_hub.settle_turn(
+            effective_scope,
+            effective_snapshot,
+            effective_completion,
+            experiences=experiences,
+            image_context=image_context,
+            allow_distant_memories=not snapshot_unavailable,
+            enabled_slots=active - {"mood"} if mood_error or already_processed else active,
+            extra_context=extra_context,
+            settle_physiology=not already_processed,
         )
-        return inner_state_ok and remention_ok
+        if hub_result.aftertaste_evidence and effective_snapshot.public_aftertaste is not None:
+            self._public_aftertaste.consume(
+                effective_scope, effective_snapshot.public_aftertaste, delivered_at=delivered_at,
+            )
+        daily_recorded, daily_reason, commitments_updated = self._summarize_domain_outcomes(
+            hub_result, is_maintainer=private_experience
+        )
+        if "mood" in active and (mood_error or already_processed):
+            mood_outcome = (
+                SlotSettleOutcome(slot_name="mood", status="failed", error_code=mood_error)
+                if mood_error else
+                SlotSettleOutcome(slot_name="mood", status="skipped", detail="already_settled")
+            )
+            hub_result = replace(hub_result, outcomes={**hub_result.outcomes, "mood": mood_outcome})
+        return VerifiedDeliveryOutcome(
+            daily_recorded=daily_recorded,
+            daily_reason=daily_reason,
+            commitments_updated=commitments_updated,
+            inner_state_updated=not self._inner_slots_failed(hub_result) and remention_ok and cue_ok,
+            hub_result=hub_result,
+        )
+
+    @staticmethod
+    def _summarize_domain_outcomes(
+        hub_result: StateHubSettleResult | None,
+        *,
+        is_maintainer: bool,
+    ) -> tuple[bool, str, bool]:
+        if hub_result is None:
+            return False, ("daily_skipped" if not is_maintainer else "daily_noop"), True
+        daily_out = hub_result.outcome("partner_daily")
+        if daily_out is None or daily_out.status == "skipped":
+            daily_recorded = False
+            daily_reason = "daily_skipped"
+        elif daily_out.status in {"failed", "rejected"}:
+            daily_recorded = daily_out.partial_write
+            daily_reason = "daily_failed"
+        elif daily_out.status == "applied":
+            daily_recorded = True
+            daily_reason = ""
+        else:
+            daily_recorded = False
+            daily_reason = "daily_noop"
+
+        commit_out = hub_result.outcome("commitment")
+        commitments_updated = not (commit_out is not None and commit_out.status in {"failed", "rejected"})
+        return daily_recorded, daily_reason, commitments_updated
+
+    @staticmethod
+    def _inner_slots_failed(hub_result: StateHubSettleResult) -> bool:
+        conflict_codes = frozenset({
+            "mood_cas_conflict",
+            "cas_conflict",
+            "impression_cas_conflict",
+            "curiosity_cas_conflict",
+        })
+        return any(
+            name in {"mood", "impression", "activity", "curiosity"}
+            and (item.status == "failed" or (
+                item.status == "rejected" and item.error_code in conflict_codes
+            ))
+            for name, item in hub_result.outcomes.items()
+        )

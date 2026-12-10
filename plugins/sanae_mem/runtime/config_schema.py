@@ -5,6 +5,21 @@ from ..infra.defaults import (
 
 CONFIG_SCHEMA = [
     {
+        "key": "decision",
+        "type": "object",
+        "description": "Optional closed-choice endpoint for mood assessment and private recall",
+        "default": {},
+        "properties": {
+            "enabled": {"type": "boolean", "default": False},
+            "provider": {"type": "string", "choices": ["gemini-decisions", "jev", "custom-decisions"]},
+            "model": {"type": "string"},
+            "base_url": {"type": "string", "description": "Provider endpoint override"},
+            "api_key_env": {"type": "string", "description": "Name of the dedicated key environment variable"},
+            "timeout_seconds": {"type": "number", "default": 3.0},
+            "confidence_floor": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.55},
+        },
+    },
+    {
         "key": "shadow",
         "description": (
             "Manual operator switch: write memories but suppress recall "
@@ -162,7 +177,7 @@ CONFIG_SCHEMA = [
     {
         "key": "free_think",
         "description": (
-            "Run private reflections daily at 08:00, 16:00 and 22:00 Asia/Shanghai "
+            "Run private reflections daily at 10:00, 16:00 and 22:00 Asia/Shanghai "
             "with web and memory search and local-only delivery (requires memory_identity)"
         ),
         "type": "boolean",

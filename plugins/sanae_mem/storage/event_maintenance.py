@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Protocol, Sequence
 
-from ..infra.archive import _append_fsynced_jsonl
+from ..infra.atomic_io import _append_fsynced_jsonl
 from .curve import HALF_LIFE_MIN_DAYS, half_life_ceiling
 from .event_store import SUMMARY_SOURCE_DISTILLED, SUMMARY_SOURCE_GIST_FADED
 from .sqlite_facade import SqliteFacade
@@ -24,6 +24,20 @@ _CURVE_VIVID_FLOOR = 0.35
 _CURVE_DORMANT_FLOOR = 0.15
 _CURVE_DORMANT_IMPORTANCE = 0.6
 _CURVE_DEFAULT_HALF_LIFE_DAYS = 14.0
+
+class EventMaintenanceScope(Protocol):
+    @property
+    def data_dir(self) -> Path: ...
+
+    @property
+    def owner_key(self) -> str: ...
+
+    @property
+    def agent_context(self) -> str: ...
+
+    def home_path(self) -> Path: ...
+    def group_scene_active(self) -> bool: ...
+
 
 class _EventScopes(Protocol):
     def private_owner_write_clause(self) -> Optional[tuple[str, list[str]]]: ...
@@ -39,18 +53,15 @@ class _EventVectorCollection(Protocol):
 class EventMaintenance:
         def __init__(
             self, sqlite: SqliteFacade, *, scopes: _EventScopes,
-            archive_path: Callable[[], Path], current_data_dir: Callable[[], Path],
-            has_primary_private_owner: Callable[[], bool],
+            scope: EventMaintenanceScope,
             upsert_chroma: Callable[[int, str, str, float, str, list[float]], None],
-            current_collection: Callable[[], _EventVectorCollection | None],
+            ensure_vectors: Callable[[], _EventVectorCollection | None],
         ) -> None:
             self._sqlite = sqlite
             self._scopes = scopes
-            self._archive_path = archive_path
-            self._current_data_dir = current_data_dir
-            self._has_primary_private_owner = has_primary_private_owner
+            self._scope = scope
             self._upsert_chroma = upsert_chroma
-            self._current_collection = current_collection
+            self._ensure_vectors = ensure_vectors
 
         def delete_events(self, ids: List[int]) -> int:
             return self.purge_events(ids, tombstone=True)
@@ -58,7 +69,7 @@ class EventMaintenance:
         def _archive_events(self, rows: Sequence[sqlite3.Row], reason: str = "") -> int:
             if not rows:
                 return 0
-            path = self._archive_path()
+            path = self._scope.home_path() / "memory-archive" / "events-archived.jsonl"
             stamp = datetime.now().astimezone().isoformat()
             n = 0
 
@@ -119,7 +130,7 @@ class EventMaintenance:
                         )
                 conn.execute(f"UPDATE events SET blacklist=1 WHERE id IN ({placeholders})", unique_ids)
                 conn.execute(f"DELETE FROM events WHERE id IN ({placeholders})", unique_ids)
-            collection = self._current_collection()
+            collection = self._ensure_vectors()
             if collection is not None and rows:
                 vector_ids = [f"evt-{int(row['id'])}" for row in rows]
                 try:
@@ -260,7 +271,7 @@ class EventMaintenance:
                 gist = (str(row["summary"] or "").strip()
                         or _candidate_text(row["raw"])[:80]
                         or str(row["raw"] or "").strip()[:80])
-                vector = None if quiet or already_faded else _embed(gist, data_dir=self._current_data_dir())
+                vector = None if quiet or already_faded else _embed(gist, data_dir=self._scope.data_dir)
                 with self._sqlite.transaction() as conn:
                     current = conn.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
                     if (not current or any(current[k] != row[k] for k in row.keys())
@@ -324,28 +335,31 @@ class EventMaintenance:
         def count_distilled_between(self, start: str, end: str) -> int:
             assert self._sqlite.is_open
             row = self._sqlite.fetchone(
-                "SELECT COUNT(*) FROM events WHERE distilled_at>=? AND distilled_at<? "
-                "AND COALESCE(CASE WHEN json_valid(source_context) "
-                "THEN json_extract(source_context,'$.processing') END, '')<>'group_receipt_ingest'",
+                """SELECT COUNT(*) FROM events WHERE distilled_at>=? AND distilled_at<?
+                   AND CASE WHEN json_valid(source_context) THEN
+                       COALESCE(json_extract(source_context, '$.processing'), '')<>'group_receipt_ingest'
+                       OR json_extract(source_context, '$.distilled_by')='maintenance'
+                   ELSE 1 END""",
                 (start, end),
             )
             assert row is not None
             return int(row[0])
 
-        def list_distill_candidates(self, cutoff: str, now: str) -> List[sqlite3.Row]:
+        def list_distill_candidates(self, now: str) -> List[sqlite3.Row]:
             assert self._sqlite.is_open
+            visible, visible_params = self._summary_write_clause()
             # Group rows are not distilled in this round: the summary reviewer carries a private
             # resident baseline, so a group summary needs its own entry before it may run.
             return self._sqlite.fetchall(
                 f"""SELECT id, raw, importance, topic, ts, session_id FROM events
-                   WHERE created_at>=? AND blacklist=0 AND distilled_at IS NULL
+                   WHERE blacklist=0 AND distilled_at IS NULL
                      AND (tier='short' OR (tier IN ('long','important') AND length(raw)>150))
                      AND COALESCE(summary_source,'') NOT IN ('gist_faded', 'distilled')
                      AND expired_at IS NULL
                      AND (ttl_expire IS NULL OR ttl_expire>?)
-                     AND {exclude_group_rows()}
+                     AND {exclude_group_rows()} AND {visible}
                    ORDER BY importance DESC, id DESC""",
-                (cutoff, now),
+                (now, *visible_params),
             )
 
         def _summary_write_clause(self) -> tuple[str, list[str]]:
@@ -357,7 +371,8 @@ class EventMaintenance:
             trusted cron to the groups the current config still enables. A caller-supplied
             parameter never widens any of them.
             """
-            if self._has_primary_private_owner():
+            if (self._scope.agent_context == "primary" and bool(self._scope.owner_key)
+                and not self._scope.group_scene_active()):
                 return self._scopes.read_scope_clause()
             return self._scopes.group_write_clause()
 
@@ -377,7 +392,7 @@ class EventMaintenance:
             )
 
         def promote_distilled_event(
-            self, event_id: int, summary: str, keywords: str, vector: bytes, now: str,
+            self, event_id: int, summary: str, keywords: str, vector: bytes | None, now: str,
             *, record_distilled_at: bool = True,
         ) -> int:
             """写入 summary、summary_source=distilled 和可选 distilled_at，返回变更行数。
@@ -390,13 +405,18 @@ class EventMaintenance:
             cursor = self._sqlite.execute(
                 f"""UPDATE events
                    SET summary=?, summary_source=?, keywords=?, vec=?,
-                       distilled_at=COALESCE(?, distilled_at), updated_at=?
+                       distilled_at=COALESCE(?, distilled_at), updated_at=?,
+                       source_context=CASE WHEN ? IS NOT NULL AND json_valid(source_context) THEN
+                           CASE WHEN json_extract(source_context, '$.processing')='group_receipt_ingest'
+                                THEN json_set(source_context, '$.distilled_by', 'maintenance')
+                                ELSE source_context END
+                           ELSE source_context END
                    WHERE id=? AND (tier='short' OR (tier IN ('long','important') AND length(raw)>150))
                      AND blacklist=0 AND distilled_at IS NULL
                      AND expired_at IS NULL AND (ttl_expire IS NULL OR ttl_expire>?)
                      AND COALESCE(summary_source,'') NOT IN (?, ?)
                      AND {visible}""",
-                (summary, SUMMARY_SOURCE_DISTILLED, keywords, vector, distilled_value, now,
+                (summary, SUMMARY_SOURCE_DISTILLED, keywords, vector, distilled_value, now, distilled_value,
                  event_id, now, SUMMARY_SOURCE_GIST_FADED, SUMMARY_SOURCE_DISTILLED,
                  *visible_params),
             )
@@ -482,7 +502,7 @@ class EventMaintenance:
                             "UPDATE event_occurrences SET event_id=? WHERE event_id=?",
                             (int(survivor_id), int(row["id"])))
                     text += f"\n[补充 {row['created_at']}] {row['raw']}"
-                vector = _embed(text, data_dir=self._current_data_dir())
+                vector = _embed(text, data_dir=self._scope.data_dir)
                 summary = text[-150:]
                 conn.execute(
                     "UPDATE events SET raw=?, summary=?, vec=?, importance=?, confidence=?, updated_at=? "
@@ -490,7 +510,7 @@ class EventMaintenance:
                                    confidence, now, int(survivor_id)))
                 conn.execute(f"DELETE FROM events WHERE id IN ({marks})", ids)
             self._upsert_chroma(survivor_id, summary, keep["topic"], importance, keep["ts"], vector)
-            collection = self._current_collection()
+            collection = self._ensure_vectors()
             if collection is not None:
                 vector_ids = [f"evt-{i}" for i in ids]
                 try:

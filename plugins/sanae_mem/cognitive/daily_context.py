@@ -5,34 +5,40 @@ import logging
 import re
 import sqlite3
 import threading
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol
 
 logger = logging.getLogger(__name__)
 
+from ..infra.event_fields import _split_known_meme_notes
 from .daily_inputs import (
-    MEME_CONTEXT_MARKER, SELF_UTTERANCE_MARKER, _assistant_quote_safe,
-    _history_pools, _image_parts, _is_second_person_clause,
+    SELF_UTTERANCE_MARKER, _assistant_quote_safe,
+    _image_parts, _is_second_person_clause,
     _is_system_injection, _known_item_lines,
     _looks_secret, _model_safe_text, _normalize_input,
-    _preceding_user_pool, _recent_dialogue, _recent_user_pool,
-    _row_has, _semantic_eligible, _split_known_meme_notes, _turn_context_block,
+    _recent_dialogue,
+    _row_has, _semantic_eligible, turn_context_block as _turn_context_block,
     flatten_user_text,
 )
-from .daily_rules import (
+from sanae_mem.cognitive.state.contracts import CuriosityThreadItem, InboundMemeMatch
+from .daily_inputs import (
     DAILY_SEMANTIC_MAX_TOKENS, DAILY_SEMANTIC_SEEN_MAX,
     DAILY_SEMANTIC_TIMEOUT, KIND_CONSTRAINT, KIND_FACT, KIND_THREAD,
-    MAX_ACTIVE_PER_KIND, MAX_TEXT_CHARS,
+    MAX_OPEN_THREADS,
     SOURCE_STATEMENT,
     _CHAT_META, _Decision, _EVENT_SLOT_PREFIX,
     _IMAGE_ONLY_TEXT, _RECORD_SUPPRESSION, _life_fragment_slot,
     _norm_text, _now_iso,
 )
 from ..infra.clock import sleep_day_iso
-from ..governance.identity_config import daily_memory_identity as daily_memory_identity
-from .daily_semantic_validation import SemanticItem
-from .daily_state import DailyState, _row_source, _thread_exploration_completed
+from ..infra.status_store import write_component_status
+from ..governance.account_binding import daily_memory_identity as daily_memory_identity
+from .daily_semantics import SemanticItem, validate_candidates
+from .daily_state import KIND_PRIVATE_NOTE, DailyState, DailyWriteRejected, _row_source
+from sanae_mem.cognitive.state.curiosity_slot import active_curiosity_items
 from ..storage.sqlite_facade import SqliteFacade
 from ..governance.source_context import (
     ChatIdentity,
@@ -67,6 +73,8 @@ def _semantic_slot(item: SemanticItem, text: str) -> str:
         seed = event_key or _norm_text(text)
         digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
         return "thread:" + digest
+    if item.kind == KIND_PRIVATE_NOTE:
+        return "note:" + event_key.casefold()
     if event_key:
         return _event_slot(event_key)
     return _life_fragment_slot(text)
@@ -99,6 +107,48 @@ class DailyModel(Protocol):
         self, messages: list[dict[str, str]], *, task: str, temperature: float,
         max_tokens: int, timeout: float, purpose: str,
     ) -> object: ...
+
+
+@dataclass(frozen=True)
+class DailyTurnResult:
+    recorded: bool = False
+    error: str = ""
+    checked: bool = False
+
+
+@dataclass(frozen=True)
+class _DailyExtraction:
+    decisions: tuple[_Decision, ...] = ()
+    checked: bool = False
+    error: str = ""
+    entries: tuple[tuple[str, str, int, int], ...] = ()
+
+
+def _entry_versions(rows: Sequence[sqlite3.Row]) -> tuple[tuple[str, str, int, int], ...]:
+    return tuple(
+        (str(row["kind"]), str(row["slot"]), int(row["entry_id"]), int(row["version"]))
+        for row in rows
+    )
+
+
+class _DailyExtractionError(RuntimeError):
+    """An operational failure or rejected result from daily extraction."""
+
+
+def _format_inbound_memes(inbound_memes: Sequence[InboundMemeMatch]) -> str:
+    """Format structured InboundMemeMatch items for semantic daily_context extraction."""
+    lines: list[str] = []
+    seen: set[tuple[int, str]] = set()
+    for item in inbound_memes:
+        key = (item.record_id, item.title)
+        if key in seen:
+            continue
+        seen.add(key)
+        title = str(item.title or "").strip() or "未命名"
+        meaning = str(item.meaning or "").strip() or "（无文字解释，仅素材）"
+        rid_prefix = f"记录#{int(item.record_id)}" if item.record_id > 0 else "记录"
+        lines.append(f"- {rid_prefix}「{title}」：{meaning}")
+    return "\n".join(lines)
 
 
 class DailyContext:
@@ -161,7 +211,7 @@ class DailyContext:
             return None
         try:
             resolved = self._resolve_daily_identity()
-        except Exception as exc:
+        except (sqlite3.Error, RuntimeError, TypeError) as exc:
             logger.warning(
                 "sanae_mem: daily identity resolution failed (%s)", type(exc).__name__
             )
@@ -200,67 +250,125 @@ class DailyContext:
         turn_id: str,
         plugin_user_context: str = "",
     ) -> bool:
+        return self.record_completed_turn_result(
+            session_id, assistant_content, history, sender_id=sender_id, platform=platform,
+            user_message=user_message, turn_id=turn_id, plugin_user_context=plugin_user_context,
+        ).recorded
+
+    def record_completed_turn_result(
+        self,
+        session_id: str,
+        assistant_content: str,
+        history: object,
+        *,
+        sender_id: str,
+        platform: str,
+        user_message: object,
+        turn_id: str,
+        plugin_user_context: str = "",
+        inbound_memes: Sequence[InboundMemeMatch] = (),
+        delivered_at: float | None = None,
+        authored_user_message: str | None = None,
+    ) -> DailyTurnResult:
         sender_id = str(sender_id or "")
         platform = str(platform or "")
         scope = self._daily_turn_scope(session_id, platform, sender_id)
         if scope is None or not self._daily_source_allows(sender_id):
-            return False
+            return DailyTurnResult(error="identity_rejected")
         user_text, meme_notes = _split_known_meme_notes(flatten_user_text(user_message))
         if "[OUT-OF-BAND]【B站收件箱内部唤醒】" in user_text:
-            return False
-        today = sleep_day_iso()
+            return DailyTurnResult()
+        today = sleep_day_iso(delivered_at)
         context = str(plugin_user_context or "")
         elsewhere = _turn_context_block(context, SELF_UTTERANCE_MARKER)
-        meme_block = _turn_context_block(context, MEME_CONTEXT_MARKER)
-        meme = "\n".join(part for part in (meme_notes, meme_block) if part)
-        decisions = self._daily_semantic_decisions(
-            user_text, history, session_id, today, scope=scope, assistant=assistant_content,
-            elsewhere=elsewhere, meme=meme, turn_key=turn_id,
-        )
-        if _image_parts(user_message) or meme_notes:
-            decisions.insert(0, _Decision(
-                KIND_FACT, "media:image:" + today, "set", _IMAGE_ONLY_TEXT, "", None,
-            ))
-        with self._sqlite.transaction():
-            applied = bool(self._daily_state.apply(scope, decisions, today, session_id))
-        return applied
-
-    def _daily_semantic_decisions(
-        self, user_text: str, conversation_history: object, session_id: str, today: str,
-        *, scope: tuple[str, str], assistant: str, elsewhere: str = "", meme: str = "",
-        turn_key: str = "",
-    ) -> list[_Decision]:
-        model = self._current_model()
-        if model is None:
-            return []
-        model_text = _model_safe_text(_normalize_input(user_text))
-        if not _semantic_eligible(model_text):
-            return []
-        assistant = assistant.strip()
-        assistant_safe = assistant if _assistant_quote_safe(assistant) else ""
-        if turn_key:
-            key = (session_id, str(turn_key))
-            with self._daily_semantic_lock:
-                seen = self._daily_semantic_seen
-                if key in seen:
-                    return []
+        meme_summary = _format_inbound_memes(inbound_memes)
+        meme = "\n".join(part for part in (meme_notes, meme_summary) if part)
+        key = (session_id, turn_id)
+        with self._daily_semantic_lock:
+            seen = self._daily_semantic_seen
+            if turn_id and key in seen:
+                return DailyTurnResult()
+            try:
+                extraction = self._daily_semantic_decisions(
+                    user_text, history, today, scope=scope, assistant=assistant_content,
+                    elsewhere=elsewhere, meme=meme, authored=(authored_user_message or "") if turn_id else "",
+                )
+            except _DailyExtractionError as exc:
+                logger.warning("sanae_mem: daily semantics skipped (%s)", exc)
+                extraction = _DailyExtraction(error=str(exc))
+            except sqlite3.Error as exc:
+                logger.warning("sanae_mem: daily semantics state read failed (%s)", type(exc).__name__)
+                extraction = _DailyExtraction(error="db_read_failed")
+            decisions = list(extraction.decisions)
+            if _image_parts(user_message) or meme_notes:
+                decisions.insert(0, _Decision(
+                    KIND_FACT, "media:image:" + today, "set", _IMAGE_ONLY_TEXT, "", None,
+                ))
+            try:
+                with self._sqlite.transaction():
+                    stale_slots: frozenset[tuple[str, str]] = frozenset()
+                    if extraction.checked and extraction.decisions:
+                        owner, profile = scope
+                        current = {
+                            (kind, slot): (eid, version)
+                            for kind, slot, eid, version in _entry_versions(
+                                self._semantic_entries(owner, profile, today)
+                            )
+                        }
+                        original = {
+                            (kind, slot): (eid, version)
+                            for kind, slot, eid, version in extraction.entries
+                        }
+                        stale_slots = frozenset(
+                            key for key in original.keys() | current.keys()
+                            if original.get(key) != current.get(key)
+                        )
+                    recorded = self._daily_state.apply(
+                        scope, decisions, today, session_id, stale_slots=stale_slots, turn_id=turn_id,
+                    )
+            except (sqlite3.Error, DailyWriteRejected) as exc:
+                logger.warning("sanae_mem: daily_context write failed (%s)", type(exc).__name__)
+                return DailyTurnResult(error="db_write_failed", checked=extraction.checked)
+            if turn_id:
                 seen[key] = None
                 while len(seen) > DAILY_SEMANTIC_SEEN_MAX:
                     seen.pop(next(iter(seen)))
-        owner, profile = scope
-        try:
-            rows = self._sqlite.read(
-                lambda _conn: self._daily_state.list_active_daily_entries(
-                    owner_key=owner, profile_key=profile, today=today,
-                )
-            )
-        except (sqlite3.Error, RuntimeError) as exc:
-            logger.warning("sanae_mem: daily semantics state read failed (%s)", type(exc).__name__)
-            return []
-        known = [
-            row for row in rows
-            if str(row["kind"]) != KIND_FACT or _row_source(row) == SOURCE_STATEMENT
+            return DailyTurnResult(recorded=recorded, error=extraction.error, checked=extraction.checked)
+
+    def _semantic_entries(self, owner: str, profile: str, today: str) -> list[sqlite3.Row]:
+        return [
+            *self._daily_state.list_active_daily_entries(owner_key=owner, profile_key=profile, today=today),
+            *(row for row in self._daily_state.list_private_entries(
+                owner_key=owner, profile_key=profile, today=today,
+            ) if row["kind"] == KIND_PRIVATE_NOTE),
         ]
+
+    def _daily_semantic_decisions(
+        self, user_text: str, conversation_history: object, today: str,
+        *, scope: tuple[str, str], assistant: str, elsewhere: str = "", meme: str = "", authored: str = "",
+    ) -> _DailyExtraction:
+        model_text = _model_safe_text(_normalize_input(user_text))
+        if _looks_secret(authored) or _is_system_injection(authored):
+            authored = ""
+        if not _semantic_eligible(model_text):
+            return _DailyExtraction()
+        model = self._current_model()
+        if model is None:
+            raise _DailyExtractionError("model_failed")
+        assistant = assistant.strip()
+        assistant_safe = assistant if _assistant_quote_safe(assistant) else ""
+        owner, profile = scope
+        rows = self._sqlite.read(
+            lambda _conn: self._semantic_entries(owner, profile, today)
+        )
+        note_rows = [row for row in rows if row["kind"] == KIND_PRIVATE_NOTE]
+        slot_counts = Counter(str(row["slot"]) for row in rows)
+        ambiguous = {str(row["slot"]) for row in note_rows if slot_counts[str(row["slot"])] > 1}
+        known = [
+            row for row in rows if row["kind"] != KIND_PRIVATE_NOTE and row["slot"] not in ambiguous
+            and (row["kind"] != KIND_FACT or _row_source(row) == SOURCE_STATEMENT)
+        ]
+        notes = [row for row in note_rows if row["slot"] not in ambiguous] if authored else []
         if isinstance(conversation_history, (list, tuple)):
             for index in range(len(conversation_history) - 1, -1, -1):
                 entry = conversation_history[index]
@@ -272,43 +380,44 @@ class DailyContext:
             _recent_dialogue(conversation_history, persona_name=persona_name)
             if persona_name else _recent_dialogue(conversation_history)
         )
-        history_user, history_assistant = _history_pools(conversation_history, model_text)
-        known_lines, known_map, known_text, known_slots = _known_item_lines(known)
+        known_lines, known_map, known_slots = _known_item_lines(known)
+        note_lines, note_map, note_slots = _known_item_lines(notes)
+        known_lines.extend(note_lines)
+        known_map.update(note_map)
+        known_slots.update(note_slots)
         known_dates = {}
-        for row in known:
+        for row in (*known, *notes):
             slot = str(row["slot"] or "")
             if slot not in known_slots:
                 continue
             opened = str(row["opened_on"] or "").strip() if _row_has(row, "opened_on") else ""
             if opened:
                 known_dates[slot] = opened
-        try:
-            raw = daily_semantics.call_llm(
-                model, message=model_text, recent=recent, known_items=known_lines,
-                timeout=DAILY_SEMANTIC_TIMEOUT, max_tokens=DAILY_SEMANTIC_MAX_TOKENS,
-                assistant=assistant_safe, elsewhere=elsewhere, meme=meme,
-                persona_name=persona_name,
-            )
-            items = daily_semantics.parse_items(raw) or []
-            sources = daily_semantics.Sources(
-                user="\n".join(part for part in (model_text, history_user) if part),
-                assistant=history_assistant,
-                known=known_text,
-                message=model_text,
-                known_map=known_map,
-                known_slots=known_slots,
-                recent_user=_recent_user_pool(conversation_history, model_text),
-                preceding_user=_preceding_user_pool(conversation_history, model_text),
-                known_dates=known_dates,
-            )
-            validated = daily_semantics.validate_items(
-                items, message=model_text, sources=sources, known_map=known_map,
-                today=today,
-            )
-        except Exception as exc:
-            logger.warning("sanae_mem: daily semantics skipped (%s)", type(exc).__name__)
-            return []
-        return self._semantic_items_to_decisions(validated, known_map)
+        raw = daily_semantics.call_llm(
+            model, message=model_text, recent=recent, known_items=known_lines,
+            timeout=DAILY_SEMANTIC_TIMEOUT, max_tokens=DAILY_SEMANTIC_MAX_TOKENS,
+            assistant=assistant_safe, elsewhere=elsewhere, meme=meme,
+            persona_name=persona_name, authored=authored,
+        )
+        if raw is None:
+            raise _DailyExtractionError("model_failed")
+        items = daily_semantics.parse_items(raw)
+        if items is None:
+            raise _DailyExtractionError("invalid_model_output")
+        sources = daily_semantics.Sources(
+            message=model_text,
+            known_map=known_map,
+            known_slots=known_slots,
+            known_dates=known_dates,
+            authored_message=authored,
+        )
+        validation = validate_candidates(items, sources=sources, today=today)
+        return _DailyExtraction(
+            decisions=tuple(self._semantic_items_to_decisions(validation.items, known_map)),
+            checked=True,
+            error="validation_rejected" if validation.rejected else "",
+            entries=_entry_versions(rows),
+        )
 
     @staticmethod
     def _semantic_items_to_decisions(
@@ -326,17 +435,18 @@ class DailyContext:
                 _CHAT_META.fullmatch(text) or _is_second_person_clause(text)
             ):
                 continue
-            if not text or len(text) > MAX_TEXT_CHARS:
+            if not text:
                 continue
             if _looks_secret(text) or _is_system_injection(text):
                 continue
             if item.action == "update":
                 kind = known_map.get(item.target_slot, item.kind)
-                out.append(_Decision(kind, item.target_slot, "set", text, item.quote, expires))
+                action = "update" if kind == KIND_PRIVATE_NOTE else "set"
+                out.append(_Decision(kind, item.target_slot, action, text, item.quote, expires, topics=item.topics))
                 continue
             slot = _semantic_slot(item, text)
-            out.append(_Decision(item.kind, slot, "set", text, item.quote, expires))
-        return out
+            out.append(_Decision(item.kind, slot, "set", text, item.quote, expires, topics=item.topics))
+        return sorted(out, key=lambda decision: decision.kind == KIND_PRIVATE_NOTE and decision.action == "update")
 
     def _daily_source_allows(self, sender_id: str) -> bool:
         try:
@@ -387,90 +497,68 @@ class DailyContext:
             if not scope_platform or not source_platform or source_platform != scope_platform:
                 logger.warning("sanae_mem: daily source rejected (platform_mismatch)")
                 return False
-        except Exception as exc:
+        except (sqlite3.Error, RuntimeError, TypeError, ValueError, KeyError) as exc:
             logger.warning("sanae_mem: daily source check failed (%s)", type(exc).__name__)
             return False
         return True
 
-    def render_maintainer_daily_facts(self) -> str:
+    def render_maintainer_daily_facts(self, *, now: float | datetime | None = None) -> str:
         scope = self._current_binding().scope
         if scope is None or not self._sqlite.is_open:
             return ""
         try:
-            return self._daily_state.render(scope, sleep_day_iso())
+            return self._daily_state.render(scope, sleep_day_iso(now), now=now)
         except (sqlite3.Error, RuntimeError) as exc:
             logger.warning("sanae_mem: daily_context render failed (%s)", type(exc).__name__)
             return ""
 
-    def active_curiosity_threads(self, *, today: str | None = None) -> list[str]:
-        """她自己留着待空闲时查一查的好奇心小尾巴（不进每轮聊天尾注）。"""
+    def active_curiosity_thread_items(
+        self, *, today: str | None = None,
+    ) -> tuple[CuriosityThreadItem, ...]:
+        """Structured open curiosity threads for Step-3 TurnStateSnapshot."""
         scope = self._current_binding().scope
         if scope is None:
-            return []
+            return ()
         day = today or sleep_day_iso()
         rows = self._daily_state.list_active_daily_entries(
             owner_key=scope[0], profile_key=scope[1], today=day,
         )
-        return [
-            str(row["text"] or "").strip() for row in rows
-            if str(row["kind"]) == KIND_THREAD and str(row["text"] or "").strip()
-            and (not row["expires_on"] or str(row["expires_on"]) >= day)
-        ]
+        return active_curiosity_items(rows, day)
 
-    def resolve_explored_curiosity_threads(
-        self, activity_text: str, *, today: str | None = None, propagate_read_error: bool = False,
-    ) -> int:
-        """Close curiosity threads her own free-time activity already explored."""
-        if not str(activity_text or "").strip() or not self._sqlite.is_open:
-            return 0
-        scope = self._current_binding().scope
-        if scope is None:
-            return 0
-        day = today or sleep_day_iso()
-        try:
-            rows = self._daily_state.list_active_daily_entries(
-                owner_key=scope[0], profile_key=scope[1], today=day,
-            )
-        except (sqlite3.Error, RuntimeError) as exc:
-            if propagate_read_error:
-                raise
-            logger.warning("sanae_mem: curiosity state read failed (%s)", type(exc).__name__)
-            return 0
-        closed = 0
-        for row in rows:
-            if str(row["kind"]) != KIND_THREAD:
-                continue
-            thread_text = f"{row['text'] or ''} {row['source_quote'] or ''}"
-            if not _thread_exploration_completed(thread_text, str(activity_text)):
-                continue
-            if self._daily_state.cas_supersede_daily_entry(
-                owner_key=scope[0], profile_key=scope[1], entry_id=int(row["entry_id"]),
-                version=int(row["version"]), status="closed", now=_now_iso(),
-            ):
-                closed += 1
-        return closed
+    def active_curiosity_threads(self, *, today: str | None = None) -> list[str]:
+        """她自己留着待空闲时查一查的好奇心小尾巴（不进每轮聊天尾注）。"""
+        return [item.text for item in self.active_curiosity_thread_items(today=today)]
 
     def record_video_curiosity(
         self, title: str, content: str, *, session_id: str = "", today: str | None = None,
-    ) -> list[_Decision]:
+    ) -> DailyTurnResult:
         """Extract at most one OPEN_THREAD curiosity when she finishes watching a video."""
         model = self._current_model()
         if model is None or not self._sqlite.is_open:
-            return []
+            return DailyTurnResult()
         binding = self._current_binding()
         active_session = session_id or binding.session_id
         scope = binding.scope
         if scope is None:
-            return []
+            return DailyTurnResult()
         day = today or sleep_day_iso()
         material = _model_safe_text(_normalize_input(f"《{title}》：{content}"))
         if not material or _RECORD_SUPPRESSION.search(material):
-            return []
+            return DailyTurnResult()
         owner, profile = scope
+        def failure(stage: str, error: str) -> DailyTurnResult:
+            logger.warning("sanae_mem: video curiosity %s failed (%s)", stage, error)
+            if (db_path := self._sqlite.db_path) is not None:
+                write_component_status(
+                    db_path.parent, "video_curiosity", ok=False, stage=stage,
+                    error=error, session_id=active_session, track_recovery=True, transport=True,
+                )
+            return DailyTurnResult(error=error, checked=True)
+
         try:
             def _load_thread_snapshot(_conn: sqlite3.Connection) -> tuple[bool, list[sqlite3.Row]]:
                 stats = self._daily_state.daily_active_stats(owner_key=owner, profile_key=profile)
-                if stats["counts"].get(KIND_THREAD, 0) >= MAX_ACTIVE_PER_KIND.get(KIND_THREAD, 0):
+                if stats["counts"].get(KIND_THREAD, 0) >= MAX_OPEN_THREADS:
                     return True, []
                 return False, self._daily_state.list_active_daily_entries(
                     owner_key=owner, profile_key=profile, today=day,
@@ -478,33 +566,28 @@ class DailyContext:
 
             at_limit, rows = self._sqlite.read(_load_thread_snapshot)
             if at_limit:
-                return []
-        except (sqlite3.Error, RuntimeError) as exc:
-            logger.warning("sanae_mem: video curiosity state read failed (%s)", type(exc).__name__)
-            return []
+                return DailyTurnResult()
+        except (sqlite3.Error, OSError) as exc:
+            return failure("read", type(exc).__name__)
         known = [row for row in rows if str(row["kind"]) == KIND_THREAD]
-        known_lines, known_map, known_text, known_slots = _known_item_lines(known)
-        try:
-            raw = daily_semantics.call_video_curiosity_llm(
-                model, material=material, known_items=known_lines,
-                timeout=DAILY_SEMANTIC_TIMEOUT, max_tokens=240,
-            )
-            items = [
-                item for item in (daily_semantics.parse_items(raw) or [])
-                if str(item.get("kind") or "").upper() == KIND_THREAD
-                and str(item.get("action") or "set").lower() == "set"
-            ]
-            sources = daily_semantics.Sources(
-                user=material, message=material, known=known_text,
-                known_map=known_map, known_slots=known_slots,
-            )
-            validated = daily_semantics.validate_items(
-                items, message=material, sources=sources, known_map=known_map,
-                max_items=1, today=day,
-            )
-        except Exception as exc:
-            logger.warning("sanae_mem: video curiosity skipped (%s)", type(exc).__name__)
-            return []
+        known_lines, known_map, known_slots = _known_item_lines(known)
+        raw = daily_semantics.call_video_curiosity_llm(
+            model, material=material, known_items=known_lines,
+            timeout=DAILY_SEMANTIC_TIMEOUT, max_tokens=240,
+        )
+        parsed = daily_semantics.parse_items(raw)
+        if parsed is None:
+            return failure("extract", "model_unavailable" if raw is None else "invalid_model_output")
+        items = [
+            item for item in parsed
+            if str(item.get("kind") or "").upper() == KIND_THREAD
+            and str(item.get("action") or "set").lower() == "set"
+        ]
+        sources = daily_semantics.Sources(
+            message=material,
+            known_map=known_map, known_slots=known_slots,
+        )
+        validated = validate_candidates(items, sources=sources, today=day).items
         book_title = f"《{str(title or '').strip('《》 ')}》" if str(title or "").strip("《》 ") else ""
         decisions = []
         for d in self._semantic_items_to_decisions(validated, known_map):
@@ -514,7 +597,21 @@ class DailyContext:
                     quote = f"{book_title} {quote}".strip()
                 decisions.append(_Decision(d.kind, d.slot, d.action, d.text, quote, d.expires_on))
                 break
-        if decisions:
+        if not decisions:
+            if (db_path := self._sqlite.db_path) is not None:
+                write_component_status(
+                    db_path.parent, "video_curiosity", ok=True, stage="check",
+                    session_id=active_session, track_recovery=True, transport=True,
+                )
+            return DailyTurnResult(checked=True)
+        try:
             with self._sqlite.transaction():
-                self._daily_state.apply(scope, decisions, day, active_session)
-        return decisions
+                recorded = self._daily_state.apply(scope, decisions, day, active_session)
+        except (sqlite3.Error, OSError, DailyWriteRejected) as exc:
+            return failure("write", type(exc).__name__)
+        if (db_path := self._sqlite.db_path) is not None:
+            write_component_status(
+                db_path.parent, "video_curiosity", ok=True, stage="write",
+                session_id=active_session, track_recovery=True, transport=True,
+            )
+        return DailyTurnResult(recorded=recorded, checked=True)

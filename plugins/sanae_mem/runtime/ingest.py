@@ -13,7 +13,7 @@ from typing import Any, Callable, List, Optional, Protocol
 
 from ..infra.chat_scope import ChatScope
 from ..infra.status_store import StatusStore
-from ..infra.words import (
+from ..infra.textutil import (
     _APPRAISE_CONFLICT_WORDS,
     _APPRAISE_NEGATIVE_WORDS,
     _APPRAISE_POSITIVE_WORDS,
@@ -33,14 +33,17 @@ from ..infra.words import (
     _WRITE_IMPORTANCE_FLOOR,
     _has_system_meta,
     _noise_shape,
+    _embed, _fingerprint, _pack_vector, event_keywords,
 )
-from ..infra.textutil import _embed, _fingerprint, _pack_vector, event_keywords
 from ..governance import memory_evidence as ms
+from ..governance.group_scope import GroupGrant
 from ..governance.llm_guard import AuxiliaryModel
-from ..storage.event_store import HISTORICAL_LIMIT_NOTICE, SUMMARY_SOURCE_HISTORICAL
+from ..storage.event_store import EventStore, HISTORICAL_LIMIT_NOTICE, SUMMARY_SOURCE_HISTORICAL
+from ..storage.event_maintenance import EventMaintenance
+from ..storage.storage import Storage
 from ..storage.curve import CURVE_BASE_DAYS, bounded_half_life, initial_half_life
 from ..storage.sqlite_facade import SqliteFacade
-from ..cognitive.daily_semantic_validation import strip_self_rule_and_design_intent
+from ..cognitive.daily_semantics import strip_self_rule_and_design_intent
 from ..governance.source_context import (
     ChatIdentity, current_chat_scope, current_source_record, in_public_interaction, self_attribution,
     source_identity, source_json, user_fact_attribution,
@@ -86,63 +89,26 @@ def event_time_anchor(now: datetime) -> str:
     period = "凌晨" if hour < 6 else "早上" if hour < 9 else "上午" if hour < 12 else "下午" if hour < 18 else "晚上"
     return f"{now:%Y-%m-%d %H:%M}|今天{period}"
 
-class _InsertEventRow(Protocol):
-    def __call__(
-        self, fingerprint: str, values: tuple, appraisal: dict | None, owner_key: str, *,
-        summary: str, source_snapshot: str, source_snapshot_sha256: str, source_context: str,
-        experience_subject: str, fact_subject: str, involved_owner_keys: str, read_scope: str,
-        half_life_days: float, curve_ttl: str, fulfillment_commitment_id: int | None,
-    ) -> int | None: ...
-
-
-class _DuplicateCandidates(Protocol):
-    def __call__(
-        self, session_id: str, cutoff: str, *, unscoped: bool, owner_key: str,
-        fingerprint: str, body: str, experience_subject: str, fact_subject: str,
-        involved_owner_keys: str, read_scope: str,
-    ) -> list[sqlite3.Row]: ...
-
-
-class _RecordOccurrence(Protocol):
-    def __call__(
-        self, event_id: int, raw: str, observed_at: str,
-        source_snapshot: str, source_snapshot_sha256: str, *, preserve_previous: bool = False,
-    ) -> bool: ...
-
-
-class _ReinforceRecall(Protocol):
-    def __call__(
-        self, ids: list[int], *, via: str, now: datetime, session_id: str,
-    ) -> int: ...
-
-
-class _SetSharedView(Protocol):
-    def __call__(self, event_id: int, text: str, *, touch: bool) -> bool: ...
+class IngestScope(Protocol):
+    @property
+    def data_dir(self) -> Path: ...
+    @property
+    def session_id(self) -> str: ...
+    def group_scope_grant(self) -> GroupGrant | None: ...
+    def group_scene_active(self) -> bool: ...
+    def write_owner(self) -> str: ...
+    def is_configured_private_owner(self) -> bool: ...
 
 
 @dataclass(frozen=True)
 class IngestDependencies:
-    current_data_dir: Callable[[], Path]
+    scope: IngestScope
+    events: EventStore
+    maintenance: EventMaintenance
+    storage: Storage
     emotion_ttl_days: int
     current_model: Callable[[], AuxiliaryModel | None]
     status: StatusStore
-    write_sample: Callable[[str], None]
-    record_user_active: Callable[[], None]
-    upsert_vector: Callable[[int, str, str, float, str, list[float]], None]
-    current_insert_event_row: Callable[[], _InsertEventRow]
-    current_find_duplicate_candidates: Callable[[], _DuplicateCandidates]
-    current_record_event_occurrence: Callable[[], _RecordOccurrence]
-    grounded_protected_ids: Callable[[], set[int]]
-    append_event_evidence: Callable[[int, str, str], int]
-    reinforce_event: Callable[[int, float, str], sqlite3.Row | None]
-    reinforce_expiring: Callable[[int, str, str], int]
-    reinforce_on_recall: _ReinforceRecall
-    set_shared_view: _SetSharedView
-    current_session_id: Callable[[], str]
-    group_grant: Callable[[], object | None]
-    group_scene_active: Callable[[], bool]
-    write_owner: Callable[[], str]
-    is_configured_private_owner: Callable[[], bool]
 
 
 class Ingest:
@@ -169,12 +135,12 @@ class Ingest:
                 turn_source = evidence.source_context
             touch_resident = turn_source is None or turn_source.get("kind") == "maintainer"
             if touch_resident:
-                self._deps.record_user_active()
+                self._deps.status.record_user_active()
             event_ids: list[int] = []
             for candidate in self._candidate_clauses(str(user_text or "").strip()):
                 if not self._is_candidate(candidate):
                     continue
-                self._deps.write_sample(candidate)
+                self._deps.storage.write_sample(candidate)
                 event_id = self._sync_candidate(
                     candidate, session_id, appraise_clause(candidate), owner_key=identity.private_owner_key,
                     source_evidence=evidence, source_context=turn_source,
@@ -218,7 +184,7 @@ class Ingest:
                     self._record_shared_view_failure(projection.error)
                     continue
                 if projection.view != str(row["shared_view"] or ""):
-                    self._deps.set_shared_view(event_id, projection.view, touch=False)
+                    self._deps.events.set_shared_view(event_id, projection.view, touch=False)
             if attempted and not failed:
                 self._clear_shared_view_failure()
 
@@ -232,7 +198,7 @@ class Ingest:
             count = self._shared_view_status().get("failures")
             self._deps.status.write_maintenance(
                 SHARED_VIEW_STATUS_COMPONENT, ok=False, stage="projection",
-                error=error, failures=(count if type(count) is int else 0) + 1)
+                error=error, details={"failures": (count if type(count) is int else 0) + 1})
 
         def _clear_shared_view_failure(self) -> None:
             current = self._shared_view_status()
@@ -241,7 +207,7 @@ class Ingest:
             count = current.get("failures")
             self._deps.status.write_maintenance(
                 SHARED_VIEW_STATUS_COMPONENT, ok=True, stage="projection",
-                failures=count if type(count) is int else 0)
+                details={"failures": count if type(count) is int else 0})
 
         def _is_candidate(self, text: str) -> bool:
             length = len(text)
@@ -251,7 +217,7 @@ class Ingest:
                 return False
             if _has_system_meta(text):
                 return False
-            from ..cognitive.daily_semantic_validation import _DESIGN_INTENT_CLAUSE
+            from ..cognitive.daily_semantics import _DESIGN_INTENT_CLAUSE
             if _DESIGN_INTENT_CLAUSE.search(text):
                 return False
             if _noise_shape(text):
@@ -276,7 +242,7 @@ class Ingest:
             normalized = re.sub(r"[\t\r ]+", " ", text).strip()
             if not normalized:
                 return []
-            from ..cognitive.daily_semantic_validation import _DESIGN_INTENT_CLAUSE
+            from ..cognitive.daily_semantics import _DESIGN_INTENT_CLAUSE
             sentences = [normalized] if len(normalized) <= 80 else [
                 part.strip() for part in re.split(r"[。！？!?\n]+", normalized) if part.strip()
             ]
@@ -361,22 +327,22 @@ class Ingest:
             content = strip_self_rule_and_design_intent(content)
             if not content:
                 return {"id": None, "stored": False, "reason": "self_rule_or_meta_filtered"}
-            session_id = self._deps.current_session_id()
+            session_id = self._deps.scope.session_id
             requested = args.get("importance")
             importance = 0.7 if requested is None else requested
             if (
-                self._deps.group_grant() is not None
-                or self._deps.group_scene_active()
+                self._deps.scope.group_scope_grant() is not None
+                or self._deps.scope.group_scene_active()
                 or in_public_interaction()
             ):
                 raise PermissionError("group chat cannot write memories in-turn")
-            write_owner = self._deps.write_owner()
+            write_owner = self._deps.scope.write_owner()
             subject, fact, involved, scope = self_attribution(write_owner)
             event_id = self.write_event(
                 content, session_id, importance=importance, ttl_days=args.get("ttl_days"),
                 appraisal=None, owner_key=write_owner, source="explicit",
                 source_context=current_source_record(
-                    maintainer=self._deps.is_configured_private_owner(),
+                    maintainer=self._deps.scope.is_configured_private_owner(),
                 ),
                 experience_subject=subject, fact_subject=fact,
                 involved_owner_keys=involved, read_scope=scope,
@@ -430,7 +396,7 @@ class Ingest:
             ttl, curve_ttl, half_life = self._curve_write_timing(
                 body, now, score, appraisal, ttl_days, ttl_days_exact)
             precomputed_vector = (
-                _embed(original, data_dir=self._deps.current_data_dir())
+                _embed(original, data_dir=self._deps.scope.data_dir)
                 if (not below_floor or source == "explicit")
                 else None
             )
@@ -438,7 +404,7 @@ class Ingest:
             created_event_id: Optional[int] = None
             created_anchor = ""
             with self._sqlite.transaction():
-                duplicate = self._find_duplicate(
+                duplicate = None if fulfillment_commitment_id is not None else self._find_duplicate(
                     keywords, session_id, now, source_record_json, owner_key=owner_key, body=body,
                     experience_subject=experience_subject, fact_subject=fact_subject,
                     involved_owner_keys=involved_owner_keys, read_scope=read_scope)
@@ -454,12 +420,12 @@ class Ingest:
                     )
                     existing_raw = str(existing["raw"]) if existing else ""
                     faded = existing and existing["summary_source"] == "gist_faded"
-                    if not faded and not self._deps.current_record_event_occurrence()(
+                    if not faded and not self._deps.events.record_event_occurrence(
                             int(duplicate["id"]), original, now.isoformat(), snapshot_json, snapshot_sha,
                             preserve_previous=True):
                         return None
-                    if not faded and body and body not in existing_raw and duplicate["id"] not in self._deps.grounded_protected_ids():
-                        self._deps.append_event_evidence(int(duplicate["id"]), original, now.isoformat())
+                    if not faded and body and body not in existing_raw and duplicate["id"] not in self._deps.maintenance.grounded_protected_ids():
+                        self._deps.events.append_event_evidence(int(duplicate["id"]), original, now.isoformat())
                     matched_duplicate = (int(duplicate["id"]), bumped)
                 else:
                     if below_floor and source != "explicit":
@@ -478,7 +444,7 @@ class Ingest:
                         upsert_chroma=False,
                     )
                     if created_event_id is not None:
-                        self._deps.current_record_event_occurrence()(
+                        self._deps.events.record_event_occurrence(
                             int(created_event_id), original, now.isoformat(), snapshot_json, snapshot_sha)
             def _run_or_defer(fn: Callable[[], None]) -> None:
                 if defer_post_commit is not None:
@@ -501,7 +467,7 @@ class Ingest:
                 if precomputed_vector is not None:
                     _run_or_defer(
                         lambda eid=created_event_id, doc=body[:150], t=topic, s=score, anchor=created_anchor, vec=precomputed_vector: (
-                            self._deps.upsert_vector(eid, doc, t, s, anchor, vec)
+                            self._deps.storage.upsert_vector(eid, doc, t, s, anchor, vec)
                         )
                     )
                 if below_floor:
@@ -578,7 +544,7 @@ class Ingest:
             vector = (
                 precomputed_vector
                 if precomputed_vector is not None
-                else _embed(original, data_dir=self._deps.current_data_dir())
+                else _embed(original, data_dir=self._deps.scope.data_dir)
             )
             if half_life_days is None:
                 half_life_days = bounded_half_life(
@@ -591,8 +557,7 @@ class Ingest:
                 half_life_days = bounded_half_life(float(half_life_days), "short")
             if curve_ttl is None:
                 curve_ttl = ttl.isoformat() if ttl else ""
-            insert_event_row = self._deps.current_insert_event_row()
-            event_id = insert_event_row(
+            event_id = self._deps.events.insert_event_row(
                 fingerprint,
                 (
                     anchor, raw, event_keywords(body), importance, confidence, topic,
@@ -614,7 +579,7 @@ class Ingest:
             if event_id is None:
                 return None
             if upsert_chroma:
-                self._deps.upsert_vector(event_id, summary, topic, importance, anchor, vector)
+                self._deps.storage.upsert_vector(event_id, summary, topic, importance, anchor, vector)
             return event_id
 
         def ingest_grounded_fact(
@@ -670,8 +635,7 @@ class Ingest:
             if not terms:
                 return None
             cutoff = (now - timedelta(hours=24)).isoformat()
-            find_duplicate_candidates = self._deps.current_find_duplicate_candidates()
-            rows = find_duplicate_candidates(
+            rows = self._deps.events.find_duplicate_candidates(
                 session_id, cutoff, unscoped=False, owner_key=owner_key,
                 fingerprint=_fingerprint(body) if body else '', body=body,
                 experience_subject=experience_subject, fact_subject=fact_subject,
@@ -690,7 +654,7 @@ class Ingest:
                        session_id: str = "",
                        defer_post_commit: Optional[List[Callable[[], None]]] = None) -> None:
             assert self._sqlite.is_open
-            row = self._deps.reinforce_event(event_id, importance, now.isoformat())
+            row = self._deps.events.reinforce_event(event_id, importance, now.isoformat())
             if not row:
                 return
             if row["expired_at"] is not None:
@@ -701,24 +665,24 @@ class Ingest:
                     if row["topic"] in {"情绪", "关系"}
                     else _DEFAULT_EVENT_TTL_DAYS
                 )
-                self._deps.reinforce_expiring(
+                self._deps.events.reinforce_expiring(
                     event_id, now.isoformat(), (now + timedelta(days=ttl_days)).isoformat()
                 )
-            self._deps.reinforce_on_recall([event_id], via="chat", now=now, session_id=session_id)
+            self._deps.events.reinforce_on_recall([event_id], via="chat", now=now, session_id=session_id)
             if defer_post_commit is not None:
                 summary_text = self.display_text(row)
                 topic_val = row["topic"]
                 ts_val = row["ts"]
                 defer_post_commit.append(
                     lambda eid=event_id, doc=summary_text, t=topic_val, imp=importance, ts=ts_val, text=content: (
-                        self._deps.upsert_vector(
+                        self._deps.storage.upsert_vector(
                             eid, doc, t, imp, ts,
-                            _embed(text, data_dir=self._deps.current_data_dir()),
+                            _embed(text, data_dir=self._deps.scope.data_dir),
                         )
                     )
                 )
             else:
-                self._deps.upsert_vector(
+                self._deps.storage.upsert_vector(
                     event_id, self.display_text(row), row["topic"], importance, row["ts"],
-                    _embed(content, data_dir=self._deps.current_data_dir()),
+                    _embed(content, data_dir=self._deps.scope.data_dir),
                 )

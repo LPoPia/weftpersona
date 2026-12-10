@@ -6,7 +6,7 @@ from typing import Any
 
 from ..infra import auxiliary
 from .source_context import SELF_SUBJECT, is_self_scope
-from ..infra.model_output import _load_braced_json
+from ..infra.auxiliary import _load_braced_json
 from ..infra.source_descriptors import is_non_conversation_source
 from ..infra.textutil import _owner_key
 

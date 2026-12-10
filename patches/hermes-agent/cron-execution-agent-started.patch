@@ -1,0 +1,481 @@
+diff --git a/cron/executions.py b/cron/executions.py
+index a3dfc01f0..1b69b2b58 100644
+--- a/cron/executions.py
++++ b/cron/executions.py
+@@ -35,8 +35,10 @@ HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
+ # Floor for the live-owner stale-claim bound (#115692); see _live_owner_stale_after_seconds.
+ LIVE_OWNER_STALE_CLAIM_FLOOR_SECONDS = 7200.0
+ _TERMINAL_STATES = ("completed", "failed", "unknown")
++_PENDING_AGENT_STARTED_MAX = 512
+ _lock = threading.RLock()
+ _PROCESS_ID = uuid.uuid4().hex
++_pending_agent_started: dict[str, bool] = {}
+ 
+ 
+ # --- executions ledger --------------------------------------------------------------------------
+@@ -92,6 +94,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
+     add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
+     add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
+     add_column_if_missing(conn, "executions", "progress_at", "progress_at TEXT")
++    add_column_if_missing(conn, "executions", "agent_started", "agent_started INTEGER")
+     conn.execute(
+         "CREATE INDEX IF NOT EXISTS idx_executions_occurrence "
+         "ON executions(job_id, scheduled_instant) WHERE status='completed'"
+@@ -309,9 +312,32 @@ def mark_execution_running(execution_id: str) -> Optional[dict[str, Any]]:
+     return record
+ 
+ 
++def note_execution_agent_started(execution_id: str, agent_started: Optional[bool]) -> None:
++    """Record whether an execution started an agent/LLM run for its upcoming terminal write."""
++    if not execution_id or agent_started is None:
++        return
++    key = str(execution_id)
++    with _lock:
++        _pending_agent_started.pop(key, None)
++        _pending_agent_started[key] = bool(agent_started)
++        while len(_pending_agent_started) > _PENDING_AGENT_STARTED_MAX:
++            oldest_key = next(iter(_pending_agent_started))
++            _pending_agent_started.pop(oldest_key, None)
++
++
++def _resolve_agent_started(execution_id: str, explicit: Optional[bool]) -> Optional[int]:
++    with _lock:
++        noted = _pending_agent_started.pop(str(execution_id), None)
++    value = noted if explicit is None else explicit
++    if value is None:
++        return None
++    return 1 if value else 0
++
++
+ def finish_execution(
+     execution_id: str, *, success: bool, error: Optional[str] = None,
+     delivery_outcome: Optional[str] = None,
++    agent_started: Optional[bool] = None,
+ ) -> Optional[dict[str, Any]]:
+     """Write a terminal result once; terminal attempts cannot be rewritten.
+ 
+@@ -321,15 +347,17 @@ def finish_execution(
+     now = _hermes_now().isoformat()
+     status = "completed" if success else "failed"
+     detail = None if success else (str(error) if error else "unknown failure")
++    agent_started_val = _resolve_agent_started(execution_id, agent_started)
+     with _transaction() as conn:
+         owner = (_PROCESS_ID, os.getpid())
+         cur = conn.execute(
+             """UPDATE executions
+                SET status=?, finished_at=?, error=?, handoff_pending=0,
+-                   handoff_started_at=NULL, delivery_outcome=?
++                   handoff_started_at=NULL, delivery_outcome=?,
++                   agent_started=COALESCE(?, agent_started)
+                WHERE id=? AND status IN ('claimed','running')
+                  AND process_id=? AND pid=?""",
+-            (status, now, detail, delivery_outcome, execution_id, *owner),
++            (status, now, detail, delivery_outcome, agent_started_val, execution_id, *owner),
+         )
+         if cur.rowcount != 1:
+             return None
+@@ -340,22 +368,27 @@ def finish_execution(
+     return record
+ 
+ 
+-def recover_receipted_execution(execution_id, job_id, *, success, error=None, delivery_outcome=None):
++def recover_receipted_execution(
++    execution_id, job_id, *, success, error=None, delivery_outcome=None,
++    agent_started: Optional[bool] = None,
++):
+     """Settle a verified canonical receipt after owner loss, including its unknown audit row.
+ 
+     Terminal verdicts stay immutable. A live firer still owns its bookkeeping
+     (``execution_owner_live``).
+     """
+     now = _hermes_now().isoformat()
++    agent_started_val = _resolve_agent_started(execution_id, agent_started)
+     with _transaction() as conn:
+         row = _recoverable_row(conn, execution_id, job_id)
+         if row is None or _row_owner_live(row):
+             return None
+         conn.execute(
+             """UPDATE executions SET status=?, finished_at=?, error=?, handoff_pending=0,
+-               handoff_started_at=NULL, delivery_outcome=? WHERE id=?""",
++               handoff_started_at=NULL, delivery_outcome=?,
++               agent_started=COALESCE(?, agent_started) WHERE id=?""",
+             ('completed' if success else 'failed', now, None if success else (str(error) if error else 'unknown failure'),
+-             delivery_outcome, execution_id))
++             delivery_outcome, agent_started_val, execution_id))
+         _prune_unlocked(conn)
+         record = _fetch(conn, execution_id)
+     _emit_execution_state(record, delivery_outcome=delivery_outcome)
+@@ -417,7 +450,7 @@ def settle_unstarted_execution(execution_id: str, job_id: str, error: str) -> No
+     """Close the receipt of a run that never started: a ``claimed`` row never resolves. Best-effort
+     so a ledger write cannot mask the failure the caller logs or re-raises."""
+     try:
+-        finish_execution(execution_id, success=False, error=error)
++        finish_execution(execution_id, success=False, error=error, agent_started=False)
+     except (sqlite3.Error, OSError) as record_err:
+         logger.error("Job '%s': failed to close execution receipt %s (%s): %s",
+                      job_id, execution_id, error, record_err)
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index 18ac4be99..c250d70ef 100644
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -1612,6 +1612,8 @@ def _apply_monitor_gate(
+     if not _mon.changed:
+         # Unchanged: silent no_change tick (ledger doc kept; SILENT_MARKER blocks delivery).
+         logger.info("Job '%s': monitor output unchanged — suppressing agent run", job_id)
++        job["_pre_agent_skip_reason"] = "monitor_unchanged"
++        note_cron_skipped(job)
+         return (
+             True, f"{header}**Status:** no_change (agent run suppressed)\n", SILENT_MARKER, None,
+         ), extra_prompt, None
+@@ -2322,6 +2324,7 @@ def _prepare_job_prompt(
+         _ran_ok, _script_output = prerun_script
+         if _ran_ok and not _parse_wake_gate(_script_output):
+             logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
++            job["_pre_agent_skip_reason"] = "wake_gate_false"
+             note_cron_skipped(job)
+             silent_doc = (
+                 f"# Cron Job: {job_name}\n\n"
+@@ -2357,6 +2360,7 @@ def _prepare_job_prompt(
+         return (False, blocked_doc, "", str(block_exc)), None
+     if prompt is None:
+         logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
++        job["_pre_agent_skip_reason"] = "empty_script_output"
+         note_cron_skipped(job)
+         return (True, "", SILENT_MARKER, None), None
+     return None, prompt
+diff --git a/cron/scheduler_bookkeeping.py b/cron/scheduler_bookkeeping.py
+index c648f58ba..266d1ba0e 100644
+--- a/cron/scheduler_bookkeeping.py
++++ b/cron/scheduler_bookkeeping.py
+@@ -1,6 +1,6 @@
+ """Terminal bookkeeping phases shared by scheduler execution paths."""
+ 
+-from typing import Mapping, Optional
++from typing import Any, Mapping, Optional
+ 
+ EMPTY_RESPONSE_ERROR = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
+ 
+@@ -49,6 +49,43 @@ def _classify_delivery_outcome(
+     return "suppressed"
+ 
+ 
++def _resolve_agent_started_for_run(d, job: dict) -> Optional[bool]:
++    if job.get("no_agent") or "_pre_agent_skip_reason" in job or d.blocked_config:
++        return False
++    if d.success or d.agent_declared or d.error == EMPTY_RESPONSE_ERROR:
++        return True
++    return None
++
++
++def _emit_completion_if_needed(
++    d, job: dict[str, Any], execution_id: str, delivery_outcome: str,
++    finished: Optional[dict[str, Any]], profile_home: str,
++) -> None:
++    # A pre-agent veto has an execution receipt, but there is no agent result to settle.
++    if finished is None or "_pre_agent_skip_reason" in job:
++        return
++    from hermes_host_contracts import CronCompletionEvent, emit_cron_completion
++
++    job_id = str(job.get("id") or "")
++    executed = job.get("_executed_job_spec")
++    raw_spec: Mapping[str, Any] = executed if isinstance(executed, Mapping) else job
++    clean_spec: dict[str, Any] = {str(k): v for k, v in raw_spec.items() if not str(k).startswith("_")}
++    status = str(finished.get("status") or ("completed" if d.success else "failed"))
++    emit_cron_completion(CronCompletionEvent(
++        job_id=job_id,
++        job_name=str(clean_spec.get("name") or job.get("name") or job_id),
++        execution_id=str(execution_id),
++        session_id=str(job.get("_executed_session_id") or f"cron_{job_id}"),
++        profile_home=profile_home,
++        status=status,
++        delivery_outcome=str(delivery_outcome or ""),
++        final_response=str(d.final_response or "") if status == "completed" else "",
++        error="" if status == "completed" else str(d.error or finished.get("error") or ""),
++        finished_at=str(finished.get("finished_at") or ""),
++        job_spec=clean_spec,
++    ))
++
++
+ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, recovered=False) -> bool:
+     """mark_job_run (owner-fenced) + execution ledger row for a run that reached delivery.
+ 
+@@ -117,33 +154,21 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
+         # Failure ping left the process (or had a configured target): mark the incident alerted.
+         scheduler._mark_incident_alerted(d.failure_incident_id)
+     from functools import partial
+-    from cron.executions import get_execution, recover_receipted_execution
++    from cron.executions import (
++        get_execution,
++        note_execution_agent_started,
++        recover_receipted_execution,
++    )
++    note_execution_agent_started(execution_id, _resolve_agent_started_for_run(d, job))
+     finish = partial(recover_receipted_execution, job_id=job['id']) if recovered else scheduler.finish_execution
+     finished = finish(
+         execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome)
+     from cron.scheduler_delivery import settle_late_live_delivery_bookkeeping
+     settle_late_live_delivery_bookkeeping(execution_id, job)
+-    # A pre-agent veto has an execution receipt, but there is no agent result to settle.
+-    if finished is not None and "_pre_agent_skip_reason" not in job:
+-        from hermes_host_contracts import CronCompletionEvent, emit_cron_completion
+-
+-        job_id = str(job.get("id") or "")
+-        raw_spec = job.get("_executed_job_spec") if isinstance(job.get("_executed_job_spec"), Mapping) else job
+-        clean_spec = {k: v for k, v in dict(raw_spec).items() if not str(k).startswith("_")}
+-        status = str(finished.get("status") or ("completed" if d.success else "failed"))
+-        emit_cron_completion(CronCompletionEvent(
+-            job_id=job_id,
+-            job_name=str(clean_spec.get("name") or job.get("name") or job_id),
+-            execution_id=str(execution_id),
+-            session_id=str(job.get("_executed_session_id") or f"cron_{job_id}"),
+-            profile_home=str(scheduler._get_hermes_home().resolve()),
+-            status=status,
+-            delivery_outcome=str(delivery_outcome or ""),
+-            final_response=str(d.final_response or "") if status == "completed" else "",
+-            error="" if status == "completed" else str(d.error or finished.get("error") or ""),
+-            finished_at=str(finished.get("finished_at") or ""),
+-            job_spec=clean_spec,
+-        ))
++    _emit_completion_if_needed(
++        d, job, execution_id, delivery_outcome, finished,
++        str(scheduler._get_hermes_home().resolve()),
++    )
+     if recovered and finished is None:
+         current = get_execution(execution_id)
+         # A live foreign firer still owns this row. Keep its only recovery link until settlement.
+diff --git a/tests/cron/test_preflight_skip_ledger.py b/tests/cron/test_preflight_skip_ledger.py
+new file mode 100644
+index 000000000..ea7399744
+--- /dev/null
++++ b/tests/cron/test_preflight_skip_ledger.py
+@@ -0,0 +1,230 @@
++"""Deterministic execution ledger distinction between pre-agent skips and real LLM runs."""
++
++from __future__ import annotations
++
++import sqlite3
++from contextlib import closing
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++
++from cron import executions, jobs, scheduler
++from hermes_host_contracts import (
++    CronCompletionEvent,
++    CronPreAgentSuppression,
++    register_cron_completion_handler,
++    register_cron_pre_agent_gate,
++    unregister_cron_completion_handler,
++    unregister_cron_pre_agent_gate,
++)
++from tests.fakes.fake_llm_provider import FakeLLMServer, Text, write_hermes_home
++
++
++def _write_wake_script(home: Path, name: str, *, wake: bool, payload: str = "") -> None:
++    scripts_dir = home / "scripts"
++    scripts_dir.mkdir(parents=True, exist_ok=True)
++    if wake:
++        body = (
++            "import sys\n"
++            f"sys.stdout.write({payload!r} + '\\n')\n"
++        )
++    else:
++        body = (
++            "import json, sys\n"
++            "sys.stdout.write(json.dumps({'wakeAgent': False}) + '\\n')\n"
++        )
++    (scripts_dir / name).write_text(body, encoding="utf-8")
++
++
++def _schedule_due_job(home: Path, *, name: str, script: str | None = None, no_agent: bool = False) -> dict:
++    from hermes_time import now
++
++    due_at = (now() - timedelta(minutes=1)).isoformat()
++    job_kwargs: dict = {
++        "prompt": "Check in quietly.",
++        "schedule": "every 10m",
++        "name": name,
++        "deliver": "local",
++        "no_agent": no_agent,
++    }
++    if script is not None:
++        job_kwargs["script"] = script
++    with jobs.use_cron_store(home / "cron"):
++        created = jobs.create_job(**job_kwargs)
++        stored = jobs.load_jobs()
++        for entry in stored:
++            if entry["id"] == created["id"]:
++                entry["next_run_at"] = due_at
++        jobs.save_jobs(stored)
++        saved = jobs.get_job(created["id"])
++        assert saved is not None
++        return saved
++
++
++def test_legacy_executions_db_migrates_with_nullable_agent_started(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    db_path = tmp_path / "cron" / "executions.db"
++    db_path.parent.mkdir(parents=True, exist_ok=True)
++    with closing(sqlite3.connect(str(db_path))) as conn, conn:
++        conn.execute(
++            """CREATE TABLE executions (
++                 id TEXT PRIMARY KEY,
++                 job_id TEXT NOT NULL,
++                 source TEXT NOT NULL,
++                 process_id TEXT NOT NULL,
++                 pid INTEGER NOT NULL,
++                 process_started_at INTEGER,
++                 status TEXT NOT NULL CHECK(status IN ('claimed','running','completed','failed','unknown')),
++                 handoff_pending INTEGER NOT NULL DEFAULT 0,
++                 handoff_started_at REAL,
++                 claimed_at TEXT NOT NULL,
++                 started_at TEXT,
++                 finished_at TEXT,
++                 error TEXT,
++                 delivery_outcome TEXT,
++                 scheduled_instant TEXT,
++                 progress_at TEXT
++               )"""
++        )
++        conn.execute(
++            """INSERT INTO executions
++               (id, job_id, source, process_id, pid, status, claimed_at, started_at, finished_at, delivery_outcome)
++               VALUES ('legacy-1', 'j-old', 'builtin', 'p1', 123, 'completed',
++                       '2026-12-07T08:00:00+08:00', '2026-12-07T08:00:00+08:00',
++                       '2026-12-07T08:00:05+08:00', 'suppressed')"""
++        )
++
++    row = executions.create_execution("j-new", source="builtin")
++    executions.mark_execution_running(row["id"])
++    finished = executions.finish_execution(
++        row["id"], success=True, delivery_outcome="suppressed", agent_started=False,
++    )
++    legacy = executions.get_execution("legacy-1")
++
++    assert legacy is not None
++    assert legacy["agent_started"] is None
++    assert legacy["delivery_outcome"] == "suppressed"
++    assert finished is not None
++    assert finished["status"] == "completed"
++    assert finished["delivery_outcome"] == "suppressed"
++    assert finished["agent_started"] == 0
++
++
++def test_slow_wake_agent_false_skips_record_agent_started_zero(tmp_path, monkeypatch, cron_owner):
++    home = tmp_path / "home"
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    _write_wake_script(home, "gate_false.py", wake=False)
++
++    t0 = datetime(2026, 12, 7, 8, 51, 0, tzinfo=timezone(timedelta(hours=8)))
++    clock = [t0]
++    monkeypatch.setattr(executions, "_hermes_now", lambda: clock[0])
++    monkeypatch.setattr(scheduler, "_hermes_now", lambda: clock[0])
++
++    completions: list[CronCompletionEvent] = []
++    register_cron_completion_handler(completions.append)
++    try:
++        with FakeLLMServer([Text("should not be called")]) as srv:
++            write_hermes_home(home, srv.base_url)
++            job = _schedule_due_job(home, name="slow-skip", script="gate_false.py")
++            ex = executions.create_execution(job["id"], source="builtin")
++            job["execution_id"] = ex["id"]
++            # Simulate a 5.5s cold-start preflight script runtime before terminal bookkeeping.
++            clock[0] = t0 + timedelta(seconds=5, milliseconds=500)
++            assert scheduler.run_one_job(job) is True
++            assert srv.requests == []
++    finally:
++        unregister_cron_completion_handler(completions.append)
++
++    rec = executions.get_execution(ex["id"])
++    assert rec is not None
++    assert rec["status"] == "completed"
++    assert rec["delivery_outcome"] == "suppressed"
++    assert rec["agent_started"] == 0
++    assert completions == []
++
++
++def test_real_llm_silent_run_records_agent_started_one(tmp_path, monkeypatch, cron_owner):
++    home = tmp_path / "home"
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    _write_wake_script(home, "gate_true.py", wake=True, payload="[facts]\ncurrent_time=11:45")
++
++    completions: list[CronCompletionEvent] = []
++    register_cron_completion_handler(completions.append)
++    try:
++        with FakeLLMServer([Text("[SILENT]")]) as srv:
++            write_hermes_home(home, srv.base_url)
++            job = _schedule_due_job(home, name="silent-wake", script="gate_true.py")
++            ex = executions.create_execution(job["id"], source="builtin")
++            job["execution_id"] = ex["id"]
++            assert scheduler.run_one_job(job) is True
++            assert len(srv.requests) == 1
++    finally:
++        unregister_cron_completion_handler(completions.append)
++
++    rec = executions.get_execution(ex["id"])
++    assert rec is not None
++    assert rec["status"] == "completed"
++    assert rec["delivery_outcome"] == "suppressed"
++    assert rec["agent_started"] == 1
++    assert len(completions) == 1
++    assert completions[0].execution_id == ex["id"]
++
++
++def test_pre_agent_gate_no_agent_and_empty_script_record_agent_started_zero(
++    tmp_path, monkeypatch, cron_owner,
++):
++    home = tmp_path / "home"
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    (home / "scripts").mkdir(parents=True, exist_ok=True)
++    (home / "scripts" / "empty.py").write_text("import sys\n", encoding="utf-8")
++
++    with FakeLLMServer([Text("unused")]) as srv:
++        write_hermes_home(home, srv.base_url)
++        empty_job = _schedule_due_job(home, name="empty-script", script="empty.py")
++        empty_ex = executions.create_execution(empty_job["id"], source="builtin")
++        empty_job["execution_id"] = empty_ex["id"]
++        assert scheduler.run_one_job(empty_job) is True
++
++        no_agent_job = _schedule_due_job(home, name="no-agent", script="empty.py", no_agent=True)
++        no_agent_ex = executions.create_execution(no_agent_job["id"], source="builtin")
++        no_agent_job["execution_id"] = no_agent_ex["id"]
++        assert scheduler.run_one_job(no_agent_job) is True
++
++        def _gate(job, identity):
++            return CronPreAgentSuppression(reason="suppressed_by_gate")
++
++        register_cron_pre_agent_gate(_gate)
++        try:
++            gated_job = _schedule_due_job(home, name="pre-gate")
++            gated_ex = executions.create_execution(gated_job["id"], source="builtin")
++            gated_job["execution_id"] = gated_ex["id"]
++            assert scheduler.run_one_job(gated_job) is True
++        finally:
++            unregister_cron_pre_agent_gate(_gate)
++
++        assert srv.requests == []
++
++    for exec_id in (empty_ex["id"], no_agent_ex["id"], gated_ex["id"]):
++        rec = executions.get_execution(exec_id)
++        assert rec is not None
++        assert rec["status"] == "completed"
++        assert rec["delivery_outcome"] == "suppressed"
++        assert rec["agent_started"] == 0
++
++
++def test_recover_receipted_execution_preserves_agent_started_flag(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    row_skip = executions.create_execution("job-rec-skip", source="builtin")
++    row_llm = executions.create_execution("job-rec-llm", source="builtin")
++    with closing(sqlite3.connect(str(tmp_path / "cron" / "executions.db"))) as conn, conn:
++        conn.execute(
++            "UPDATE executions SET process_id='dead-proc', pid=999999 WHERE id IN (?, ?)",
++            (row_skip["id"], row_llm["id"]),
++        )
++    settled_skip = executions.recover_receipted_execution(
++        row_skip["id"], "job-rec-skip", success=True, delivery_outcome="suppressed", agent_started=False,
++    )
++    settled_llm = executions.recover_receipted_execution(
++        row_llm["id"], "job-rec-llm", success=True, delivery_outcome="suppressed", agent_started=True,
++    )
++    assert settled_skip is not None and settled_skip["agent_started"] == 0
++    assert settled_llm is not None and settled_llm["agent_started"] == 1

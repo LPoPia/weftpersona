@@ -1,0 +1,25 @@
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index 5f8fe5ad753a3e86fdf48c058dce20dafc8cd239..e244cd0810cc4cf4c10a4c3fdaf1bc36efb4ee39 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -1278,6 +1278,20 @@ class CognitivePromptPolicy:
+         return None
+ 
+ 
++def get_steer_markers() -> tuple[str, str]:
++    """Return the canonical markers used to render mid-turn steering messages."""
++    from agent.prompt_builder import STEER_MARKER_OPEN, STEER_MARKER_CLOSE
++
++    return STEER_MARKER_OPEN, STEER_MARKER_CLOSE
++
++
++def get_skills_guidance_text() -> str:
++    """Return the canonical short skills guidance sentence."""
++    from agent.prompt_builder import SKILLS_GUIDANCE
++
++    return SKILLS_GUIDANCE
++
++
+ _COGNITIVE_PROMPT_POLICY: CognitivePromptPolicy | None = None
+ 
+ 

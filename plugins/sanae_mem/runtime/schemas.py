@@ -121,9 +121,7 @@ FALSE_TRIGGER_SCHEMA = {
 _PRIVATE_REVIEW_SCHEMA = {
     "name": "sanae_mem_review",
     "description": (
-        "审核并更新常驻记忆。grounded_user 用 1–3 条当前绑定私聊对象的真实原话证据核实一条长期 USER 认识，"
-        "来源物理核验、判断模型复核与常驻基线均通过后直接写入生效；stage 对单条已保存的原话事件执行"
-        "出处与判断模型复核，通过后直接落定常驻并晋升事件。"
+        "把经验证的维护者私聊记忆变更请求加入后台暂存审核；不会即时修改常驻记忆。"
     ),
     "parameters": {
         "type": "object",
@@ -132,6 +130,7 @@ _PRIVATE_REVIEW_SCHEMA = {
             "text": {"type": "string"},
             "evidence_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 3},
             "replaces": {"type": "string", "description": "要修订的旧 USER 条目完整原文"},
+            "target_hint": {"type": "string", "enum": ["user", "memory"], "default": "user"},
             "event_id": {"type": "integer"},
         },
         "required": ["mode"],

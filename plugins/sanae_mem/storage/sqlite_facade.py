@@ -307,14 +307,20 @@ class SqliteFacade:
         with self._lock:
             return fn(self._require_conn())
 
-    def read_optional(self, fn: Callable[[Optional[sqlite3.Connection]], T]) -> T:
+    @contextmanager
+    def read_connection(self, *, required: bool = False) -> Iterator[sqlite3.Connection | None]:
         ro_scope = self._thread_state.ro_scope
         if ro_scope is not None:
             ro_conn, ro_lock = ro_scope
             with ro_lock:
-                return fn(ro_conn)
-        with self._lock:
-            return fn(self._current_conn())
+                yield ro_conn
+        else:
+            with self._lock:
+                yield self._require_conn() if required else self._current_conn()
+
+    def read_optional(self, fn: Callable[[Optional[sqlite3.Connection]], T]) -> T:
+        with self.read_connection() as conn:
+            return fn(conn)
 
     def fetchone(self, sql: str, params: SqlParams = ()) -> Optional[sqlite3.Row]:
         return self.read(lambda conn: conn.execute(sql, params).fetchone())

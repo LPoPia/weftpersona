@@ -1,0 +1,300 @@
+diff --git a/agent/detached_turn.py b/agent/detached_turn.py
+index f4d910127..d9917f3fb 100644
+--- a/agent/detached_turn.py
++++ b/agent/detached_turn.py
+@@ -68,7 +68,7 @@ def _instructions(request: DetachedTurnRequest) -> str:
+     ]
+     tail = render_history_for_side_question(clean) if clean else ""
+     return (
+-        f"{request.instructions}\n\nRecent conversation for reference only; no new user input:\n{tail}"
++        f"{request.instructions}\n\n刚才你们正聊到这里（对方此刻没有发新消息，顺着当下的话头和情绪自然说就行）：\n{tail}"
+         if tail else request.instructions
+     )
+ 
+diff --git a/gateway/detached_delivery.py b/gateway/detached_delivery.py
+index 19b7b607b..4da16b767 100644
+--- a/gateway/detached_delivery.py
++++ b/gateway/detached_delivery.py
+@@ -63,6 +63,7 @@ class OutboundCandidate:
+     attachment: Path | None = None
+     attachment_root: Path | None = None
+     image_task: BackgroundImageTask | None = None
++    reasoning: str | None = None
+ 
+ 
+ def verified_delivery_source(authority: Any, home: Path, route: DirectConversationRoute) -> SessionSource:
+@@ -91,7 +92,7 @@ def _snapshot(authority: Any, route: DirectConversationRoute) -> ConversationSna
+         and message["content"].strip() and not message.get("tool_calls")
+         and not message["content"].startswith("[Cron delivery:")
+     ]
+-    history = tuple({"role": row["role"], "content": row["content"]} for row in safe_rows[-12:])
++    history = tuple({"role": row["role"], "content": row.get("api_content") or row["content"]} for row in safe_rows[-12:])
+     authored = tuple(
+         AuthoredLine(row["role"], row["content"], str(row["message_id"]), float(row["timestamp"]))
+         for row in safe_rows[-30:]
+@@ -324,8 +325,10 @@ def _remove_verified_image_reference(text: str, media: str | None) -> str:
+         if _same_verified_local_image(reference, media):
+             spans.append(tag.span())
+     for match in MEDIA_TAG_CLEANUP_RE.finditer(masked):
+-        if _same_verified_local_image(match.group("path"), media):
+-            spans.append(match.span())
++        start, end = match.span()
++        if end < len(text) and text[end] == "。":
++            end += 1
++        spans.append((start, end))
+     if not spans:
+         return text
+     return re.sub(r"\n{3,}", "\n\n", _delete_spans(text, spans))
+@@ -369,9 +372,15 @@ def _project_locked(
+     route = candidate.snapshot.route
+     if not authority.db.has_platform_message_id(route.session_id, result.message_id):
+         metadata = {"images": [media]} if media is not None else {}
++        api_content = (
++            f"{clean_text}\n[已随本条消息发出图片：{media}]"
++            if media is not None and clean_text
++            else f"[已随本条消息发出图片：{media}]" if media is not None else None
++        )
+         authority.db.append_message(
+             route.session_id, "assistant", clean_text,
+             timestamp=result.delivered_at, platform_message_id=result.message_id,
++            reasoning=candidate.reasoning, api_content=api_content,
+             display_kind=DETACHED_DELIVERY_KIND, display_metadata=metadata,
+         )
+     with closing(_connect(home)) as connection, connection:
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index 6e40896ce..6a138ce46 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -2953,9 +2953,11 @@ class BasePlatformAdapter(ABC):
+             try:
+                 logger.info("[%s] Sending image: %s (alt=%s)", self.name,
+                             safe_url_for_log(image_url), alt_text[:30] if alt_text else "")
++                local_image_path: str | None = None
+                 if image_url.startswith("file://"):
+                     from urllib.request import url2pathname
+-                    sender, url_kw = self.send_image_file, {"image_path": url2pathname(image_url[7:])}
++                    local_image_path = url2pathname(image_url[7:])
++                    sender, url_kw = self.send_image_file, {"image_path": local_image_path}
+                 elif self._is_animation_url(image_url):
+                     sender, url_kw = self.send_animation, {"animation_url": image_url}
+                 else:
+@@ -2966,6 +2968,22 @@ class BasePlatformAdapter(ABC):
+                     logger.error("[%s] Failed to send image: %s", self.name, img_result.error)
+                 else:
+                     delivered = True
++                    if local_image_path:
++                        import sqlite3 as _sqlite3
++                        try:
++                            from hermes_constants import get_hermes_home
++                            from tools.background_image import mark_background_image_delivered_by_path
++                            mark_background_image_delivered_by_path(
++                                get_hermes_home(),
++                                local_image_path,
++                                platform=self.platform.value,
++                                chat_id=str(chat_id),
++                            )
++                        except (OSError, _sqlite3.Error, ValueError) as settle_err:
++                            logger.warning(
++                                "[%s] Could not settle background image after direct send: %s",
++                                self.name, settle_err,
++                            )
+             except Exception as img_err:
+                 logger.error("[%s] Error sending image: %s", self.name, img_err, exc_info=True)
+         if not images:
+diff --git a/gateway/run.py b/gateway/run.py
+index daf9534e3..41a21e402 100644
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -1154,6 +1154,9 @@ def _build_replay_entry(
+     if preserve_timestamp and msg.get("timestamp"):
+         entry["timestamp"] = msg["timestamp"]
+     entry.update(scaffolding_replay_fields(msg))  # a proactive prune re-persists this view: keep the flags
++    from agent.detached_delivery_message import DETACHED_DELIVERY_KIND
++    if msg.get("display_kind") == DETACHED_DELIVERY_KIND:
++        entry["display_kind"] = DETACHED_DELIVERY_KIND
+     # Replay rebuilds the SAME conversation: every role keeps its uid and merge witness, so a context engine sees the
+     # uids the store holds. Tool-call uid maps stay on rows that still carry their calls (those pass through whole).
+     copy_identity_fields({key: msg[key] for key in (MESSAGE_UID, ABSORBED_MESSAGE_UIDS) if key in msg}, entry)
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index a234ed6ba..d7ec2f7fd 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -1001,12 +1001,14 @@ def deliver_bound_direct_message(
+     home: Path, parent: ConversationSnapshot, *, delivery_id: str, text: str,
+     still_allowed: Callable[[], bool], attachment: Path | None = None,
+     attachment_root: Path | None = None, image_task: BackgroundImageTask | None = None,
++    reasoning: str | None = None,
+ ) -> BoundDeliveryResult:
+     from gateway.detached_delivery import OutboundCandidate, deliver_bound_candidate
+ 
+     candidate = OutboundCandidate(
+         delivery_id=delivery_id, snapshot=parent, text=text,
+         attachment=attachment, attachment_root=attachment_root, image_task=image_task,
++        reasoning=reasoning,
+     )
+     return deliver_bound_candidate(Path(home).resolve(), candidate, still_allowed=still_allowed)
+ 
+diff --git a/tests/tools/test_background_image_lifecycle.py b/tests/tools/test_background_image_lifecycle.py
+index f3e86b0a0..e1c5efe7f 100644
+--- a/tests/tools/test_background_image_lifecycle.py
++++ b/tests/tools/test_background_image_lifecycle.py
+@@ -66,6 +66,50 @@ def test_failed_generation_cannot_be_settled_as_retained_but_success_can(tmp_pat
+     assert terminal_failure.status == "generation_failed"
+ 
+ 
++def test_mark_background_image_delivered_by_path_respects_route_and_prevents_duplicate(tmp_path: Path) -> None:
++    from tools.background_image import (
++        get_background_image,
++        image_artifact_root,
++        mark_background_image_delivered_by_path,
++    )
++
++    home = tmp_path / "hermes-home"
++    root = image_artifact_root(home)
++    root.mkdir(parents=True)
++    img = root / "direct-sent.png"
++    img.write_bytes(b"png")
++    _task(home, "direct-sent", "ready")
++    with sqlite3.connect(home / "background_images.db") as db:
++        db.execute("UPDATE background_images SET path=? WHERE id='direct-sent'", (str(img.resolve()),))
++
++    assert mark_background_image_delivered_by_path(home, img, platform="qqbot", chat_id="other-chat") is False
++    still_ready = get_background_image(home, "direct-sent")
++    assert still_ready is not None and still_ready.status == "ready"
++
++    assert mark_background_image_delivered_by_path(home, img, platform="qqbot", chat_id="fixture-chat") is True
++    settled = get_background_image(home, "direct-sent")
++    assert settled is not None and settled.status == "delivered"
++    assert mark_background_image_delivered_by_path(home, img, platform="qqbot", chat_id="fixture-chat") is False
++
++    # Same bytes sent from original generated cache path also settles ready task; different bytes do not.
++    raw_cache = home / "cache" / "generated" / "images"
++    raw_cache.mkdir(parents=True)
++    bg_copy = root / "copy-sent.png"
++    bg_copy.write_bytes(b"same-image-bytes-12345")
++    orig_copy = raw_cache / "openai_copy.png"
++    orig_copy.write_bytes(b"same-image-bytes-12345")
++    other_img = raw_cache / "different.png"
++    other_img.write_bytes(b"different-image-bytes!")
++    _task(home, "copy-sent", "ready")
++    with sqlite3.connect(home / "background_images.db") as db:
++        db.execute("UPDATE background_images SET path=? WHERE id='copy-sent'", (str(bg_copy.resolve()),))
++
++    assert mark_background_image_delivered_by_path(home, other_img, platform="qqbot", chat_id="fixture-chat") is False
++    assert mark_background_image_delivered_by_path(home, orig_copy, platform="qqbot", chat_id="fixture-chat") is True
++    settled_copy = get_background_image(home, "copy-sent")
++    assert settled_copy is not None and settled_copy.status == "delivered"
++
++
+ def _background_grant():
+     from gateway.direct_conversation import DirectConversationRoute
+     from tools.background_image import BackgroundImageGrant
+diff --git a/tools/background_image.py b/tools/background_image.py
+index a018d9a3c..f5f4599af 100644
+--- a/tools/background_image.py
++++ b/tools/background_image.py
+@@ -190,6 +190,67 @@ def settle_background_image(
+         ).rowcount == 1
+ 
+ 
++def _file_sha256(path: Path) -> str | None:
++    import hashlib
++
++    try:
++        digest = hashlib.sha256()
++        with path.open("rb") as handle:
++            for chunk in iter(lambda: handle.read(65536), b""):
++                digest.update(chunk)
++        return digest.hexdigest()
++    except OSError:
++        return None
++
++
++def mark_background_image_delivered_by_path(
++    home: Path,
++    image_path: str | Path,
++    *,
++    platform: str,
++    chat_id: str,
++) -> bool:
++    """Settle a ready background image if the main conversation already delivered the same image."""
++    home = home.resolve()
++    if not (home / "background_images.db").exists():
++        return False
++    try:
++        resolved = Path(image_path).resolve()
++        sent_size = resolved.stat().st_size
++    except OSError:
++        return False
++    _reconcile_same_process(home)
++    sent_hash: str | None = None
++    with closing(_connection(home)) as db, db:
++        rows = db.execute("SELECT * FROM background_images WHERE status='ready'").fetchall()
++        for row in rows:
++            task = _task(row)
++            if task is None or not task.path:
++                continue
++            if task.route.platform != platform or task.route.chat_id != chat_id:
++                continue
++            task_path = Path(task.path).resolve()
++            matched = resolved == task_path
++            if not matched:
++                try:
++                    if task_path.stat().st_size != sent_size:
++                        continue
++                except OSError:
++                    continue
++                if sent_hash is None:
++                    sent_hash = _file_sha256(resolved)
++                if not sent_hash or _file_sha256(task_path) != sent_hash:
++                    continue
++            updated = db.execute(
++                "UPDATE background_images SET status='delivered',updated=? "
++                "WHERE id=? AND status='ready' AND updated=?",
++                (time.time(), task.id, task.updated),
++            ).rowcount
++            if updated == 1:
++                return True
++    return False
++
++
+ def _start_worker(home: Path, task_id: str) -> None:
+     home = home.resolve()
+     key = home, task_id
+@@ -216,6 +277,12 @@ def resume_background_images(home: Path) -> None:
+         _start_worker(home, task_id)
+ 
+ 
++_BACKGROUND_IMAGE_ACCEPTED_NOTE = (
++    "画图已经交给另一个小脑袋瓜在后台慢慢画了，画好会自动送到你眼前再发过去，"
++    "这会儿不用盯着等或翻目录，先照常聊就行。"
++)
++
++
+ def submit_background_image(grant: BackgroundImageGrant, work: ImageWork, *, call_id: str, turn_id: str) -> str:
+     from dataclasses import asdict
+ 
+@@ -230,7 +297,10 @@ def submit_background_image(grant: BackgroundImageGrant, work: ImageWork, *, cal
+         db.execute("BEGIN IMMEDIATE")
+         found = db.execute("SELECT id FROM background_images WHERE request_key=?", (key,)).fetchone()
+         if found is not None:
+-            return json.dumps({"success": True, "status": "accepted", "task_id": found["id"]})
++            return json.dumps({
++                "success": True, "status": "accepted", "task_id": found["id"],
++                "note": _BACKGROUND_IMAGE_ACCEPTED_NOTE,
++            }, ensure_ascii=False)
+         if grant.daily_limit and db.execute(
+             "SELECT COUNT(*) FROM background_images WHERE owner=? AND quota_key=?",
+             (grant.owner, grant.quota_key),
+@@ -243,7 +313,10 @@ def submit_background_image(grant: BackgroundImageGrant, work: ImageWork, *, cal
+              work.prompt, json.dumps(asdict(work), ensure_ascii=False), now, now),
+         )
+     _start_worker(home, identifier)
+-    return json.dumps({"success": True, "status": "accepted", "task_id": identifier})
++    return json.dumps({
++        "success": True, "status": "accepted", "task_id": identifier,
++        "note": _BACKGROUND_IMAGE_ACCEPTED_NOTE,
++    }, ensure_ascii=False)
+ 
+ 
+ def validate_background_reference(grant: BackgroundImageGrant, reference: object) -> str:

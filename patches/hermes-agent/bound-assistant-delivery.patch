@@ -1,0 +1,808 @@
+diff --git a/agent/agent_runtime_helpers.py b/agent/agent_runtime_helpers.py
+index 8668e6c27..811918e9c 100644
+--- a/agent/agent_runtime_helpers.py
++++ b/agent/agent_runtime_helpers.py
+@@ -548,7 +548,9 @@ def _retire_leading_drops(kept: list[dict], leading: list[dict]) -> None:
+ 
+ 
+ def _merge_consecutive_assistants(messages: list[dict]) -> tuple[list[dict], int]:
+-    """Pass 0: merge consecutive assistant turns (codex interims exempt)."""
++    """Repair adjacent assistant rows except distinct, confirmed detached deliveries."""
++    from agent.detached_delivery_message import is_detached_delivery
++
+     repairs = 0
+     collapsed: list[dict] = []
+     for msg in messages:
+@@ -557,6 +559,7 @@ def _merge_consecutive_assistants(messages: list[dict]) -> tuple[list[dict], int
+             prev is not None and prev.get("role") == "assistant"
+             and isinstance(msg, dict) and msg.get("role") == "assistant"
+             and not _is_codex_interim(msg) and not _is_codex_interim(prev)
++            and not is_detached_delivery(msg) and not is_detached_delivery(prev)
+         ):
+             # A provisional verification candidate is superseded, not unioned.
+             if prev.get("finish_reason") in {"verification_required", "verify_hook_continue"}:
+diff --git a/agent/detached_delivery_message.py b/agent/detached_delivery_message.py
+new file mode 100644
+index 000000000..70d6a964f
+--- /dev/null
++++ b/agent/detached_delivery_message.py
+@@ -0,0 +1,9 @@
++"""A transcript row projected from a confirmed detached send."""
++
++from typing import Any, Mapping
++
++DETACHED_DELIVERY_KIND = "detached_assistant_delivery"
++
++
++def is_detached_delivery(message: Mapping[str, Any]) -> bool:
++    return message.get("display_kind") == DETACHED_DELIVERY_KIND
+\ No newline at end of file
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index 492418a7d..e46ae22d2 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -15,7 +15,7 @@ import time
+ import uuid
+ from contextlib import suppress
+ from dataclasses import dataclass
+-from typing import Any, Dict, List, Mapping, Optional, Tuple
++from typing import Any, Dict, List, Mapping, Optional, Tuple, cast
+ 
+ from agent.conversation_compression import recover_rotated_compression_session
+ from agent.iteration_budget import IterationBudget
+@@ -1366,7 +1366,8 @@ def build_api_messages(
+     ``ephemeral_system_prompt``) is added at API time only — ``messages`` stays untouched
+     beyond the sidecar stamp, and the system prompt is built ONCE per session and
+     replayed verbatim."""
+-    from agent.agent_runtime_helpers import fill_empty_non_final_wire_payload
++    from agent.agent_runtime_helpers import _merge_assistant_into, fill_empty_non_final_wire_payload
++    from agent.detached_delivery_message import is_detached_delivery
+     from agent.conversation_loop import _clone_message_for_send
+     from agent.replay_cleanup import canonicalize_replay_history
+ 
+@@ -1387,10 +1388,11 @@ def build_api_messages(
+     canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
+ 
+     api_messages = []
++    previous_is_detached = False
+     for idx, msg in enumerate(canonical_messages):
+         # Structural clone, NOT msg.copy(): in-place transforms below must not reach
+         # persisted history via nested containers; see _clone_message_for_send.
+-        api_msg = _clone_message_for_send(msg)
++        api_msg = cast(dict[str, Any], _clone_message_for_send(msg))
+         # api_content is bookkeeping (exact bytes sent), never a provider field — pop
+         # it from EVERY outgoing copy. Persistence/display fields (display_*, _row_id,
+         # timestamp) are local bookkeeping: strict OpenAI backends reject unknown keys
+@@ -1446,7 +1448,19 @@ def build_api_messages(
+             )
+         # 'reasoning_details' is shaped by the replay policy above on chat_completions and
+         # left intact for the native adapters (anthropic/bedrock rebuild signed blocks from it).
+-        api_messages.append(api_msg)
++        current_is_detached = is_detached_delivery(msg)
++        if (
++            (current_is_detached or previous_is_detached) and api_messages
++            and api_msg.get("role") == "assistant" == api_messages[-1].get("role")
++            and isinstance(api_msg.get("content"), str) and isinstance(api_messages[-1].get("content"), str)
++        ):
++            # Some providers require alternating roles. Fold only the outgoing copies so both
++            # confirmed messages keep their own stored ids, timestamps and attachment metadata.
++            _merge_assistant_into(api_messages[-1], api_msg)
++            previous_is_detached = previous_is_detached or current_is_detached
++        else:
++            api_messages.append(api_msg)
++            previous_is_detached = current_is_detached
+ 
+     # Rows rebuilt from the session DB carry ``[screenshot]`` lines: re-attach the newest retained
+     # images on this wire copy (vision.replay_recent_images; native image input only).
+diff --git a/gateway/detached_delivery.py b/gateway/detached_delivery.py
+new file mode 100644
+index 000000000..b95ea44b0
+--- /dev/null
++++ b/gateway/detached_delivery.py
+@@ -0,0 +1,330 @@
++"""Project only confirmed detached sends into a previously bound messaging conversation."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import logging
++import sqlite3
++import threading
++import time
++from contextlib import closing
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any, Callable, Literal, Mapping
++
++from agent.detached_delivery_message import DETACHED_DELIVERY_KIND
++from agent.redact import redact_sensitive_text
++from hermes_host_contracts import DeliveryReceipt, emit_delivery_receipt
++from hermes_state_runtime import list_session_admissions
++
++from .direct_conversation import DirectConversationRoute
++from .platforms.base import BasePlatformAdapter, SendResult, validate_media_delivery_path
++from .session import SessionSource
++from .session_authorities import served_profile_name
++from .session_cron import owner_for_home
++
++logger = logging.getLogger(__name__)
++
++_DELIVERY_SCHEMA = """
++CREATE TABLE IF NOT EXISTS detached_delivery (
++    delivery_id TEXT PRIMARY KEY, identity TEXT NOT NULL, status TEXT NOT NULL,
++    message_id TEXT NOT NULL DEFAULT '', delivered_at REAL,
++    error TEXT NOT NULL DEFAULT '', projected INTEGER NOT NULL DEFAULT 0
++)
++"""
++_BACKGROUND_IMAGE_RECEIPT_LOCK = threading.RLock()
++_pending_results: dict[tuple[Path, str], BoundDeliveryResult] = {}
++DeliveryStatus = Literal["delivered", "stale", "failed", "unknown"]
++
++
++@dataclass(frozen=True)
++class ConversationSnapshot:
++    route: DirectConversationRoute
++    watermark: tuple[tuple, int]
++    history: tuple[Mapping[str, Any], ...]
++
++
++@dataclass(frozen=True)
++class OutboundCandidate:
++    delivery_id: str
++    snapshot: ConversationSnapshot
++    text: str
++    attachment: Path | None = None
++    attachment_root: Path | None = None
++
++
++@dataclass(frozen=True)
++class BoundDeliveryResult:
++    status: DeliveryStatus
++    message_id: str = ""
++    delivered_at: float | None = None
++    error: str = ""
++
++
++def verified_delivery_source(authority: Any, home: Path, route: DirectConversationRoute) -> SessionSource:
++    entry = authority.runner.session_store.lookup_by_session_key(route.session_key)
++    if entry is None or entry.session_id != route.session_id or entry.origin is None:
++        raise PermissionError("The bound conversation is no longer active")
++    source = entry.origin
++    if (
++        served_profile_name(home) != route.profile or (source.profile or "default") != route.profile
++        or source.chat_type != "dm" or source.is_bot or source.test_ingress
++        or source.platform.value != route.platform or source.chat_id != route.chat_id
++        or (source.thread_id or "") != route.thread_id or (source.scope_id or "") != route.scope_id
++        or (source.user_id or "") != route.sender_id or (source.user_id_alt or "") != route.sender_id_alt
++    ):
++        raise PermissionError("The bound conversation identity changed")
++    return source
++
++
++def _snapshot(authority: Any, route: DirectConversationRoute) -> ConversationSnapshot:
++    rows = authority.db.get_messages_as_conversation(route.session_id, include_ancestors=True)
++    admissions = list_session_admissions(authority.db, session_id=route.session_id, pending_only=False)
++    revision = authority.db.conversation_revision(route.session_id, include_ancestors=True)
++    last_admission = max((int(row["seq"]) for row in admissions), default=0)
++    clean = tuple(
++        {"role": message["role"], "content": message["content"]}
++        for message in rows
++        if message.get("role") in ("user", "assistant") and isinstance(message.get("content"), str)
++        and message["content"].strip() and not message.get("tool_calls")
++        and not message["content"].startswith("[Cron delivery:")
++    )
++    return ConversationSnapshot(route, (revision, last_admission), clean[-12:])
++
++
++def capture_bound_conversation(home: Path, route: DirectConversationRoute) -> ConversationSnapshot:
++    owner = owner_for_home(home)
++    if owner is None:
++        raise RuntimeError("No live Gateway owns the conversation")
++    authority, _ = owner
++    verified_delivery_source(authority, home, route)
++    return _snapshot(authority, route)
++
++
++def _connect(home: Path) -> sqlite3.Connection:
++    connection = sqlite3.connect(home / "detached_delivery.db", timeout=5)
++    connection.row_factory = sqlite3.Row
++    connection.execute("PRAGMA journal_mode=WAL")
++    connection.execute(_DELIVERY_SCHEMA)
++    return connection
++
++
++def _reconcile_pending_results(home: Path) -> None:
++    home = home.resolve()
++    with _BACKGROUND_IMAGE_RECEIPT_LOCK:
++        pending = [
++            (delivery_id, result)
++            for (path_key, delivery_id), result in _pending_results.items()
++            if path_key == home
++        ]
++        if not pending:
++            return
++        flushed: list[tuple[str, BoundDeliveryResult]] = []
++        try:
++            with closing(_connect(home)) as connection, connection:
++                for delivery_id, result in pending:
++                    connection.execute(
++                        "UPDATE detached_delivery SET status=?,message_id=?,delivered_at=?,error=? "
++                        "WHERE delivery_id=? AND status<>'delivered'",
++                        (result.status, result.message_id, result.delivered_at, result.error, delivery_id),
++                    )
++                    flushed.append((delivery_id, result))
++        except sqlite3.Error:
++            logger.warning("Failed to reconcile pending detached delivery results for %s", home, exc_info=True)
++            return
++        for delivery_id, result in flushed:
++            if _pending_results.get((home, delivery_id)) == result:
++                del _pending_results[(home, delivery_id)]
++
++
++def _claim(home: Path, key: str, identity: str) -> sqlite3.Row | None:
++    with _BACKGROUND_IMAGE_RECEIPT_LOCK:
++        _reconcile_pending_results(home)
++        with closing(_connect(home)) as connection, connection:
++            connection.execute("BEGIN IMMEDIATE")
++            row = connection.execute("SELECT * FROM detached_delivery WHERE delivery_id=?", (key,)).fetchone()
++            if row is not None and row["identity"] != identity:
++                raise PermissionError("Delivery id already belongs to a different candidate")
++            if row is not None and row["status"] != "failed":
++                return row
++            connection.execute(
++                "INSERT INTO detached_delivery(delivery_id,identity,status) VALUES (?,?,'sending') "
++                "ON CONFLICT(delivery_id) DO UPDATE SET status='sending',error=''",
++                (key, identity),
++            )
++            return None
++
++
++def _set_result(home: Path, key: str, result: BoundDeliveryResult) -> None:
++    with _BACKGROUND_IMAGE_RECEIPT_LOCK:
++        with closing(_connect(home)) as connection, connection:
++            connection.execute(
++                "UPDATE detached_delivery SET status=?,message_id=?,delivered_at=?,error=? "
++                "WHERE delivery_id=? AND status<>'delivered'",
++                (result.status, result.message_id, result.delivered_at, result.error, key),
++            )
++        _pending_results.pop((home.resolve(), key), None)
++
++
++def _persist_delivery_result(home: Path, delivery_id: str, result: BoundDeliveryResult) -> None:
++    try:
++        _set_result(home, delivery_id, result)
++    except sqlite3.Error:
++        logger.warning(
++            "Failed to persist detached delivery outcome for %s; buffering for reconciliation",
++            delivery_id, exc_info=True,
++        )
++        with _BACKGROUND_IMAGE_RECEIPT_LOCK:
++            _pending_results[(home.resolve(), delivery_id)] = result
++
++
++def _media(home: Path, candidate: OutboundCandidate) -> str | None:
++    if candidate.attachment is None:
++        return None
++    if candidate.attachment_root is None:
++        raise PermissionError("Detached attachments require an accountable artifact root")
++    root = candidate.attachment_root.resolve(strict=True)
++    path = candidate.attachment.resolve(strict=True)
++    if (
++        root == home or not root.is_relative_to(home) or not path.is_relative_to(root)
++        or path.suffix.lower() not in {".png", ".jpeg", ".jpg", ".webp", ".gif"}
++    ):
++        raise PermissionError("Attachment is outside the permitted image directory")
++    allowed = validate_media_delivery_path(str(path), session_key=candidate.snapshot.route.session_key)
++    if not allowed:
++        raise PermissionError("Attachment does not satisfy the platform media policy")
++    return allowed
++
++
++def _project(
++    authority: Any, home: Path, candidate: OutboundCandidate, result: BoundDeliveryResult,
++    clean_text: str, media: str | None, *, already_projected: bool = False,
++) -> None:
++    if already_projected or result.delivered_at is None:
++        return
++    route = candidate.snapshot.route
++    if not authority.db.has_platform_message_id(route.session_id, result.message_id):
++        metadata = {"images": [media]} if media is not None else {}
++        authority.db.append_message(
++            route.session_id, "assistant", clean_text,
++            timestamp=result.delivered_at, platform_message_id=result.message_id,
++            display_kind=DETACHED_DELIVERY_KIND, display_metadata=metadata,
++        )
++    with closing(_connect(home)) as connection, connection:
++        changed = connection.execute(
++            "UPDATE detached_delivery SET projected=1 WHERE delivery_id=? AND projected=0",
++            (candidate.delivery_id,),
++        ).rowcount
++    if changed:
++        emit_delivery_receipt(DeliveryReceipt(
++            session_id=route.session_id, platform=route.platform, chat_id=route.chat_id,
++            delivered_text=clean_text, delivered_at=result.delivered_at, clean_text=clean_text,
++            chat_type="dm", sender_id=route.sender_id, sender_id_alt=route.sender_id_alt,
++            turn_id=candidate.delivery_id, message_id=result.message_id, profile=route.profile,
++            scope_id=route.scope_id, session_key=route.session_key, thread_id=route.thread_id,
++            has_native_image=media is not None, metadata={"detached_delivery": True},
++        ))
++
++
++async def _deliver(
++    authority: Any, home: Path, candidate: OutboundCandidate, still_allowed: Callable[[], bool],
++) -> BoundDeliveryResult:
++    route = candidate.snapshot.route
++    source = verified_delivery_source(authority, home, route)
++    media = _media(home, candidate)
++    clean = redact_sensitive_text(candidate.text.strip(), force=True)
++    if not clean and media is None:
++        raise ValueError("Cannot deliver an empty detached candidate")
++    identity = json.dumps([route.profile, route.session_id, route.session_key, clean, media], ensure_ascii=False)
++
++    if not candidate.delivery_id:
++        raise ValueError("Detached delivery id is required")
++    _reconcile_pending_results(home)
++    with closing(_connect(home)) as connection:
++        existing = connection.execute(
++            "SELECT * FROM detached_delivery WHERE delivery_id=?", (candidate.delivery_id,),
++        ).fetchone()
++    if existing is not None and existing["identity"] != identity:
++        raise PermissionError("Delivery id already belongs to a different candidate")
++    if existing is not None and existing["status"] == "delivered":
++        result = BoundDeliveryResult("delivered", existing["message_id"], existing["delivered_at"])
++        _project(authority, home, candidate, result, clean, media, already_projected=bool(existing["projected"]))
++        return result
++
++    running = route.session_id in authority.executing
++    pending = list_session_admissions(authority.db, session_id=route.session_id)
++    if running or pending or _snapshot(authority, route).watermark != candidate.snapshot.watermark or not still_allowed():
++        return BoundDeliveryResult("stale")
++
++    adapter: BasePlatformAdapter | None = authority.runner._delivery_adapter_for(source)
++    if adapter is None:
++        return BoundDeliveryResult("failed", error="Bound transport is unavailable")
++    if media is not None and type(adapter).send_image_file is BasePlatformAdapter.send_image_file:
++        return BoundDeliveryResult("failed", error="Bound transport cannot send images")
++    previous = _claim(home, candidate.delivery_id, identity)
++    if previous is not None:
++        # The live owner loop serializes the checks and claim before its first await. A concurrent
++        # call or a recovered process must not interpret a sending row as a safe retry.
++        return BoundDeliveryResult("unknown", error="Earlier delivery has no confirmed outcome")
++    metadata = authority.runner._thread_metadata_for_source(source)
++    settled = False
++    try:
++        try:
++            response: SendResult
++            if media is None:
++                response = await adapter.send(route.chat_id, clean, metadata=metadata)
++            else:
++                response = await adapter.send_image_file(route.chat_id, media, caption=clean or None, metadata=metadata)
++        except Exception as exc:
++            logger.warning("Detached transport returned no confirmed result (%s)", type(exc).__name__, exc_info=True)
++            result = BoundDeliveryResult("unknown", error=type(exc).__name__)
++        else:
++            if response.success and response.message_id and not BasePlatformAdapter._is_partial_delivery(response):
++                result = BoundDeliveryResult("delivered", response.message_id, time.time())
++            elif not response.success and response.error_kind in {"too_long", "bad_format", "not_found", "forbidden", "rate_limited"}:
++                result = BoundDeliveryResult("failed", error=response.error or response.error_kind)
++            else:
++                result = BoundDeliveryResult("unknown", error=response.error or "Platform did not confirm delivery")
++        _persist_delivery_result(home, candidate.delivery_id, result)
++        settled = True
++    finally:
++        if not settled:
++            try:
++                _persist_delivery_result(
++                    home, candidate.delivery_id,
++                    BoundDeliveryResult("unknown", error="Delivery did not complete"),
++                )
++            except Exception:
++                logger.warning(
++                    "Failed to settle pending detached delivery %s to unknown",
++                    candidate.delivery_id, exc_info=True,
++                )
++    if result.status == "delivered":
++        _project(authority, home, candidate, result, clean, media)
++    return result
++
++
++def deliver_bound_candidate(
++    home: Path, candidate: OutboundCandidate, *, still_allowed: Callable[[], bool],
++) -> BoundDeliveryResult:
++    """Deliver from a producer thread so live inbound turns retain the owner event loop."""
++    home = home.resolve()
++    _reconcile_pending_results(home)
++    owner = owner_for_home(home)
++    if owner is None:
++        return BoundDeliveryResult("failed", error="No live Gateway owns the conversation")
++    authority, loop = owner
++    try:
++        running = asyncio.get_running_loop()
++    except RuntimeError:
++        running = None
++    if running is loop:
++        raise RuntimeError("Detached delivery cannot block the Gateway owner loop")
++    try:
++        return asyncio.run_coroutine_threadsafe(_deliver(authority, home, candidate, still_allowed), loop).result(60)
++    except PermissionError:
++        return BoundDeliveryResult("stale", error="The bound conversation or payload changed")
++    except TimeoutError:
++        # Let the owner finish and persist the actual outcome. Never cancel and resend.
++        return BoundDeliveryResult("unknown", error="Gateway did not confirm delivery in time")
+\ No newline at end of file
+diff --git a/gateway/direct_conversation.py b/gateway/direct_conversation.py
+new file mode 100644
+index 000000000..3c159aba5
+--- /dev/null
++++ b/gateway/direct_conversation.py
+@@ -0,0 +1,71 @@
++"""Rediscover the stored direct-message route for a verified platform identity."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from pathlib import Path
++from typing import TYPE_CHECKING
++
++from .session_authorities import served_profile_name
++from .session_cron import owner_for_home
++
++if TYPE_CHECKING:
++    from .session import SessionEntry
++
++
++@dataclass(frozen=True)
++class DirectConversationIdentity:
++    profile: str
++    platform: str
++    actor_ids: frozenset[str]
++    scope_id: str = ""
++    session_key: str = ""
++    session_id: str = ""
++
++    def __post_init__(self) -> None:
++        if not self.profile or not self.platform or not self.actor_ids or "" in self.actor_ids:
++            raise ValueError("Profile, platform and trusted actor are required")
++
++
++@dataclass(frozen=True)
++class DirectConversationRoute:
++    profile: str
++    platform: str
++    sender_id: str
++    sender_id_alt: str
++    chat_id: str
++    scope_id: str
++    thread_id: str
++    session_key: str
++    session_id: str
++
++
++def find_direct_conversation(home: Path, identity: DirectConversationIdentity) -> DirectConversationRoute | None:
++    """Find only the current persisted route for this exact profile and account."""
++    owned = owner_for_home(home)
++    if owned is None:
++        raise RuntimeError("No live Gateway owns this profile")
++    authority, _ = owned
++    if served_profile_name(home) != identity.profile:
++        raise PermissionError("Gateway profile does not match the conversation identity")
++    entries: list[SessionEntry] = authority.runner.session_store.list_sessions()
++    for entry in entries:
++        source = entry.origin
++        if source is None or source.chat_type != "dm" or source.is_bot or source.test_ingress:
++            continue
++        if (
++            (source.profile or "default") != identity.profile
++            or source.platform.value != identity.platform
++            or not {source.user_id or "", source.user_id_alt or ""} & identity.actor_ids
++            or (identity.scope_id and identity.scope_id != (source.scope_id or ""))
++            or (identity.session_key and identity.session_key != entry.session_key)
++            or (identity.session_id and identity.session_id != entry.session_id)
++        ):
++            continue
++        return DirectConversationRoute(
++            profile=identity.profile, platform=identity.platform,
++            sender_id=source.user_id or "", sender_id_alt=source.user_id_alt or "",
++            chat_id=source.chat_id, scope_id=source.scope_id or "", thread_id=source.thread_id or "",
++            session_key=entry.session_key, session_id=entry.session_id,
++        )
++    return None
+\ No newline at end of file
+diff --git a/tests/gateway/test_detached_delivery_resilience.py b/tests/gateway/test_detached_delivery_resilience.py
+new file mode 100644
+index 000000000..49b6424f1
+--- /dev/null
++++ b/tests/gateway/test_detached_delivery_resilience.py
+@@ -0,0 +1,291 @@
++"""Detached outbound delivery must log unexpected transport errors and settle unknown status."""
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager, contextmanager
++from datetime import UTC, datetime
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++import json
++import logging
++import os
++from pathlib import Path
++import subprocess
++import sys
++import threading
++from typing import Any
++
++from gateway.config import GatewayConfig, Platform, PlatformConfig
++from gateway.control_socket import GatewayControlServer
++from gateway.detached_delivery import (
++    OutboundCandidate,
++    capture_bound_conversation,
++    deliver_bound_candidate,
++    detached_delivery_status,
++)
++from gateway.direct_conversation import DirectConversationIdentity, find_direct_conversation
++from gateway.platform_registry import PlatformEntry, platform_registry
++from gateway.platforms.base import BasePlatformAdapter, SendResult
++from gateway.platforms.event import MessageEvent, MessageType
++from gateway.run import GatewayRunner
++from gateway.run_runtime import initialize_gateway_runtime
++from gateway.runtime_ownership import process_ownership
++from gateway.session_authorities import active_authority
++from hermes_constants import get_hermes_home
++from hermes_state_runtime import list_session_admissions
++from tests.waiting import async_wait_until
++
++
++class _LoopbackOpenAIHandler(BaseHTTPRequestHandler):
++    def log_message(self, format: str, *args: object) -> None:
++        pass
++
++    def do_POST(self) -> None:
++        length = int(self.headers.get("Content-Length", "0"))
++        body = json.loads(self.rfile.read(length))
++        choice: dict[str, Any] = {
++            "index": 0,
++            "message": {"role": "assistant", "content": "direct reply"},
++            "finish_reason": "stop",
++        }
++        frame: dict[str, Any] = {
++            "id": "loopback-dm",
++            "model": body.get("model"),
++            "choices": [choice],
++            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
++        }
++        if body.get("stream"):
++            choice["delta"] = choice.pop("message")
++            payload = ("data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n").encode("utf-8")
++            content_type = "text/event-stream"
++        else:
++            payload = json.dumps(frame).encode("utf-8")
++            content_type = "application/json"
++        try:
++            self.send_response(200)
++            self.send_header("Content-Type", content_type)
++            self.send_header("Content-Length", str(len(payload)))
++            self.end_headers()
++            self.wfile.write(payload)
++        except (BrokenPipeError, ConnectionResetError):
++            pass
++
++
++class _StubGatewayAdapter(BasePlatformAdapter):
++    def __init__(self, platform: Platform) -> None:
++        super().__init__(PlatformConfig(enabled=True, token="loopback-token"), platform)
++        self.sent: list[tuple[str, str]] = []
++        self.send_hook: Any = None
++
++    async def connect(self, *, is_reconnect: bool = False) -> bool:
++        return True
++
++    async def disconnect(self) -> None:
++        pass
++
++    async def get_chat_info(self, chat_id: str) -> dict[str, object]:
++        return {"name": chat_id}
++
++    async def send(self, chat_id: str, content: str, reply_to=None, metadata=None):
++        if self.send_hook is not None:
++            self.send_hook(chat_id, content, metadata)
++        self.sent.append((chat_id, content))
++        return SendResult(success=True, message_id=f"out-{len(self.sent)}")
++
++
++class WarningRecorder(logging.Handler):
++    def __init__(self) -> None:
++        super().__init__(logging.WARNING)
++        self.records: list[logging.LogRecord] = []
++
++    def emit(self, record: logging.LogRecord) -> None:
++        self.format(record)
++        self.records.append(record)
++
++
++@contextmanager
++def capture_warnings():
++    recorder = WarningRecorder()
++    root = logging.getLogger()
++    previous_level = root.level
++    if root.level > logging.WARNING or root.level == logging.NOTSET:
++        root.setLevel(logging.WARNING)
++    root.addHandler(recorder)
++    try:
++        yield recorder.records
++    finally:
++        root.removeHandler(recorder)
++        root.setLevel(previous_level)
++
++
++@asynccontextmanager
++async def _running_gateway(work_dir: Path):
++    server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackOpenAIHandler)
++    thread = threading.Thread(target=server.serve_forever, daemon=True)
++    thread.start()
++
++    url = f"http://127.0.0.1:{server.server_port}/v1"
++    home = get_hermes_home()
++    assert home.resolve() == (work_dir / "hermes-home").resolve()
++    home.mkdir(parents=True, exist_ok=True)
++    (home / "config.yaml").write_text(
++        json.dumps(
++            {
++                "gateway": {"multiplex_profiles": False, "group_sessions_per_user": False},
++                "model": {"provider": "custom", "default": "local-wire-model", "base_url": url},
++                "streaming": {"enabled": False},
++                "auxiliary": {"title_generation": {"enabled": False}},
++            }
++        ),
++        encoding="utf-8",
++    )
++    env_keys = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "GATEWAY_ALLOW_ALL_USERS")
++    saved_env = {key: os.environ.get(key) for key in env_keys}
++    os.environ["OPENAI_API_KEY"] = "loopback-only"
++    os.environ["OPENAI_BASE_URL"] = url
++    os.environ["GATEWAY_ALLOW_ALL_USERS"] = "true"
++
++    adapter = _StubGatewayAdapter(Platform.DISCORD)
++    process_ownership.reserve([home], purpose="detached-delivery-test")
++    config = GatewayConfig(
++        sessions_dir=work_dir / "sessions",
++        group_sessions_per_user=False,
++        platforms={Platform.DISCORD: PlatformConfig(enabled=True, token="loopback-token")},
++    )
++    runner = GatewayRunner(config)
++    await initialize_gateway_runtime(runner)
++    control_server = GatewayControlServer()
++    control_server.ticket_store = runner.session_ticket_store  # type: ignore[attr-defined]
++    assert await control_server.start()
++    runner.session_control_server = control_server  # type: ignore[attr-defined]
++
++    scope = platform_registry.current_scope_key()
++    previous_snap = platform_registry.snapshot_registration("discord", scope=scope)
++    platform_registry.register(
++        PlatformEntry(
++            name="discord",
++            label="Discord",
++            adapter_factory=lambda _cfg: adapter,
++            check_fn=lambda: True,
++            source="builtin",
++        ),
++        scope=scope,
++    )
++    current_snap = platform_registry.snapshot_registration("discord", scope=scope)
++
++    assert await runner.start() is True
++    authority = active_authority(runner)
++    assert authority is not None
++    try:
++        yield home, adapter, authority
++    finally:
++        await runner.stop()
++        await control_server.stop()
++        platform_registry.restore_registration("discord", current_snap, previous_snap, scope=scope)
++        process_ownership.release(home)
++        for key, previous in saved_env.items():
++            if previous is None:
++                os.environ.pop(key, None)
++            else:
++                os.environ[key] = previous
++        server.shutdown()
++        server.server_close()
++        thread.join(timeout=5)
++
++
++async def case_unexpected_transport_exception(work_dir: Path) -> None:
++    async with _running_gateway(work_dir) as (home, adapter, authority):
++        source = adapter.build_source(
++            chat_id="dm-owner",
++            chat_type="dm",
++            user_id="dm-owner",
++            user_name="owner",
++            message_id="dm-msg-1",
++        )
++        event = MessageEvent(
++            text="hello",
++            source=source,
++            message_id="dm-msg-1",
++            message_type=MessageType.TEXT,
++            timestamp=datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC),
++        )
++        await adapter.handle_message(event)
++        identity = DirectConversationIdentity("default", "discord", frozenset({"dm-owner"}))
++        await async_wait_until(
++            lambda: (
++                len(adapter.sent) == 1
++                and (found := find_direct_conversation(home, identity)) is not None
++                and found.session_id not in authority.executing
++                and not list_session_admissions(authority.db, session_id=found.session_id)
++            ),
++            timeout=10,
++            what="bound DM turn completes and settles",
++        )
++        route = find_direct_conversation(home, identity)
++        assert route is not None
++        snapshot = capture_bound_conversation(home, route)
++
++        def fail_send(_chat_id, _content, _metadata):
++            raise ValueError("unexpected transport crash")
++
++        adapter.send_hook = fail_send
++        candidate = OutboundCandidate(
++            delivery_id="detached-crash-1",
++            snapshot=snapshot,
++            text="Follow-up note for the owner.",
++        )
++
++        with capture_warnings() as records:
++            result = await asyncio.to_thread(
++                deliver_bound_candidate,
++                home,
++                candidate,
++                still_allowed=lambda: True,
++            )
++
++        assert result.status == "unknown"
++        assert result.error == "ValueError"
++        persisted = detached_delivery_status(home, route, candidate.delivery_id)
++        assert persisted is not None
++        assert persisted.status == "unknown"
++        assert any(
++            record.levelno == logging.WARNING
++            and "Detached transport returned no confirmed result (ValueError)" in record.getMessage()
++            for record in records
++        )
++
++
++_REPO_ROOT = Path(__file__).resolve().parents[2]
++
++
++def run_isolated_case(work_dir: Path) -> None:
++    asyncio.run(case_unexpected_transport_exception(work_dir))
++
++
++def test_unexpected_transport_exception_logs_warning_and_settles_unknown(tmp_path: Path) -> None:
++    home = tmp_path / "hermes-home"
++    home.mkdir(parents=True, exist_ok=True)
++    env = dict(os.environ)
++    env["HERMES_HOME"] = str(home)
++    env["HERMES_TEST_ISOLATION"] = str(home)
++    existing_pp = env.get("PYTHONPATH", "")
++    repo_str = str(_REPO_ROOT)
++    env["PYTHONPATH"] = f"{repo_str}{os.pathsep}{existing_pp}" if existing_pp else repo_str
++    code = (
++        "import sys; "
++        "from pathlib import Path; "
++        "from tests.gateway.test_detached_delivery_resilience import run_isolated_case; "
++        "run_isolated_case(Path(sys.argv[1]))"
++    )
++    proc = subprocess.run(
++        [sys.executable, "-c", code, str(tmp_path)],
++        cwd=repo_str,
++        env=env,
++        capture_output=True,
++        text=True,
++        timeout=60,
++        check=False,
++    )
++    assert proc.returncode == 0, (
++        f"isolated child failed (rc={proc.returncode}):\n"
++        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
++    )

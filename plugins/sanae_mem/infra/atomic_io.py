@@ -7,6 +7,7 @@ import tempfile
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Iterable
 
 
 @contextmanager
@@ -78,3 +79,12 @@ def atomic_json_write(path: Path, data: dict) -> None:
     except UnicodeEncodeError:
         text = json.dumps(data, ensure_ascii=True, indent=2)
     atomic_write_text(path, text)
+
+
+def _append_fsynced_jsonl(path: Path, lines: Iterable[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        for line in lines:
+            handle.write(line + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())

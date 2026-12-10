@@ -113,15 +113,6 @@ def resolve_chat_identity(
 
 
 
-def participant_code(owner_key: str) -> str:
-    """Stable, non-identifying code for the same trusted owner."""
-    value = str(owner_key or "")
-    if not value:
-        return ""
-    digest = hashlib.sha256(("sanae-shared:" + value).encode("utf-8")).hexdigest()
-    return "参与者-" + digest[:6].upper()
-
-
 def is_self_scope(value: Any) -> bool:
     if isinstance(value, dict):
         scope = value

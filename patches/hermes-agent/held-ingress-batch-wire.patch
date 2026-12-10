@@ -1,0 +1,241 @@
+diff --git a/gateway/platforms/event.py b/gateway/platforms/event.py
+index b4538eb9c..5900f20b9 100644
+--- a/gateway/platforms/event.py
++++ b/gateway/platforms/event.py
+@@ -81,6 +81,33 @@ class ProcessingOutcome(Enum):
+     CANCELLED = "cancelled"
+ 
+ 
++@dataclass(frozen=True)
++class BatchMemberAttachment:
++    """Attachment metadata retained for one message inside a batched native ingress turn."""
++    name: str
++    type: str
++
++
++@dataclass(frozen=True)
++class BatchMemberQuote:
++    """Reply-to quote metadata retained for one message inside a batched native ingress turn."""
++    message_id: str | None
++    text: str | None
++    author_id: str | None
++    author_name: str | None
++    is_own_message: bool | None
++
++
++@dataclass(frozen=True)
++class BatchMemberContext:
++    """Per-message provenance retained when held native ingress messages batch into one turn."""
++    author: str
++    timestamp: str
++    text: str
++    quote: BatchMemberQuote | None
++    attachments: tuple[BatchMemberAttachment, ...]
++
++
+ @dataclass
+ class MessageEvent:
+     """Incoming message from a platform — the normalized shape all adapters produce."""
+@@ -165,6 +192,9 @@ class MessageEvent:
+ 
+     # Gateway-prepared text, including the speaker's voice transcript, for this turn only.
+     authored_user_message: str | None = field(default=None, init=False, repr=False, compare=False)
++    batch_member_contexts: tuple[BatchMemberContext, ...] | None = field(
++        default=None, init=False, repr=False, compare=False,
++    )
+     _turn_id: str = field(default="", init=False, repr=False, compare=False)
+     # Set by the native admission drain only after the executed result has settled.
+     completed_delivery_event: Optional["MessageEvent"] = field(default=None, init=False, repr=False, compare=False)
+diff --git a/gateway/run_inbound.py b/gateway/run_inbound.py
+index d59946411..e21e10930 100644
+--- a/gateway/run_inbound.py
++++ b/gateway/run_inbound.py
+@@ -1393,27 +1393,28 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
+ 
+     def _prefix_inbound_sender_context(self, event: MessageEvent, source: SessionSource, message_text: str) -> str:
+         """Attribute the sender in shared multi-user sessions and prepend history-backfill channel context."""
+-        _is_shared_multi_user = is_shared_multi_user_session(
+-            source, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
+-            thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False),
+-            profile=getattr(source, "profile", None),
+-        )
+-        if getattr(source, "group_history_shared", None) is not None:
+-            # A policy-governed group labels every speaker by stable id — member history too, not
+-            # just shared history (QQ member_openid arrives with no display name at all); the name is
+-            # display text, never identity.
+-            if _label := shared_group_sender_label(source):
+-                message_text = f"[{_label}] {message_text}"
+-        elif _is_shared_multi_user and source.user_name:
+-            # Display names are attacker-influenceable: neutralize newlines/control chars or a
+-            # hostile name masquerades as a fake markdown section (mirrors build_session_context_prompt).
+-            _safe_user_name = neutralize_untrusted_inline_text(source.user_name)
+-            # Slack: expose the CURRENT speaker's verifiable `<@U...>` id so "mention me again" has a
+-            # trusted target (display names are ambiguous). user_id comes from the envelope, not user-editable.
+-            # See #17916.
+-            if source.platform == Platform.SLACK and source.user_id:
+-                _safe_user_name = f"{_safe_user_name} | Slack user <@{source.user_id}>"
+-            message_text = f"[{_safe_user_name}] {message_text}"
++        if not event.batch_member_contexts:
++            _is_shared_multi_user = is_shared_multi_user_session(
++                source, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
++                thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False),
++                profile=getattr(source, "profile", None),
++            )
++            if getattr(source, "group_history_shared", None) is not None:
++                # A policy-governed group labels every speaker by stable id — member history too, not
++                # just shared history (QQ member_openid arrives with no display name at all); the name is
++                # display text, never identity.
++                if _label := shared_group_sender_label(source):
++                    message_text = f"[{_label}] {message_text}"
++            elif _is_shared_multi_user and source.user_name:
++                # Display names are attacker-influenceable: neutralize newlines/control chars or a
++                # hostile name masquerades as a fake markdown section (mirrors build_session_context_prompt).
++                _safe_user_name = neutralize_untrusted_inline_text(source.user_name)
++                # Slack: expose the CURRENT speaker's verifiable `<@U...>` id so "mention me again" has a
++                # trusted target (display names are ambiguous). user_id comes from the envelope, not user-editable.
++                # See #17916.
++                if source.platform == Platform.SLACK and source.user_id:
++                    _safe_user_name = f"{_safe_user_name} | Slack user <@{source.user_id}>"
++                message_text = f"[{_safe_user_name}] {message_text}"
+         # After the sender-prefix so the prefix applies only to the trigger message, not the backfill.
+         if getattr(event, "channel_context", None):
+             message_text = f"{event.channel_context}\n\n[New message]\n{message_text}"
+@@ -1611,7 +1612,25 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
+     @staticmethod
+     def _prepend_inbound_reply_context(event: MessageEvent, source: SessionSource, message_text: str) -> str:
+         """Prepend the reply-to pointer, then the Discord triggering-message note (outermost)."""
+-        if getattr(event, "reply_to_text", None) or event.reply_to_message_id:
++        batch_members = event.batch_member_contexts
++        if batch_members is not None:
++            context_lines = []
++            for index, member in enumerate(batch_members, 1):
++                line = f"Message {index} from {member.author} at {member.timestamp}"
++                attachments = [f"{item.name} ({item.type})" if item.name else item.type
++                               for item in member.attachments]
++                if attachments:
++                    line += "; attachments: " + ", ".join(filter(None, attachments))
++                if quote := member.quote:
++                    quoted = quote.text or f"message ID {quote.message_id}"
++                    author = quote.author_name or quote.author_id
++                    if author:
++                        line += f"; replying to {author}: \"{quoted}\""
++                    else:
++                        line += f"; replying to: \"{quoted}\""
++                context_lines.append(f"[{line}]")
++            message_text = "\n".join(context_lines) + "\n\n" + message_text
++        elif getattr(event, "reply_to_text", None) or event.reply_to_message_id:
+             # Always inject the reply-to pointer even when the quoted text is already in history:
+             # it's disambiguation (*which* prior message), not deduplication.
+             # Adapters resolve the original message (or the user's native partial quote).
+@@ -1723,6 +1742,12 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
+         # The legacy group receipt historically normalizes the empty-text display label.
+         authored_base = "" if raw_authored.strip() == self._EMPTY_TEXT_PLACEHOLDER else raw_authored
+         message_text = (event._gateway_pending_stt_text if _pending_stt_prepared else event.text) or ""
++        batch_members = event.batch_member_contexts
++        if batch_members is not None and not _pending_stt_prepared:
++            message_text = "\n\n".join(
++                f"[Message {index}]\n{member.text}"
++                for index, member in enumerate(batch_members, 1) if member.text
++            )
+         # Prefer the caller's resolved session key so this write key matches the consume key at the
+         # run_conversation site; derive it here only for tests and legacy standalone callers.
+         session_key = session_key or self._session_key_for_source(source)
+diff --git a/gateway/session_ingress.py b/gateway/session_ingress.py
+index a59c4f1df..13f0329fd 100644
+--- a/gateway/session_ingress.py
++++ b/gateway/session_ingress.py
+@@ -6,7 +6,9 @@ from contextlib import asynccontextmanager, nullcontext
+ from dataclasses import replace
+ from typing import TYPE_CHECKING
+ 
+-from gateway.platforms.event import MessageEvent, ProcessingOutcome
++from gateway.platforms.event import (
++    BatchMemberAttachment, BatchMemberContext, BatchMemberQuote, MessageEvent, ProcessingOutcome,
++)
+ from gateway.session_envelope import restore_native
+ from gateway.session_producer_lifecycle import close_producer_turn, producer_turn
+ from hermes_state_runtime import RuntimeStoreError
+@@ -265,7 +267,15 @@ async def execute_admission(authority, ref, row):
+     native = row['admission_id'] in authority.native_waiters
+     authority.native_waiters.discard(row['admission_id'])
+     if 'native_text_v1' in row['payload']:
+-        event = restore_native(row['payload'], authority.runner)
++        siblings = row.get('ingress_batch_payloads', ())
++        if siblings:
++            from gateway.session_envelope import check_native_route
++            adapter = authority.runner._adapter_for_source(live.source)
++            target = authority.physical_target(ref)
++            for payload in siblings:
++                await check_native_route(
++                    authority.runner, payload, target, live.source, adapter)
++        event = _restore_ingress_batch(row, authority.runner)
+         queued_seqs = getattr(authority, 'queued_passive_seqs', None)
+         if isinstance(queued_seqs, dict):
+             passive_seq = queued_seqs.pop(row['admission_id'], None)
+@@ -365,6 +375,66 @@ async def execute_admission(authority, ref, row):
+         viewer_turn.reset(viewer_token)
+ 
+ 
++def _restore_ingress_batch(row, runner):
++    """Restore each admitted native payload before composing one model turn."""
++    from gateway.platforms.base import merge_pending_message_event
++
++    payloads = [row['payload'], *row.get('ingress_batch_payloads', ())]
++    events = [restore_native(payload, runner) for payload in payloads]
++    head, *siblings = events
++    if not siblings:
++        return head
++    members: list[BatchMemberContext] = []
++    for member in events:
++        media: list[BatchMemberAttachment] = []
++        names = list(member.media_filenames or ())
++        for index in range(len(member.media_urls)):
++            name = names[index] if index < len(names) else ''
++            media.append(BatchMemberAttachment(
++                name=name,
++                type=member.media_types[index] if index < len(member.media_types) else '',
++            ))
++        quote: BatchMemberQuote | None = None
++        if member.reply_to_message_id or member.reply_to_text:
++            quote = BatchMemberQuote(
++                message_id=member.reply_to_message_id,
++                text=member.reply_to_text,
++                author_id=member.reply_to_author_id,
++                author_name=member.reply_to_author_name,
++                is_own_message=member.reply_to_is_own_message,
++            )
++        members.append(BatchMemberContext(
++            author=member.source.user_name or member.source.user_id or 'unknown sender',
++            timestamp=member.timestamp.isoformat(),
++            text=member.text or '',
++            quote=quote,
++            attachments=tuple(media),
++        ))
++    pending = {'batch': head}
++    for member in siblings:
++        previous_text = head.text
++        previous_authored = head.authored_text
++        merge_pending_message_event(pending, 'batch', member, merge_text=True)
++        # The burst helper intentionally replaces unlike non-media events. Durable admission
++        # batches have already passed merge policy, so preserve every member's authored body here.
++        if pending['batch'] is not head:
++            pending['batch'] = head
++            head.absorb_reply_expected(member)
++        head.text = '\n\n'.join(part for part in (previous_text, member.text) if part)
++        if previous_authored is not None or member.authored_text is not None:
++            authored = [previous_authored if previous_authored is not None else previous_text,
++                        member.authored_text if member.authored_text is not None else member.text]
++            head.authored_text = '\n\n'.join(part for part in authored if part)
++    head.batch_member_contexts = tuple(members)
++    # The reply and delivery ledger belong to the most recent accepted message.
++    tail = events[-1]
++    head.message_id = tail.message_id
++    head.ledger_message_id = tail.message_id
++    head.reply_anchor_override = tail.reply_anchor_override
++    head.timestamp = tail.timestamp
++    return head
++
++
+ def _launch_body_if_launch_owner(authority):
+     """A standalone owner's turn binds nothing, but the launch profile's is marked at entry: a second
+     profile switching this gateway to multiplexing mid-turn must not fail its later credential reads

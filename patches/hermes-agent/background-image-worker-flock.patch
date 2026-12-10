@@ -1,0 +1,248 @@
+diff --git a/tests/tools/test_background_image_lifecycle.py b/tests/tools/test_background_image_lifecycle.py
+index e1c5efe7f..15d414f98 100644
+--- a/tests/tools/test_background_image_lifecycle.py
++++ b/tests/tools/test_background_image_lifecycle.py
+@@ -463,3 +463,106 @@ def test_background_image_reconcile_under_lock_preserves_ready_outcome_and_artif
+         f"isolated child failed (rc={proc.returncode}):\n"
+         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+     )
++
++
++def test_resume_background_images_does_not_interrupt_live_worker_process(
++    tmp_path: Path,
++) -> None:
++    import os
++    import subprocess
++    import sys
++    import pytest
++    from tools.background_image import get_background_image, resume_background_images
++
++    try:
++        import fcntl  # noqa: F401
++    except ImportError:
++        pytest.skip("POSIX flock required for cross-process worker liveness test")
++
++    home = tmp_path / "hermes-home"
++    home.mkdir(parents=True, exist_ok=True)
++    home.joinpath("config.yaml").write_text(
++        "image_gen:\n  provider: test-bg-live-child\n", encoding="utf-8",
++    )
++    env = dict(os.environ)
++    env["HERMES_HOME"] = str(home)
++    env["HERMES_TEST_ISOLATION"] = str(home)
++    existing_pp = env.get("PYTHONPATH", "")
++    repo_str = str(_REPO_ROOT)
++    env["PYTHONPATH"] = f"{repo_str}{os.pathsep}{existing_pp}" if existing_pp else repo_str
++
++    child_code = """
++import json, sys, time
++from pathlib import Path
++from threading import Event
++from agent import image_gen_registry
++from agent.image_gen_provider import ImageGenProvider
++from gateway.direct_conversation import DirectConversationRoute
++from tools.background_image import BackgroundImageGrant, ImageWork, submit_background_image
++
++home = Path(sys.argv[1]).resolve()
++started = Event()
++
++class _HoldProvider(ImageGenProvider):
++    @property
++    def name(self):
++        return "test-bg-live-child"
++    def is_available(self):
++        return True
++    def generate(self, prompt, aspect_ratio="landscape", *, image_url=None, reference_image_urls=None, **kwargs):
++        started.set()
++        time.sleep(30)
++        return {"success": False, "error": "timeout"}
++
++provider = _HoldProvider()
++image_gen_registry.register_provider(provider, scope=str(home))
++route = DirectConversationRoute(
++    "default", "qqbot", "fixture-owner", "", "fixture-chat", "", "",
++    "agent:main:qqbot:dm:fixture-chat", "fixture-session",
++)
++grant = BackgroundImageGrant(route=route, owner="fixture-owner", kind="requested")
++payload = json.loads(submit_background_image(
++    grant,
++    ImageWork(prompt="live child draw", aspect_ratio="landscape", upscale=None, image_url=None, reference_image_urls=(), controls={}),
++    call_id="call-live-child",
++    turn_id="turn-live-child",
++))
++assert started.wait(timeout=10), "child provider did not start"
++print(payload["task_id"], flush=True)
++time.sleep(30)
++"""
++    proc = subprocess.Popen(
++        [sys.executable, "-c", child_code, str(home)],
++        cwd=repo_str,
++        env=env,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        text=True,
++    )
++    try:
++        assert proc.stdout is not None
++        task_id = proc.stdout.readline().strip()
++        assert task_id, f"child exited early: {proc.stderr.read() if proc.stderr else ''}"
++
++        # While the worker process is alive and drawing, another process calling
++        # resume_background_images (e.g. cron tick) must NOT mark it interrupted.
++        resume_background_images(home)
++        live_task = get_background_image(home, task_id)
++        assert live_task is not None
++        assert live_task.status == "running"
++        assert live_task.error == ""
++
++        # Once the worker process actually dies, the OS releases the flock and
++        # resume_background_images marks the orphaned task as interrupted.
++        proc.terminate()
++        proc.wait(timeout=10)
++
++        resume_background_images(home)
++        dead_task = get_background_image(home, task_id)
++        assert dead_task is not None
++        assert dead_task.status == "unknown"
++        assert dead_task.error == "generation_interrupted"
++    finally:
++        if proc.poll() is None:
++            proc.kill()
++            proc.wait(timeout=5)
+diff --git a/tools/background_image.py b/tools/background_image.py
+index f5f4599af..0a342bc40 100644
+--- a/tools/background_image.py
++++ b/tools/background_image.py
+@@ -8,6 +8,7 @@ from contextvars import copy_context
+ from dataclasses import dataclass
+ import json
+ import logging
++import os
+ from pathlib import Path
+ import shutil
+ import sqlite3
+@@ -16,6 +17,11 @@ import time
+ from typing import Any, Callable, Literal
+ from uuid import uuid4
+ 
++try:
++    import fcntl as _fcntl
++except ImportError:  # pragma: no cover - Windows fallback
++    _fcntl = None
++
+ from gateway.direct_conversation import DirectConversationRoute
+ from gateway.platforms.base import validate_media_delivery_path
+ from hermes_constants import get_hermes_home
+@@ -29,6 +35,7 @@ _PROCESS = uuid4().hex
+ _lock = RLock()
+ _scheduled: set[tuple[Path, str]] = set()
+ _pending_terminal: dict[tuple[Path, str], tuple[str, str, str, float]] = {}
++_worker_locks: dict[Path, int] = {}
+ _SCHEMA = """
+ CREATE TABLE IF NOT EXISTS background_images (
+     id TEXT PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, route TEXT NOT NULL,
+@@ -86,6 +93,64 @@ def image_artifact_root(home: Path) -> Path:
+     return home / "cache" / "images" / "background-images"
+ 
+ 
++def _worker_lock_path(home: Path, worker: str) -> Path | None:
++    if not worker or not worker.isalnum():
++        return None
++    return image_artifact_root(home.resolve()) / ".workers" / f"{worker}.lock"
++
++
++def _ensure_worker_lock(home: Path) -> None:
++    """Hold an exclusive OS-level flock for this process while running image jobs."""
++    if _fcntl is None:
++        return
++    resolved = home.resolve()
++    with _lock:
++        if resolved in _worker_locks:
++            return
++        lock_path = _worker_lock_path(resolved, _PROCESS)
++        if lock_path is None:
++            return
++        lock_path.parent.mkdir(parents=True, exist_ok=True)
++        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
++        try:
++            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
++            _worker_locks[resolved] = fd
++        except OSError:
++            os.close(fd)
++            logger.warning("Failed to acquire background image worker lock %s", lock_path, exc_info=True)
++
++
++def _is_worker_alive(home: Path, worker: str) -> bool:
++    """Return True when another process still holds the flock for ``worker``."""
++    if _fcntl is None:
++        return False
++    lock_path = _worker_lock_path(home, worker)
++    if lock_path is None or not lock_path.exists():
++        return False
++    try:
++        fd = os.open(str(lock_path), os.O_RDWR)
++    except OSError:
++        return False
++    try:
++        try:
++            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
++        except BlockingIOError:
++            return True
++        except OSError:
++            return False
++        try:
++            _fcntl.flock(fd, _fcntl.LOCK_UN)
++        except OSError:
++            pass
++    finally:
++        os.close(fd)
++    try:
++        lock_path.unlink(missing_ok=True)
++    except OSError:
++        pass
++    return False
++
++
+ def _task(row: sqlite3.Row) -> BackgroundImageTask:
+     return BackgroundImageTask(
+         row["id"], row["owner"], DirectConversationRoute(**json.loads(row["route"])),
+@@ -267,11 +332,26 @@ def resume_background_images(home: Path) -> None:
+         return
+     _reconcile_same_process(home)
+     with closing(_connection(home)) as db, db:
+-        db.execute(
+-            "UPDATE background_images SET status='unknown',updated=?,error='generation_interrupted' "
+-            "WHERE status='running' AND worker<>?",
+-            (time.time(), _PROCESS),
+-        )
++        foreign_rows = db.execute(
++            "SELECT id, worker FROM background_images WHERE status='running' AND worker<>?",
++            (_PROCESS,),
++        ).fetchall()
++        alive_cache: dict[str, bool] = {}
++        dead_ids: list[str] = []
++        for row in foreign_rows:
++            other_worker = str(row["worker"] or "")
++            if other_worker not in alive_cache:
++                alive_cache[other_worker] = _is_worker_alive(home, other_worker)
++            if not alive_cache[other_worker]:
++                dead_ids.append(str(row["id"]))
++        if dead_ids:
++            now = time.time()
++            for task_id in dead_ids:
++                db.execute(
++                    "UPDATE background_images SET status='unknown',updated=?,error='generation_interrupted' "
++                    "WHERE id=? AND status='running' AND worker<>?",
++                    (now, task_id, _PROCESS),
++                )
+         ids = [row[0] for row in db.execute("SELECT id FROM background_images WHERE status='queued'")]
+     for task_id in ids:
+         _start_worker(home, task_id)
+@@ -365,6 +445,7 @@ def _produce(home: Path, task_id: str) -> None:
+     home = home.resolve()
+     pending_outcome: tuple[str, str, str, float] | None = None
+     try:
++        _ensure_worker_lock(home)
+         with closing(_connection(home)) as db, db:
+             row = db.execute(
+                 "UPDATE background_images SET status='running',updated=?,worker=? "

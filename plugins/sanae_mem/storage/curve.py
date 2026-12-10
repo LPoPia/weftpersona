@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import sqlite3
 from datetime import datetime, timedelta
-from typing import Iterator, Optional
+from typing import Optional
 
 CURVE_BASE_DAYS = 6.0
 CURVE_GROWTH_EXPONENT = 0.7
@@ -36,30 +35,6 @@ def bounded_half_life(value: float, tier: Optional[str], *, floor: bool = True) 
     return current
 
 
-def _iter_over_cap_rows(conn: sqlite3.Connection) -> Iterator[tuple[int, float]]:
-    for event_id, tier, half_life in conn.execute(
-        "SELECT id, tier, half_life_days FROM events WHERE half_life_days > ?",
-        (HALF_LIFE_MAX_SHORT_DAYS,),
-    ):
-        ceiling = half_life_ceiling(tier)
-        if float(half_life) > ceiling:
-            yield int(event_id), ceiling
-
-
-def has_over_cap_half_life(conn: sqlite3.Connection) -> bool:
-    """Return whether ``events`` contains any row exceeding its tier half-life ceiling."""
-    return next(_iter_over_cap_rows(conn), None) is not None
-
-
-def clamp_stored_half_life_ceilings(conn: sqlite3.Connection) -> int:
-    """Clamp stored ``half_life_days`` ceilings (``floor=False``) in a single pass per row."""
-    updates = [(ceiling, event_id) for event_id, ceiling in _iter_over_cap_rows(conn)]
-    if not updates:
-        return 0
-    conn.executemany("UPDATE events SET half_life_days = ? WHERE id = ?", updates)
-    return len(updates)
-
-
 def initial_half_life(base_days: float, importance: float, affect: int = 0) -> float:
     """S0 = d_base * (1 + 2.5*importance) * (1 + 0.5*affect_norm)。"""
     affect_norm = min(1.0, max(0.0, float(affect or 0) / 3.0))
@@ -79,10 +54,3 @@ def strengthened_half_life(half_life_days: float, recall_count: int) -> float:
 
 def terminal_ttl(now: datetime, half_life_days: float) -> datetime:
     return now + timedelta(days=CURVE_TTL_SPAN * max(0.0, float(half_life_days or 0.0)))
-
-
-def is_curve_natural(ttl_expire: Optional[str], curve_ttl: Optional[str],
-                     expired_at: Optional[str]) -> bool:
-    """行级判定，与 `CURVE_TTL_NATURAL_SQL` 同义。"""
-    ttl = str(ttl_expire or "")
-    return bool(ttl) and ttl == str(curve_ttl or "") and not expired_at

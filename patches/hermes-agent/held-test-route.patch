@@ -1,0 +1,269 @@
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index b9e135bdd..4131f1674 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -4215,12 +4215,21 @@ class BasePlatformAdapter(ABC):
+         record_delivery(tts_result)
+         return bool(caption and getattr(tts_result, "success", False))
+ 
++    @staticmethod
++    def _is_explicit_test_reply(event: MessageEvent) -> bool:
++        from hermes_test_isolation import strip_test_prefix
++
++        return (getattr(event.source, "test_ingress", False) is True
++                or strip_test_prefix(event.text)[0])
++
+     async def _record_delivery_obligation(
+         self, event: MessageEvent, session_key: str, text_content: str,
+         delivery_adapter: "BasePlatformAdapter", is_ephemeral_response: bool) -> Optional[str]:
+         """Ledger the final response BEFORE the send so a crash before platform ACK redelivers on
+         next boot; best-effort, skips slash-command and ephemeral replies. Returns the obligation id
+         or None."""
++        if self._is_explicit_test_reply(event):
++            return None
+         if is_ephemeral_response or str(event.text or "").lstrip().startswith(
+             ("/", self.typed_command_prefix or "!")):
+             return None
+@@ -4672,6 +4681,12 @@ class BasePlatformAdapter(ABC):
+         is the source of the message this body answers (``final_delivery_source``) and its own real
+         inbound event, never this send's output id and never another turn of the same chain.
+         """
++        if self._is_explicit_test_reply(event):
++            return
++        # Command acknowledgements have no completed model turn. Rewritten
++        # commands such as /retry still publish a receipt for the turn they ran.
++        if event.get_command() and not getattr(event.delivery_event, "_turn_id", ""):
++            return
+         try:
+             from hermes_host_contracts import DeliveryReceipt, emit_delivery_receipt
+             from hermes_test_isolation import is_test_session
+@@ -5123,7 +5138,7 @@ class BasePlatformAdapter(ABC):
+             from gateway.profile_routing import ProfileRouteRejected
+             try:
+                 profile = self.gateway_runner._profile_name_for_source(
+-                    SessionSource(**fields), adapter_profile=owner_profile) or owner_profile
++                    SessionSource(**fields, test_ingress=False), adapter_profile=owner_profile) or owner_profile
+             except ProfileRouteRejected as exc:
+                 profile_route_rejected, rejected_profile = True, exc.profile
+             except Exception:
+@@ -5131,7 +5146,7 @@ class BasePlatformAdapter(ABC):
+                                self.platform, chat_id, exc_info=True)
+         source = SessionSource(**fields, profile=profile, role_authorized=role_authorized,
+                                auto_thread_created=auto_thread_created,
+-                               auto_thread_initial_name=auto_thread_initial_name)
++                               auto_thread_initial_name=auto_thread_initial_name, test_ingress=False)
+         # Transport-only, kept out of to_dict(): the receiving adapter is authoritative this turn
+         # even if profile_routes picks another runtime; the reject flag is consumed before auth.
+         source._transport_adapter_ref = weakref.ref(self)
+diff --git a/gateway/run_inbound.py b/gateway/run_inbound.py
+index e21e10930..b2a6afefc 100644
+--- a/gateway/run_inbound.py
++++ b/gateway/run_inbound.py
+@@ -1270,6 +1270,14 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
+         if _paused_notice is not None:
+             return _paused_notice
+ 
++        from gateway.session_ingress import executing_admission
++        if not is_internal and not executing_admission.get() and isinstance(event.text, str):
++            from hermes_test_isolation import strip_test_prefix
++            if strip_test_prefix(event.text)[0]:
++                from gateway.session_authorities import active_authority
++                if (authority := active_authority(self)) is not None:
++                    source = await authority.route_held_test_ingress(event)
++
+         _quick_key = self._session_key_for_source(source)
+         _reply = None if is_internal else await self._hm_pending_reply_intercepts(event, source, _quick_key)
+         if _reply is not None:
+diff --git a/gateway/session.py b/gateway/session.py
+index e996e914c..ebbc32314 100644
+--- a/gateway/session.py
++++ b/gateway/session.py
+@@ -120,6 +120,7 @@ class SessionSource:
+     # ``synthetic_reply_thread``: the thread id is where the REPLY lands, not an inbound thread.
+     group_history_shared: Optional[bool] = None
+     synthetic_reply_thread: bool = False
++    test_ingress: bool = False
+ 
+     def __post_init__(self) -> None:
+         # Mirror scope_id/guild_id onto each other (scope_id wins) so readers of EITHER agree.
+@@ -151,7 +152,7 @@ class SessionSource:
+     _OPTIONAL_TAIL = ("auto_thread_initial_name", "prospective_thread_id")
+ 
+     def to_dict(self) -> dict[str, Any]:
+-        d = {"platform": self.platform.value}
++        d: dict[str, Any] = {"platform": self.platform.value}
+         d.update((name, getattr(self, name)) for name in self._ALWAYS_FIELDS)
+ 
+         def _optional(names) -> None:
+@@ -169,6 +170,8 @@ class SessionSource:
+             # Physical status, not a wire claim: a restarted origin must keep knowing that this
+             # thread is where the reply lands, so its managed key stays the parent group's.
+             d["synthetic_reply_thread"] = True
++        if self.test_ingress:
++            d["test_ingress"] = True
+         _optional(self._OPTIONAL_TAIL)
+         return d
+ 
+@@ -184,7 +187,8 @@ class SessionSource:
+             chat_type=data.get("chat_type", "dm"),
+             scope_id=data.get("scope_id", data.get("guild_id")),
+             auto_thread_created=bool(data.get("auto_thread_created", False)),
+-            synthetic_reply_thread=bool(data.get("synthetic_reply_thread", False)), **plain,
++            synthetic_reply_thread=bool(data.get("synthetic_reply_thread", False)),
++            test_ingress=data.get("test_ingress") is True, **plain,
+         )
+ 
+     # Platform-stated facts about THIS event, bound by the durable native admission and the relay
+@@ -964,6 +968,8 @@ def build_session_key(
+         # in the slot every key parser reads first. Two scopes with one channel id stay distinct,
+         # and the protected mode suffix still ends the key.
+         parts.append(f"~scope:{source.scope_id}")
++    if getattr(source, "test_ingress", False) is True:
++        parts.append(f"~test:{_canonical_participant(source) or source.message_id or '~sender'}")
+     if managed is not None:
+         parts.append("~shared" if managed else "~member")
+     return ":".join(str(part) for part in parts)
+@@ -1320,6 +1326,8 @@ class SessionStore(
+         """Create a candidate outside the lock and publish it only if the key is still vacant;
+         returns ``create_session`` kwargs when the candidate won."""
+         session_id = _new_session_id(now)
++        if getattr(source, "test_ingress", False) is True:
++            session_id = f"test_{session_id}"
+         candidate = SessionEntry(
+             session_key=session_key, session_id=session_id, created_at=now, updated_at=now,
+             origin=source, display_name=source.chat_name, platform=source.platform,
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index e79bc9fbb..96887c5bb 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -552,6 +552,33 @@ class SessionAuthority:
+         turn read before it (``_stop_epoch``), never commit."""
+         self._route_epochs[route] = self.route_epoch(route) + 1
+ 
++    async def route_held_test_ingress(self, event):
++        """Choose a separate native test route when its normal route is deferred."""
++        from copy import copy
++        import time
++        from gateway.session_cron import profile_has_live_inbound_work
++        from gateway.session_ingress_hold import InboundHoldRequest, decide_inbound_hold
++        from hermes_constants import get_hermes_home
++        from hermes_state_runtime import active_ingress_hold
++
++        source = event.source
++        route = self.runner.session_store._generate_session_key(source)
++        entry = await asyncio.to_thread(self.runner.session_store.lookup_by_session_key, route)
++        sid = self.logical_owner(entry.session_id) if entry is not None else ''
++        now = time.time()
++        if not sid or not await asyncio.to_thread(active_ingress_hold, self.db, session_id=sid, now=now):
++            decision = decide_inbound_hold(InboundHoldRequest(
++                session_id=sid, route_source=source, arrived_at=now, message_id=str(event.message_id or ''),
++                held_messages=(), responding=sid in self.executing,
++                live_personal_async_work=profile_has_live_inbound_work(get_hermes_home()),
++                test_preview=True))
++            if decision.held_until is None or decision.held_until <= now:
++                return source
++        test_source = copy(source)
++        test_source.test_ingress = True
++        event.source = test_source
++        return test_source
++
+     async def _admit_native(self, event, fence=None):
+         import json
+         from gateway.session_envelope import prepare_native, restore_native_source
+@@ -577,7 +604,7 @@ class SessionAuthority:
+         identity = json.dumps([source.profile, source.platform.value, source.chat_id,
+                                source.thread_id, source.user_id], separators=(',', ':'))
+         from gateway.session_ingress_hold import get_inbound_hold_policy
+-        hold_policy_enabled = get_inbound_hold_policy() is not None
++        hold_policy_enabled = not _is_test_inbound and get_inbound_hold_policy() is not None
+         request_id = str(payload['native_text_v1']['event']['message_id'] or uuid.uuid4().hex)
+         if revision := payload['native_text_v1']['event'].get('edit_revision'):
+             request_id += ':edit:' + revision  # an edit is its own input, not a changed replay of the send
+diff --git a/gateway/session_cron.py b/gateway/session_cron.py
+index 9d6d970e8..bb1cad22f 100644
+--- a/gateway/session_cron.py
++++ b/gateway/session_cron.py
+@@ -45,11 +45,13 @@ def owner_for_home(home):
+ def _has_live_inbound_work_on_owner(authority) -> bool:
+     """Owner-loop-only check for in-flight profile messaging sessions/delegations."""
+     from gateway.config import Platform
++    from hermes_test_isolation import is_test_session
+     from tools.async_delegation import has_live_for_session
+ 
+     for session_id, live in tuple(authority.sessions.items()):
+         source = live.source
+-        if source is None or source.platform == Platform.LOCAL:
++        if (source is None or source.platform == Platform.LOCAL
++                or getattr(source, 'test_ingress', False) or is_test_session(session_id)):
+             continue
+         task = live.task
+         if (task is not None and not task.done()) or bool(live.settling):
+diff --git a/gateway/session_envelope.py b/gateway/session_envelope.py
+index 5aaaf5a88..5a55013e0 100644
+--- a/gateway/session_envelope.py
++++ b/gateway/session_envelope.py
+@@ -124,6 +124,10 @@ def _event_clause(runner, event, provenance, fresh_roles):
+         return 'source'
+     if not isinstance(event.text, str):
+         return 'text'
++    if getattr(source, 'test_ingress', False) is True:
++        from hermes_test_isolation import strip_test_prefix
++        if not strip_test_prefix(event.text)[0]:
++            return 'test_ingress_without_prefix'
+     if not isinstance(event.message_type, MessageType):
+         return 'message_type'
+     # The ingress router's own classifier: ``/tmp/x is broken`` is text, not a command.
+diff --git a/gateway/session_recovery.py b/gateway/session_recovery.py
+index 909a54b2d..445a16a8d 100644
+--- a/gateway/session_recovery.py
++++ b/gateway/session_recovery.py
+@@ -115,7 +115,7 @@ class SessionRecoveryMixin:
+         unscoped Slack session may be claimed by only one workspace (old key cannot tell teams).
+         The group-context ruling is left out: the old shared history was keyed without it, so
+         adopting it must not resolve a per-member or shared scope from today's config."""
+-        if source.platform != Platform.SLACK or not source.scope_id:
++        if source.platform != Platform.SLACK or not source.scope_id or getattr(source, "test_ingress", False):
+             return None
+         # A managed group/thread scene has its own key namespace: adopting a pre-workspace key
+         # would merge two different group scopes into one transcript.
+@@ -187,7 +187,7 @@ class SessionRecoveryMixin:
+         session (or, with no workspace on the inbound, any scoped session). A scoped source performs
+         one explicit exact lookup of the old unscoped key for the legacy fallback; a workspace-less
+         one may only match its own exact unscoped key."""
+-        allow_peer_fallback = source.platform != Platform.SLACK
++        allow_peer_fallback = source.platform != Platform.SLACK and not getattr(source, "test_ingress", False)
+         return self._peer_row(
+             self._db_for_key(session_key), source=source.platform.value, session_key=session_key,
+             user_id=source.user_id,
+diff --git a/hermes_host_contracts.py b/hermes_host_contracts.py
+index 4cde89702..dcba7d992 100644
+--- a/hermes_host_contracts.py
++++ b/hermes_host_contracts.py
+@@ -1840,6 +1840,7 @@ class InboundHoldRequest:
+     held_messages: tuple[HeldSignal, ...]
+     responding: bool
+     live_personal_async_work: bool
++    test_preview: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/hermes_state_gateway.py b/hermes_state_gateway.py
+index 3359e1965..9524632c0 100644
+--- a/hermes_state_gateway.py
++++ b/hermes_state_gateway.py
+@@ -75,6 +75,7 @@ _PEER_BY_KEY_SQL = f"""{_PEER_SELECT_HEAD}                WHERE s.session_key =
+                 LIMIT 1
+                 """
+ _PEER_BY_TUPLE_SQL = f"""{_PEER_SELECT_HEAD}                WHERE s.source = ?
++                  AND instr(COALESCE(s.session_key, ''), ':~test:') = 0
+                   AND COALESCE(s.user_id, '') = COALESCE(?, '')
+                   AND COALESCE(s.chat_id, '') = COALESCE(?, '')
+                   AND COALESCE(s.chat_type, '') = COALESCE(?, '')
+@@ -88,6 +89,7 @@ _PEER_BY_TUPLE_SQL = f"""{_PEER_SELECT_HEAD}                WHERE s.source = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM sessions b
+                       WHERE b.source = s.source
++                        AND instr(COALESCE(b.session_key, ''), ':~test:') = 0
+                         AND COALESCE(b.user_id, '') = COALESCE(s.user_id, '')
+                         AND COALESCE(b.chat_id, '') = COALESCE(s.chat_id, '')
+                         AND COALESCE(b.chat_type, '') = COALESCE(s.chat_type, '')

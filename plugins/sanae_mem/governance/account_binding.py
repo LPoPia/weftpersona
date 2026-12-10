@@ -5,13 +5,14 @@ A binding is a *declared* account inside the platform fact the adapter actually 
 message prose: an account only joins a person when an operator wrote it into
 ``maintainer_account_bindings`` (or into the same trusted config list).
 
-Confirmed bindings are persisted (schema v4) so the same declaration can be replayed and the
+Confirmed bindings are persisted so the same declaration can be replayed and the
 association survives without re-reading the config on every turn.
 """
 from __future__ import annotations
 
 import datetime
 import hashlib
+import logging
 import os
 import sqlite3
 from collections.abc import Iterable, Mapping
@@ -20,10 +21,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
-from .identity_config import read_memory_identity
 from ..infra.chat_scope import ChatScope, current_chat_scope
 from ..infra.contracts import ViveMindError, freeze_mapping
 from ..infra import host_bridge
+from ..storage.database import supported_schema_version
 
 # The first batch of platforms with a clear account namespace. Unknown platforms are ignored
 # rather than guessed: a new platform needs its own stable scope fact before it can bind.
@@ -33,22 +34,40 @@ SCOPED_PLATFORMS = frozenset({"slack", "qq", "qqbot"})
 DEFAULT_PROFILE = "default"
 
 BindingKey = Tuple[str, str, str, str]  # profile, platform, account_id, scope_id
+logger = logging.getLogger(__name__)
 
 
 class AccountBindingConflict(ViveMindError, RuntimeError):
     """An account is already confirmed for another owner; nothing in this batch is applied."""
 
 
-class Binding(NamedTuple):
-    profile: str
+@dataclass(frozen=True)
+class MemoryIdentity:
     platform: str
-    account_id: str
+    user_id: str
+    user_id_alt: str
     scope_id: str
-    person_owner_key: str
 
-    @property
-    def key(self) -> BindingKey:
-        return (self.profile, self.platform, self.account_id, self.scope_id)
+
+def read_memory_identity(
+    config: Mapping[str, object] | None, environ: Mapping[str, str],
+) -> MemoryIdentity:
+    raw = (config or {}).get("memory_identity")
+    if not isinstance(raw, dict):
+        return MemoryIdentity("", "", "", "")
+    platform = str(raw.get("platform") or "").strip()
+    user_id = str(raw.get("user_id") or "").strip()
+    user_id_alt = str(raw.get("user_id_alt") or "").strip()
+    env_name = str(raw.get("user_id_env") or "").strip()
+    if env_name:
+        user_id = str(environ.get(env_name, "") or "").strip()
+    scope_id = str(raw.get("scope_id") or raw.get("app_id") or "").strip()
+    return MemoryIdentity(platform, user_id, user_id_alt, scope_id)
+
+
+def daily_memory_identity(config: Mapping[str, object] | None) -> tuple[str, str, str]:
+    identity = read_memory_identity(config, os.environ)
+    return identity.platform, identity.user_id, identity.user_id_alt
 
 
 def normalize_profile(value: Any) -> str:
@@ -141,26 +160,38 @@ def database_path(config: Any = None) -> Path:
     return host_bridge.get_hermes_home() / "sanae-mem" / "sanae.db"
 
 
+def _warn_binding_read_failure(reason: str) -> None:
+    logger.warning("Cannot verify maintainer account bindings: %s; maintainer access and tools withheld", reason)
+
+
 def stored_bindings(
     connection: Optional[sqlite3.Connection], *, profile: Optional[str] = None,
 ) -> Optional[Dict[BindingKey, str]]:
     """Confirmed rows and their anchors; ``None`` means the read failed, not "no bindings".
 
-    A file older than v4 simply has no table: nothing was ever confirmed there. Any other read
-    error stays distinguishable so no caller can mistake it for an empty mapping and grant.
+    An uninitialized database has no application tables. A populated schema without the
+    binding table cannot establish ownership.
     """
     if connection is None:
         return {}
     try:
+        version = supported_schema_version(connection)
+        if version == 0:
+            return {}
         if connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintainer_account_bindings'"
         ).fetchone() is None:
-            return {}
+            _warn_binding_read_failure("maintainer_account_bindings table missing")
+            return None
         rows = connection.execute(
             "SELECT profile, platform, account_id, scope_id, person_owner_key "
             "FROM maintainer_account_bindings"
         ).fetchall()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        _warn_binding_read_failure(f"query failed ({vars(exc).get('sqlite_errorname', type(exc).__name__)})")
+        return None
+    except RuntimeError as exc:
+        _warn_binding_read_failure(f"unsupported schema ({exc})")
         return None
     found = {(str(row[0]), str(row[1]), str(row[2]), str(row[3])): str(row[4])
              for row in rows}
@@ -200,18 +231,18 @@ def read_mapping(
         confirmed = stored_bindings(connection, profile=profile)
         return None if confirmed is None else BindingMap(confirmed, declared)
     path = database_path(config)
-    if not path.is_file():
-        return BindingMap({}, declared)
     try:
-        own: Optional[sqlite3.Connection] = sqlite3.connect(
+        path.stat()
+        own = sqlite3.connect(
             path.resolve().as_uri() + "?mode=ro", uri=True)
-    except (OSError, sqlite3.Error):
+    except FileNotFoundError:
+        return BindingMap({}, declared)
+    except (OSError, sqlite3.Error) as exc:
+        reason = exc.errno if isinstance(exc, OSError) else vars(exc).get("sqlite_errorname", type(exc).__name__)
+        _warn_binding_read_failure(f"open failed ({reason})")
         return None
-    try:
-        with closing(own):
-            confirmed = stored_bindings(own, profile=profile)
-    except sqlite3.Error:
-        return None
+    with closing(own):
+        confirmed = stored_bindings(own, profile=profile)
     return None if confirmed is None else BindingMap(confirmed, declared)
 
 
