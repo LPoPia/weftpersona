@@ -1,9 +1,10 @@
 """First-person evidence for USER.md; legacy snapshots stay readable."""
+
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..infra.chat_scope import ChatScope
@@ -12,9 +13,11 @@ from ..infra.host_bridge import current_chat_fields
 from ..infra.source_descriptors import is_non_conversation_source
 from ..infra.textutil import is_compaction_summary_text
 from .source_context import (
-    ChatIdentity, current_source_record, is_maintainer_source, parse_source,
+    ChatIdentity,
+    current_source_record,
+    parse_source,
 )
-
+from .turn_authority import authored_write
 
 _NORMALIZATION_RULES: Tuple[Tuple[str, str], ...] = (
     ("的意思就是", "="),
@@ -38,6 +41,7 @@ def normalize_user_text(text: str) -> str:
 
 _UNTRUSTED_ORIGINS = frozenset({"background_review"})
 
+
 @dataclass(frozen=True)
 class EvidenceMessage:
     """可信会话里的一条消息；``index`` 是它在实时会话消息表里的位置（用于判顺序）。"""
@@ -45,6 +49,15 @@ class EvidenceMessage:
     index: int
     role: str
     text: str
+    authored_text: str = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        authored = (
+            normalize_user_text(strip_inbound_quote_headers(self.text))
+            if self.role == "user"
+            else ""
+        )
+        object.__setattr__(self, "authored_text", authored)
 
 
 @dataclass(frozen=True)
@@ -52,9 +65,7 @@ class UserEvidence:
     """宿主构造的可信用户证据。``available=False`` ⇒ 无法证明任何用户亲口内容。
 
     除 ``available`` 之外还携带**原 build 时的上下文判据**（``origin``/``unattended``/``platform``）
-    与**受过滤前的真实源输入**（``source_messages``），好让重放侧能**重跑**
-    ``build_user_evidence`` 的拒绝判据（cron 会话前缀／后台 origin／unattended／不可信 platform／
-    合成/工具消息），而不是采信这里存档的 ``available`` 布尔标签。
+    与受过滤前的真实源输入（``source_messages``），随入库事件一起留存作出处审计。
     """
 
     available: bool
@@ -67,7 +78,9 @@ class UserEvidence:
     origin: str = ""
     unattended: bool = False
     platform: str = ""
-    source_messages: Tuple[Mapping[str, Any], ...] = field(default=(), repr=False, compare=False)
+    source_messages: Tuple[Mapping[str, Any], ...] = field(
+        default=(), repr=False, compare=False
+    )
     source_context: Optional[Mapping[str, str]] = None
 
     def __post_init__(self) -> None:
@@ -77,10 +90,14 @@ class UserEvidence:
             tuple(freeze_value(msg) for msg in (self.source_messages or ())),
         )
         if self.source_context is not None:
-            object.__setattr__(self, "source_context", freeze_mapping(self.source_context))
+            object.__setattr__(
+                self, "source_context", freeze_mapping(self.source_context)
+            )
 
     @classmethod
-    def unavailable(cls, reason: str, *, session: str = "", user: str = "", turn: str = "") -> "UserEvidence":
+    def unavailable(
+        cls, reason: str, *, session: str = "", user: str = "", turn: str = ""
+    ) -> "UserEvidence":
         return cls(False, session, user, turn, 0, (), reason)
 
     @property
@@ -89,25 +106,40 @@ class UserEvidence:
 
 
 def capture_private_turn(
-    text: str, *, current_message: dict[str, object] | None, session_id: str,
-    platform: str, scope: ChatScope, identity: ChatIdentity, author_id: str,
+    text: str,
+    *,
+    current_message: dict[str, object] | None,
+    session_id: str,
+    platform: str,
+    scope: ChatScope,
+    identity: ChatIdentity,
+    author_id: str,
 ) -> Optional[UserEvidence]:
     """Bind original turn text to the actual private gateway message and resolved identity."""
     envelope = current_chat_fields()
-    if (not identity.private_owner_key or not identity.maintainer or scope.platform != platform
-            or not session_id or scope.session_id != session_id
-            or not scope.session_key or envelope is None
-            or envelope.session_key != scope.session_key
-            or envelope.is_delegated_child
-            or envelope.write_origin != "foreground"):
+    if (
+        not identity.private_owner_key
+        or not identity.maintainer
+        or scope.platform != platform
+        or not session_id
+        or scope.session_id != session_id
+        or not scope.session_key
+        or envelope is None
+        or envelope.session_key != scope.session_key
+        or not authored_write(envelope)
+    ):
         return None
     if author_id and author_id not in (scope.actor, scope.actor_alt):
         return None
     if not isinstance(text, str) or not text.strip():
         return None
-    if (not isinstance(current_message, dict) or current_message.get("role") != "user"
-            or current_message.get("display_kind") or current_message.get("tool_call_id")
-            or current_message.get("content") != text):
+    if (
+        not isinstance(current_message, dict)
+        or current_message.get("role") != "user"
+        or current_message.get("display_kind")
+        or current_message.get("tool_call_id")
+        or current_message.get("content") != text
+    ):
         return None
     # Hermes stamps the persisted turn with the actual inbound id, even for a queued
     # follow-up whose route still carries the opening message's id.
@@ -118,25 +150,15 @@ def capture_private_turn(
     source["ref"] = message_id
     source["message_id"] = message_id
     evidence = build_user_evidence(
-        [{"role": "user", "content": text}], session=session_id,
-        user=scope.actor_alt or scope.actor, platform=platform, origin="foreground",
-        turn=message_id, source_context=source,
+        [{"role": "user", "content": text}],
+        session=session_id,
+        user=scope.actor_alt or scope.actor,
+        platform=platform,
+        origin="foreground",
+        turn=message_id,
+        source_context=source,
     )
     return evidence if evidence.available else None
-
-
-def _resolve_summary_predicate():
-    """Recognize the host's durable summary markers without importing its compressor internals."""
-    def is_summary(message: Any) -> bool:
-        if not isinstance(message, dict):
-            return False
-        if (message.get("_compressed_summary")
-                or message.get("display_kind") in {"hidden", "failed_turn", "summary"}):
-            return True
-        text = _message_text(message.get("content"))
-        return is_compaction_summary_text(text)
-
-    return is_summary
 
 
 def _message_text(content: Any) -> str:
@@ -144,11 +166,28 @@ def _message_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, (list, tuple)):
-        parts = [p if isinstance(p, str) else p.get("text", "")
-                 for p in content
-                 if isinstance(p, str) or (isinstance(p, Mapping) and p.get("type") in ("text", "input_text"))]
+        parts = [
+            p if isinstance(p, str) else p.get("text", "")
+            for p in content
+            if isinstance(p, str)
+            or (isinstance(p, Mapping) and p.get("type") in ("text", "input_text"))
+        ]
         return "\n".join(part for part in parts if isinstance(part, str))
     return ""
+
+
+def _maintainer_quote_source(
+    record: Mapping[str, str] | None, user: str, platform: str
+) -> bool:
+    return bool(
+        record
+        and record["kind"] == "maintainer"
+        and record["certainty"] != "derived_processed"
+        and record["material_kind"] != "processed"
+        and record["author_id"] == user
+        and record["visibility"] != "public"
+        and record["platform"] in ("", platform)
+    )
 
 
 def build_user_evidence(
@@ -160,7 +199,6 @@ def build_user_evidence(
     origin: str = "foreground",
     unattended: bool = False,
     turn: str = "",
-    is_synthetic=None,
     source_context: Optional[Mapping[str, str]] = None,
 ) -> UserEvidence:
     """From the live conversation messages, build host-trusted evidence.
@@ -172,29 +210,42 @@ def build_user_evidence(
     evidence of a cron turn, while the instance ``platform`` may be empty or lag behind (雷区43).
     """
     total = len(messages) if isinstance(messages, list) else 0
-    # 原 build 时的上下文判据，随证据一起保留（重放据此重跑判据，不信存档 available 布尔）。
+    # 原始上下文判据随证据一起保留。
     if source_context is not None:
-        raw_kind = str(source_context.get("material_kind") or "") if isinstance(source_context, Mapping) else ""
+        raw_kind = (
+            str(source_context.get("material_kind") or "")
+            if isinstance(source_context, Mapping)
+            else ""
+        )
         if raw_kind == "processed":
-            return UserEvidence.unavailable("processed material is never verbatim user speech", session=session, user=user, turn=turn)
+            return UserEvidence.unavailable(
+                "processed material is never verbatim user speech",
+                session=session,
+                user=user,
+                turn=turn,
+            )
         source_context = parse_source(source_context)
         if (
             not source_context
             or source_context.get("certainty") == "derived_processed"
             or str(source_context.get("kind") or "").startswith("external_")
-            or not is_maintainer_source(source_context)
+            or source_context.get("kind") != "maintainer"
         ):
-            return UserEvidence.unavailable("source is not the maintainer", session=session, user=user, turn=turn)
-    _ctx_flags = {"origin": str(origin or ""), "unattended": bool(unattended),
-                  "platform": str(platform or ""), "source_context": source_context}
+            return UserEvidence.unavailable(
+                "source is not the maintainer", session=session, user=user, turn=turn
+            )
+    _ctx_flags = {
+        "origin": str(origin or ""),
+        "unattended": bool(unattended),
+        "platform": str(platform or ""),
+        "source_context": source_context,
+    }
 
     def _refuse(reason: str) -> UserEvidence:
         return UserEvidence(False, session, user, turn, total, (), reason, **_ctx_flags)
 
     if source_context is not None and (
-        source_context["kind"] != "maintainer" or not user
-        or source_context["author_id"] != user or source_context["visibility"] == "public"
-        or (source_context["platform"] and source_context["platform"] != platform)
+        not user or not _maintainer_quote_source(source_context, user, platform)
     ):
         return _refuse("source actor has no maintainer confirmation authority")
 
@@ -211,12 +262,6 @@ def build_user_evidence(
     if not isinstance(messages, list) or not messages:
         return _refuse("no conversation messages available")
 
-    if is_synthetic is None:
-        try:
-            is_synthetic = _resolve_summary_predicate()
-        except Exception as e:  # cannot prove a row is not a summary ⇒ do not trust any of them
-            return _refuse(f"summary guard unavailable: {type(e).__name__}: {e}")
-
     kept: List[EvidenceMessage] = []
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
@@ -227,38 +272,52 @@ def build_user_evidence(
         if msg.get("tool_call_id"):
             continue
         if role == "user":
-            if msg.get("_material_kind") == "processed" or msg.get("material_kind") == "processed":
+            if (
+                msg.get("_material_kind") == "processed"
+                or msg.get("material_kind") == "processed"
+            ):
                 continue
             meta = msg.get("display_metadata")
-            row_source = msg.get("_source_context", meta.get("source_context") if isinstance(meta, dict) else None)
-            if row_source is not None:
-                if isinstance(row_source, dict) and str(row_source.get("material_kind") or "") == "processed":
-                    continue
-                row_source = parse_source(row_source)
-                if (not row_source or row_source.get("certainty") == "derived_processed"
-                        or str(row_source.get("kind") or "").startswith("external_")
-                        or not is_maintainer_source(row_source) or row_source["author_id"] != user
-                        or row_source["visibility"] == "public"
-                        or (row_source["platform"] and row_source["platform"] != platform)):
-                    continue
+            row_source = msg.get(
+                "_source_context",
+                meta.get("source_context") if isinstance(meta, dict) else None,
+            )
+            if row_source is not None and not _maintainer_quote_source(
+                parse_source(row_source), user, platform
+            ):
+                continue
             author = msg.get("turn_author")
-            if isinstance(author, dict) and (author.get("is_bot") or (
-                author.get("id") and user and str(author["id"]) != user
-            )):
+            if isinstance(author, dict) and (
+                author.get("is_bot")
+                or (author.get("id") and user and str(author["id"]) != user)
+            ):
                 continue
         text = _message_text(msg.get("content"))
         if not text.strip():
             continue
         try:
-            if is_synthetic(msg):
+            if (
+                msg.get("_compressed_summary")
+                or msg.get("display_kind") in {"hidden", "failed_turn", "summary"}
+                or is_compaction_summary_text(text)
+            ):
                 continue
         except Exception:
             continue
         kept.append(EvidenceMessage(idx, role, text))
     if not any(m.role == "user" for m in kept):
         return _refuse("no user-authored message in the trusted window")
-    return UserEvidence(True, session, user, turn, total, tuple(kept), "", **_ctx_flags,
-                        source_messages=tuple(messages) if isinstance(messages, list) else ())
+    return UserEvidence(
+        True,
+        session,
+        user,
+        turn,
+        total,
+        tuple(kept),
+        "",
+        **_ctx_flags,
+        source_messages=tuple(messages) if isinstance(messages, list) else (),
+    )
 
 
 SOURCE_SNAPSHOT_VERSION = 2
@@ -275,17 +334,8 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
-def snapshot_source_evidence(evidence: Optional["UserEvidence"]) -> Dict[str, Any]:
-    """把宿主可信来源序列化成**可重跑**的规范化快照（仅后台字段，不进自然正文）。
-
-    ``available`` 只作诊断；重放侧以 `restore_source_evidence` 重跑 `build_user_evidence` 为准。
-    ``evidence=None`` ⇒ 返回空的拒绝快照（重放据此拒给 grounded 资格）。
-    """
-    if evidence is None:
-        return {"version": SOURCE_SNAPSHOT_VERSION, "available": False,
-                "session": "", "user": "", "turn": "", "total_messages": 0,
-                "origin": "", "unattended": False, "platform": "",
-                "reason": "no host-built source context", "source_messages": []}
+def snapshot_source_evidence(evidence: UserEvidence) -> Dict[str, Any]:
+    """Persist the host-supplied evidence and its original provenance for audit."""
     return {
         "version": SOURCE_SNAPSHOT_VERSION,
         "available": evidence.available,
@@ -302,34 +352,8 @@ def snapshot_source_evidence(evidence: Optional["UserEvidence"]) -> Dict[str, An
     }
 
 
-def restore_source_evidence(snapshot: Dict[str, Any]) -> Optional["UserEvidence"]:
-    """从持久快照**重跑** `build_user_evidence`；拒绝 ⇒ 返回 None。
-
-    不采信存档的 ``available`` 布尔：手工 `UserEvidence(True...)`（无原始源输入）／cron 会话前缀／
-    后台 origin／unattended／不可信 platform／合成或工具消息，都在重跑 `build_user_evidence` 时被拒。
-    """
-    if not isinstance(snapshot, dict):
-        return None
-    raw = snapshot.get("source_messages")
-    if not isinstance(raw, list):
-        return None
-    evidence = build_user_evidence(
-        raw,
-        session=str(snapshot.get("session") or ""),
-        user=str(snapshot.get("user") or ""),
-        platform=str(snapshot.get("platform") or ""),
-        origin=str(snapshot.get("origin") or ""),
-        unattended=bool(snapshot.get("unattended") or False),
-        turn=str(snapshot.get("turn") or ""),
-        source_context=snapshot.get("source_context"),
-    )
-    if not evidence.available:
-        return None
-    return evidence
-
-
 USER_EXTRACTED = "USER_EXTRACTED"
-USER_UNPROVEN = "USER_UNPROVEN"      # A2：有原文，但周边框架不在有限正向许可内
+USER_UNPROVEN = "USER_UNPROVEN"  # A2：有原文，但周边框架不在有限正向许可内
 MODEL_INFERENCE = "MODEL_INFERENCE"
 
 
@@ -353,14 +377,48 @@ _CLAUSE_DELIMITERS = "。！!；;，,\n\r."
 # 周边框架只允许第一人称、语气填充和肯定包装。时间、频率、否定、
 # 疑问和引用的标记不能省略，否则抽取的片段可能改变原话。
 _POSITIVE_FRAME_TOKENS: Tuple[str, ...] = (
-    "我们", "咱们", "本人", "我",
-    "其实", "对了", "另外", "还有", "嗯", "哦", "啊", "呃", "那个",
-    "而是", "才是", "是对的", "才对", "正确", "没错", "对的", "是",
-    "帮我记住", "你要记住", "你记着", "记一下", "记住", "记下", "记得", "备注一下", "备注",
-    "is correct", "are correct", "was correct", "correct", "is", "are", "was", "were",
+    "我们",
+    "咱们",
+    "本人",
+    "我",
+    "其实",
+    "对了",
+    "另外",
+    "还有",
+    "嗯",
+    "哦",
+    "啊",
+    "呃",
+    "那个",
+    "而是",
+    "才是",
+    "是对的",
+    "才对",
+    "正确",
+    "没错",
+    "对的",
+    "是",
+    "帮我记住",
+    "你要记住",
+    "你记着",
+    "记一下",
+    "记住",
+    "记下",
+    "记得",
+    "备注一下",
+    "备注",
+    "is correct",
+    "are correct",
+    "was correct",
+    "correct",
+    "is",
+    "are",
+    "was",
+    "were",
 )
 _POSITIVE_FRAME_TOKENS_ORDERED: Tuple[str, ...] = tuple(
-    sorted(_POSITIVE_FRAME_TOKENS, key=len, reverse=True))
+    sorted(_POSITIVE_FRAME_TOKENS, key=len, reverse=True)
+)
 
 # 框架里允许剥掉的**非语义**标点/空白（只在判框架时剥掉，不改正文；`=` 也在这里剥）。
 # 刻意**不含**：引号类与块引用 `>`（**引用不是肯定**）、问号（**疑问不是肯定**）——
@@ -413,14 +471,16 @@ def _permitted_frame(message: str, body: str) -> Optional[Tuple[bool, str]]:
     for start, stop in _clause_spans(message):
         if stop <= pos or start >= end:
             continue
-        covered = message[max(pos, start):min(end, stop)]
+        covered = message[max(pos, start) : min(end, stop)]
         residual = message[start:stop].replace(covered, "", 1)
         if not _frame_is_permitted(residual):
             return (False, residual.strip())
     return (True, "")
 
 
-_DISCORD_TRIGGER_NOTE_RE = re.compile(r"^\[Triggering message id: [^\n\]]+\](?:\n\n|\s*)")
+_DISCORD_TRIGGER_NOTE_RE = re.compile(
+    r"^\[Triggering message id: [^\n\]]+\](?:\n\n|\s*)"
+)
 _REPLY_ID_BLOCK_RE = re.compile(
     r"^\[Replying to(?: your previous message)?: message ID [^\]\n]+\](?:\n\n|\n|$)"
 )
@@ -439,24 +499,24 @@ def strip_inbound_quote_headers(text: str) -> str:
         previous = current
         m_trigger = _DISCORD_TRIGGER_NOTE_RE.match(current)
         if m_trigger:
-            current = current[m_trigger.end():].lstrip("\r\n")
+            current = current[m_trigger.end() :].lstrip("\r\n")
             continue
 
         m_reply_id = _REPLY_ID_BLOCK_RE.match(current)
         if m_reply_id:
-            current = current[m_reply_id.end():].lstrip("\r\n")
+            current = current[m_reply_id.end() :].lstrip("\r\n")
             continue
 
         m_reply_quote = _REPLY_QUOTED_OPEN_RE.match(current)
         if m_reply_quote:
-            rest = current[m_reply_quote.end():]
+            rest = current[m_reply_quote.end() :]
             close_double = rest.rfind('"]\n\n')
             if close_double != -1:
-                current = rest[close_double + 4:].lstrip("\r\n")
+                current = rest[close_double + 4 :].lstrip("\r\n")
                 continue
             close_single = rest.rfind('"]\n')
             if close_single != -1:
-                current = rest[close_single + 3:].lstrip("\r\n")
+                current = rest[close_single + 3 :].lstrip("\r\n")
                 continue
             if rest.endswith('"]'):
                 return ""
@@ -466,9 +526,9 @@ def strip_inbound_quote_headers(text: str) -> str:
         m_qq_len = _QQ_QUOTED_LEN_RE.match(current)
         if m_qq_len:
             end = m_qq_len.end() + int(m_qq_len.group(1))
-            if end >= len(current) or current[end:end + 2] != "\n\n":
+            if end >= len(current) or current[end : end + 2] != "\n\n":
                 return ""
-            current = current[end + 2:].lstrip("\r\n")
+            current = current[end + 2 :].lstrip("\r\n")
             continue
 
         if current.startswith("[Quoted message]:"):
@@ -492,25 +552,36 @@ def qualify_user_text(content: str, evidence: Optional[UserEvidence]) -> SourceV
         return SourceVerdict(False, MODEL_INFERENCE, "empty content")
     if evidence is None or not evidence.available:
         reason = evidence.reason if evidence is not None else "no source context"
-        return SourceVerdict(False, MODEL_INFERENCE, f"no trusted user source ({reason})")
+        return SourceVerdict(
+            False, MODEL_INFERENCE, f"no trusted user source ({reason})"
+        )
     # 从最新一条用户消息往前找第一条**提到**该正文的：它说了算。
     for msg in reversed(evidence.user_messages):
-        authored_text = strip_inbound_quote_headers(msg.text)
-        source = normalize_user_text(authored_text)
-        if not source:
+        if not msg.authored_text:
             continue
-        found = _permitted_frame(source, body)
+        found = _permitted_frame(msg.authored_text, body)
         if found is None:
             continue
         permitted, frame = found
         if permitted:
-            return SourceVerdict(True, USER_EXTRACTED,
-                                 f"a complete, affirmatively-framed statement in user message #{msg.index}",
-                                 extracted=True, affirmed=True)
+            return SourceVerdict(
+                True,
+                USER_EXTRACTED,
+                f"a complete, affirmatively-framed statement in user message #{msg.index}",
+                extracted=True,
+                affirmed=True,
+            )
         return SourceVerdict(
-            False, USER_UNPROVEN,
+            False,
+            USER_UNPROVEN,
             f"the text occurs in user message #{msg.index} but its surrounding frame "
             f"({frame!r}) is not in the host's positive-permission list, so the host cannot prove "
-            f"the user stated it as a fact", extracted=True, affirmed=False)
-    return SourceVerdict(False, MODEL_INFERENCE,
-                         "the whole entry is not a legal extraction of a user-authored message")
+            f"the user stated it as a fact",
+            extracted=True,
+            affirmed=False,
+        )
+    return SourceVerdict(
+        False,
+        MODEL_INFERENCE,
+        "the whole entry is not a legal extraction of a user-authored message",
+    )

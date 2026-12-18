@@ -1,11 +1,15 @@
-from datetime import datetime as datetime, timedelta as timedelta
+import sys
+from datetime import datetime as datetime
+from datetime import timedelta as timedelta
 from importlib import import_module
 from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
-import sys
 from types import ModuleType
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
+
+if TYPE_CHECKING:
+    from .runtime.provider import SanaeMemProvider as SanaeMemProvider
 
 
 class _PublicPackageFinder(MetaPathFinder):
@@ -23,34 +27,69 @@ class _PublicPackageFinder(MetaPathFinder):
         return PathFinder.find_spec(fullname, [str(self.parent)], target)
 
 
-def import_public_package(plugin_dir: Path) -> None:
+def _public_package(plugin_dir: Path) -> ModuleType | None:
     # The host loads under its own namespace and keeps the plugin parent off
     # sys.path. Let Python perform one ordinary import under the public name.
     finder = _PublicPackageFinder(plugin_dir.parent)
-    sys.meta_path.append(finder)
+    sys.meta_path.insert(0, finder)
     try:
-        import_module("sanae_mem")
+        public = import_module("sanae_mem")
     finally:
         sys.meta_path.remove(finder)
 
+    public_path = getattr(public, "__file__", None)
+    return (
+        public
+        if public_path and Path(public_path).resolve().parent == plugin_dir
+        else None
+    )
 
-if __name__ != "sanae_mem":
-    import_public_package(Path(__file__).resolve().parent)
 
-from .bilibili_history import BILIBILI_SOURCE
-from .infra.source_descriptors import install_builtin_sources
+_public = (
+    _public_package(Path(__file__).resolve().parent)
+    if __name__ != "sanae_mem"
+    else None
+)
+if _public is not None:
+    if not TYPE_CHECKING:
+        SanaeMemProvider = _public.SanaeMemProvider
+    SourceIntakeBadge = _public.SourceIntakeBadge
+    integrations = _public.integrations
+    known_inbound_images = _public.known_inbound_images
+    register = _public.register
+    register_source_intake = _public.register_source_intake
+    register_source_plugin = _public.register_source_plugin
+    submit_source_material = _public.submit_source_material
+    _owner_key = _public._owner_key
+else:
+    from . import integrations as integrations
+    from .infra.host_bridge import PluginRegistration
+    from .infra.textutil import _owner_key as _owner_key
+    from .integrations import (
+        SourceIntakeBadge,
+        register_source_intake,
+        register_source_plugin,
+    )
+    from .runtime.hooks import register_runtime_hooks
+    from .runtime.provider import SanaeMemProvider as _Provider
+    from .runtime.provider import known_inbound_images
+    from .source_intake import submit_source_material
 
-install_builtin_sources(BILIBILI_SOURCE)
+    if not TYPE_CHECKING:
+        SanaeMemProvider = _Provider
 
-from .governance.source_intake import _bind_source_intake_worker, submit_source_material
-from .plugin_entry import SanaeMemProvider, known_inbound_images, register
-from . import integrations as integrations
-from .integrations import SourceIntakeBadge, register_source_intake
-from .infra.textutil import _owner_key as _owner_key
+    def register(ctx: PluginRegistration[_Provider]) -> None:
+        provider = _Provider()
+        ctx.register_memory_provider(provider)
+        register_runtime_hooks(ctx, provider)
 
-_bind_source_intake_worker(SanaeMemProvider)
 
 __all__ = [
-    "SanaeMemProvider", "SourceIntakeBadge", "known_inbound_images",
-    "register", "register_source_intake", "submit_source_material",
+    "SanaeMemProvider",
+    "SourceIntakeBadge",
+    "known_inbound_images",
+    "register",
+    "register_source_intake",
+    "register_source_plugin",
+    "submit_source_material",
 ]

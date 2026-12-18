@@ -42,7 +42,7 @@
 > </｜｜DSML｜｜parameter>
 > </｜｜DSML｜｜invoke>
 > ```
-> 正是这一下“记仇”，直接催生了我们的 [`llm_guard.py`](../plugins/sanae_mem/governance/llm_guard.py) 写入口旁路拦截器——把这类一时争执的气话自动拦截下来，转入两三天后自然淡去的短期心里话，绝不让她刻进永久记忆库里记一辈子。
+> 正是这一下“记仇”，直接催生了我们的 [`resident.py`](../plugins/sanae_mem/governance/resident.py) 写入口旁路拦截器——把这类一时争执的气话自动拦截下来，转入两三天后自然淡去的短期心里话，绝不让她刻进永久记忆库里记一辈子。
 
 ---
 

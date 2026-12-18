@@ -1,4 +1,5 @@
 """Numeric settlement of the six backdrop axes on the frozen hundredth grid."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -17,7 +18,14 @@ TENSION_TAGS: dict[Tension, str] = {
     "tired": "困倦疲惫、没劲折腾",
 }
 
-MOOD = ((-100, "难过沉重"), (-75, "不快"), (-45, "微闷"), (-15, "平静"), (15, "微暖"), (50, "喜悦"))
+MOOD = (
+    (-100, "难过沉重"),
+    (-75, "不快"),
+    (-45, "微闷"),
+    (-15, "平静"),
+    (15, "微暖"),
+    (50, "喜悦"),
+)
 DELTA = ((-200, "骤降"), (-59, "渐降"), (-19, "平稳"), (15, "渐升"), (45, "骤升"))
 DOM = ((0, "处被动没底气"), (28, "略落下风"), (45, "平实对等"), (58, "占主动有底气"))
 DEFENSE = ((0, "毫无防备"), (20, "微起防备"), (55, "高防备"))
@@ -55,7 +63,9 @@ class MoodAxes:
             "tension": "relaxed" if self.head.tension == "tired" else self.head.tension,
         }
         if self.private is not None:
-            values.update(dom=self.private.dom / 100, defense=self.private.defense / 100)
+            values.update(
+                dom=self.private.dom / 100, defense=self.private.defense / 100
+            )
         return values
 
     def tags(self, *, include_change: bool = True) -> dict[str, str]:
@@ -74,7 +84,8 @@ class MoodAxes:
     @property
     def spark_open(self) -> bool:
         return (
-            self.private is not None and self.private.defense < 20
+            self.private is not None
+            and self.private.defense < 20
             and self.head.mood >= -75
             and self.head.tension not in {"mid_tense", "high_tense", "tired"}
         )
@@ -82,7 +93,12 @@ class MoodAxes:
     @property
     def private_recall_open(self) -> bool:
         """Allow literal cues and shallow memories when the current mood and relationship permit them."""
-        return self.spark_open and self.private is not None and not self.private.conflict and not self.head.conflict
+        return (
+            self.spark_open
+            and self.private is not None
+            and not self.private.conflict
+            and not self.head.conflict
+        )
 
 
 def label(value: int, bands: tuple[tuple[int, str], ...]) -> str:
@@ -90,7 +106,11 @@ def label(value: int, bands: tuple[tuple[int, str], ...]) -> str:
 
 
 def _project(
-    current: int, requested: object, bands: tuple[tuple[int, str], ...], up: int, down: int,
+    current: int,
+    requested: object,
+    bands: tuple[tuple[int, str], ...],
+    up: int,
+    down: int,
 ) -> int:
     for index, (lower, name) in enumerate(bands):
         if requested == name:
@@ -100,7 +120,9 @@ def _project(
     raise ValueError("unknown_mood_band")
 
 
-def settle_axes(previous: MoodAxes, fields: Mapping[str, object], now: float) -> MoodAxes:
+def settle_axes(
+    previous: MoodAxes, fields: Mapping[str, object], now: float
+) -> MoodAxes:
     head, private = previous.head, previous.private
     mood = _project(head.mood, fields.get("mood"), MOOD, 45, 60)
     focus = _project(head.focus_out, fields.get("focus_out"), FOCUS, 20, 20)
@@ -121,7 +143,11 @@ def settle_axes(previous: MoodAxes, fields: Mapping[str, object], now: float) ->
         pending = (private.conflict and defense >= 20) or (mood < -45 and defense >= 55)
         private = PrivateMood(dom, defense, now, pending)
         conflict = pending and mood < -45
-    return MoodAxes(GlobalMood(mood, focus, cast(Tension, tension), now, conflict), private, mood - head.mood)
+    return MoodAxes(
+        GlobalMood(mood, focus, cast(Tension, tension), now, conflict),
+        private,
+        mood - head.mood,
+    )
 
 
 def _gap(at: float, now: float) -> tuple[bool, bool]:
@@ -133,18 +159,37 @@ def live_axes(head: GlobalMood, private: PrivateMood | None, now: float) -> Mood
     slept, gap = _gap(head.at, now)
     if gap:
         mood = round(head.mood / 2) if slept and head.mood < -45 else head.mood
-        head = GlobalMood(mood=mood, at=now, conflict=True) if head.conflict else GlobalMood()
+        head = (
+            GlobalMood(mood=mood, at=now, conflict=True)
+            if head.conflict
+            else GlobalMood()
+        )
     if private is not None:
         slept, gap = _gap(private.at, now)
         if gap:
-            defense = round(private.defense / 2) if slept and private.defense >= 55 else private.defense
-            private = PrivateMood(defense=defense, at=now, conflict=True) if private.conflict else PrivateMood()
+            defense = (
+                round(private.defense / 2)
+                if slept and private.defense >= 55
+                else private.defense
+            )
+            private = (
+                PrivateMood(defense=defense, at=now, conflict=True)
+                if private.conflict
+                else PrivateMood()
+            )
     return MoodAxes(head, private)
 
 
 def beijing_time(now: float) -> str:
     local = shanghai_datetime(now)
-    hours = ((0, "凌晨"), (5, "清晨"), (8, "上午"), (11, "中午"),
-             (13, "下午"), (18, "晚上"), (23, "深夜"))
+    hours = (
+        (0, "凌晨"),
+        (5, "清晨"),
+        (8, "上午"),
+        (11, "中午"),
+        (13, "下午"),
+        (18, "晚上"),
+        (23, "深夜"),
+    )
     period = next(name for start, name in reversed(hours) if start <= local.hour)
     return f"{local.isoformat(timespec='seconds')}（北京时间，{period}）"

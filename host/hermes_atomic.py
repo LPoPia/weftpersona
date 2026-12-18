@@ -14,6 +14,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+
 def _preserve_file_mode(path: Path) -> int | None:
     """Permission bits of *path* if it exists, else ``None``."""
     try:
@@ -31,7 +32,9 @@ def _preserve_file_owner(path: Path) -> tuple[int, int] | None:
     return (st.st_uid, st.st_gid) if st else None
 
 
-def _restore_file_metadata(path: Path, owner: tuple[int, int] | None, mode: int | None) -> None:
+def _restore_file_metadata(
+    path: Path, owner: tuple[int, int] | None, mode: int | None
+) -> None:
     """Best-effort re-apply of uid/gid and permission bits after an atomic replace.
 
     Docker/NAS installs often run some commands as root on a volume owned by the runtime user;
@@ -66,10 +69,6 @@ def default_new_file_mode() -> int | None:
     return 0o666 & ~current
 
 
-
-
-
-
 _IS_WINDOWS = os.name == "nt"
 # Windows rename failures possibly caused by another handle on the target. CPython opens files
 # without FILE_SHARE_DELETE, so ``os.replace`` onto an open file is denied with 5 ERROR_ACCESS_DENIED
@@ -91,7 +90,10 @@ _CROSS_DEVICE_ERRNOS = (errno.EXDEV, errno.EBUSY)
 
 def _is_contended_windows_replace_error(exc: OSError) -> bool:
     """Candidate-only: winerror 5 also covers a genuine ACL denial."""
-    return _IS_WINDOWS and getattr(exc, "winerror", None) in _WINDOWS_CONTENDED_REPLACE_ERRORS
+    return (
+        _IS_WINDOWS
+        and getattr(exc, "winerror", None) in _WINDOWS_CONTENDED_REPLACE_ERRORS
+    )
 
 
 def _rewrite_in_place(tmp_str: str, real_path: str) -> None:
@@ -148,21 +150,35 @@ def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
         if contended:
             # Lazy: keeps this module free of a package-level dependency on ``agent``.
             from agent.retry_utils import jittered_backoff
+
             for attempt in range(1, _REPLACE_RETRY_ATTEMPTS + 1):
-                time.sleep(jittered_backoff(attempt, base_delay=_REPLACE_RETRY_BASE_DELAY_S, max_delay=_REPLACE_RETRY_MAX_DELAY_S))
+                time.sleep(
+                    jittered_backoff(
+                        attempt,
+                        base_delay=_REPLACE_RETRY_BASE_DELAY_S,
+                        max_delay=_REPLACE_RETRY_MAX_DELAY_S,
+                    )
+                )
                 try:
                     os.replace(tmp_str, real_path)
                     return real_path
                 except OSError as retry_exc:
                     exc = retry_exc
                     if retry_exc.errno in _CROSS_DEVICE_ERRNOS:
-                        contended = False  # not contention after all — stop burning the budget
+                        contended = (
+                            False  # not contention after all — stop burning the budget
+                        )
                         break
                     if not _is_contended_windows_replace_error(retry_exc):
                         raise
-        logger.debug("atomic_replace: %s -> %s failed with %s; falling back to %s", tmp_str, real_path,
-                     getattr(exc, "winerror", None) or errno.errorcode.get(exc.errno or 0, exc.errno),
-                     "in-place rewrite" if contended else "copy")
+        logger.debug(
+            "atomic_replace: %s -> %s failed with %s; falling back to %s",
+            tmp_str,
+            real_path,
+            getattr(exc, "winerror", None)
+            or errno.errorcode.get(exc.errno or 0, exc.errno),
+            "in-place rewrite" if contended else "copy",
+        )
         # The rewrite re-raises its own error, so an ACL denial is reported as such, not as contention.
         (_rewrite_in_place if contended else _copy_fallback)(tmp_str, real_path)
     return real_path
@@ -213,8 +229,17 @@ def fsync_directory(path: str | Path) -> None:
         os.close(fd)
 
 
-def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mode: int | None = None,
-                  preserve_owner: bool = True, binary: bool = False, fsync_dir: bool = False) -> None:
+def _atomic_write(
+    path: Path,
+    write,
+    *,
+    prefix: str,
+    encoding: str = "utf-8",
+    mode: int | None = None,
+    preserve_owner: bool = True,
+    binary: bool = False,
+    fsync_dir: bool = False,
+) -> None:
     """Temp file + fsync + :func:`atomic_replace`, then re-apply owner/mode.
 
     *write(f)* emits the payload into the open handle (text, or bytes when *binary*). The temp file
@@ -240,13 +265,17 @@ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mo
     original_owner = _preserve_file_owner(path) if preserve_owner else None
     fd, tmp_path = mkstemp_beside(path, prefix=prefix, suffix=".tmp")
     try:
-        with os.fdopen(fd, "wb" if binary else "w", encoding=None if binary else encoding) as f:
+        with os.fdopen(
+            fd, "wb" if binary else "w", encoding=None if binary else encoding
+        ) as f:
             if mode is not None and hasattr(os, "fchmod"):
                 os.fchmod(f.fileno(), mode)
             write(f)
             f.flush()
             os.fsync(f.fileno())
-        replaced = Path(atomic_replace(tmp_path, path))  # symlink-preserving actual destination
+        replaced = Path(
+            atomic_replace(tmp_path, path)
+        )  # symlink-preserving actual destination
         _restore_file_metadata(replaced, original_owner, mode)
         if fsync_dir:
             fsync_directory(replaced.parent)
@@ -256,15 +285,25 @@ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mo
         raise
 
 
-def _mode_for_write(path: Path, create_mode: int | None, preserve: bool = True) -> int | None:
+def _mode_for_write(
+    path: Path, create_mode: int | None, preserve: bool = True
+) -> int | None:
     """Existing permission bits of *path* (when *preserve*), else *create_mode* for a new file."""
     mode = _preserve_file_mode(path) if preserve else None
     return mode if mode is not None or path.exists() else create_mode
 
 
-def atomic_write_text(path: str | Path, content: str, *, encoding: str = "utf-8", tmp_prefix: str = ".tmp_",
-                      preserve_mode: bool = False, create_mode: int | None = None, mode: int | None = None,
-                      fsync_dir: bool = False) -> None:
+def atomic_write_text(
+    path: str | Path,
+    content: str,
+    *,
+    encoding: str = "utf-8",
+    tmp_prefix: str = ".tmp_",
+    preserve_mode: bool = False,
+    create_mode: int | None = None,
+    mode: int | None = None,
+    fsync_dir: bool = False,
+) -> None:
     """Write *content* to *path* via temp file + fsync + atomic rename.
 
     The target is never left partially written on crash/interrupt. Shared by every destructive
@@ -273,20 +312,43 @@ def atomic_write_text(path: str | Path, content: str, *, encoding: str = "utf-8"
     when the target is new and *preserve_mode* carries an existing file's bits and owner across.
     """
     path = Path(path)
-    _atomic_write(path, lambda f: f.write(content), prefix=tmp_prefix, encoding=encoding,
-                  mode=mode if mode is not None else _mode_for_write(path, create_mode, preserve=preserve_mode),
-                  preserve_owner=preserve_mode, fsync_dir=fsync_dir)
+    _atomic_write(
+        path,
+        lambda f: f.write(content),
+        prefix=tmp_prefix,
+        encoding=encoding,
+        mode=mode
+        if mode is not None
+        else _mode_for_write(path, create_mode, preserve=preserve_mode),
+        preserve_owner=preserve_mode,
+        fsync_dir=fsync_dir,
+    )
 
 
-def atomic_write_bytes(path: str | Path, content: bytes, *, tmp_prefix: str = ".tmp_",
-                       mode: int | None = None, fsync_dir: bool = False) -> None:
+def atomic_write_bytes(
+    path: str | Path,
+    content: bytes,
+    *,
+    tmp_prefix: str = ".tmp_",
+    mode: int | None = None,
+    fsync_dir: bool = False,
+) -> None:
     """Bytes variant of :func:`atomic_write_text` (encrypted blobs, key material)."""
     path = Path(path)
-    _atomic_write(path, lambda f: f.write(content), prefix=tmp_prefix, binary=True, preserve_owner=False,
-                  mode=mode if mode is not None else _preserve_file_mode(path), fsync_dir=fsync_dir)
+    _atomic_write(
+        path,
+        lambda f: f.write(content),
+        prefix=tmp_prefix,
+        binary=True,
+        preserve_owner=False,
+        mode=mode if mode is not None else _preserve_file_mode(path),
+        fsync_dir=fsync_dir,
+    )
 
 
-def _dump_json(data: Any, f, *, indent: int | None, ensure_ascii: bool, dump_kwargs: dict) -> None:
+def _dump_json(
+    data: Any, f, *, indent: int | None, ensure_ascii: bool, dump_kwargs: dict
+) -> None:
     """``json.dump`` that survives surrogate-escaped strings.
 
     ``os.fsdecode`` of a non-UTF-8 filename/argv yields lone surrogates (``'\\udcff'``); a utf-8
@@ -304,8 +366,14 @@ def _dump_json(data: Any, f, *, indent: int | None, ensure_ascii: bool, dump_kwa
 
 
 def atomic_json_write(
-    path: str | Path, data: Any, *, indent: int = 2, mode: int | None = None,
-    ensure_ascii: bool = False, fsync_dir: bool = False, **dump_kwargs: Any,
+    path: str | Path,
+    data: Any,
+    *,
+    indent: int = 2,
+    mode: int | None = None,
+    ensure_ascii: bool = False,
+    fsync_dir: bool = False,
+    **dump_kwargs: Any,
 ) -> None:
     """Write JSON to *path* atomically (temp file + fsync + replace).
 
@@ -315,9 +383,15 @@ def atomic_json_write(
     (mkstemp), so the payload is never umask-readable.
     """
     path = Path(path)
-    _atomic_write(path, lambda f: _dump_json(data, f, indent=indent, ensure_ascii=ensure_ascii, dump_kwargs=dump_kwargs),
-                  prefix=f".{path.stem}_", mode=mode if mode is not None else _preserve_file_mode(path),
-                  fsync_dir=fsync_dir)
+    _atomic_write(
+        path,
+        lambda f: _dump_json(
+            data, f, indent=indent, ensure_ascii=ensure_ascii, dump_kwargs=dump_kwargs
+        ),
+        prefix=f".{path.stem}_",
+        mode=mode if mode is not None else _preserve_file_mode(path),
+        fsync_dir=fsync_dir,
+    )
 
 
 def read_json_or_empty(path: str | Path) -> dict:
@@ -326,7 +400,9 @@ def read_json_or_empty(path: str | Path) -> dict:
     (memory-provider ``save_config``), so a corrupt sidecar degrades to defaults instead of
     taking the provider down."""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))  # utf-8-sig: a Windows-editor BOM must not wipe the config
+        data = json.loads(
+            Path(path).read_text(encoding="utf-8-sig")
+        )  # utf-8-sig: a Windows-editor BOM must not wipe the config
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}

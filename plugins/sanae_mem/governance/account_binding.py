@@ -8,6 +8,7 @@ message prose: an account only joins a person when an operator wrote it into
 Confirmed bindings are persisted so the same declaration can be replayed and the
 association survives without re-reading the config on every turn.
 """
+
 from __future__ import annotations
 
 import datetime
@@ -19,11 +20,11 @@ from collections.abc import Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
+from ..infra import host_bridge
 from ..infra.chat_scope import ChatScope, current_chat_scope
 from ..infra.contracts import ViveMindError, freeze_mapping
-from ..infra import host_bridge
 from ..storage.database import supported_schema_version
 
 # The first batch of platforms with a clear account namespace. Unknown platforms are ignored
@@ -48,9 +49,24 @@ class MemoryIdentity:
     user_id_alt: str
     scope_id: str
 
+    @property
+    def owner_key(self) -> str:
+        from ..infra.chat_scope import _owner_key
+
+        platform = self.platform.lower()
+        if not platform:
+            return ""
+        return _owner_key(
+            platform,
+            user_id=self.user_id,
+            user_id_alt=self.user_id_alt,
+            scope_id=self.scope_id if platform == "slack" else "",
+        )
+
 
 def read_memory_identity(
-    config: Mapping[str, object] | None, environ: Mapping[str, str],
+    config: Mapping[str, object] | None,
+    environ: Mapping[str, str],
 ) -> MemoryIdentity:
     raw = (config or {}).get("memory_identity")
     if not isinstance(raw, dict):
@@ -91,6 +107,7 @@ def account_scope(platform: Any, scope_id: Any) -> Optional[str]:
 def _account_key(platform: str, user_id: str, user_id_alt: str = "") -> str:
     """The platform's own unscoped account key, or ``""`` when it states no account."""
     from ..infra.textutil import _owner_key
+
     return _owner_key(platform, user_id=user_id, user_id_alt=user_id_alt)
 
 
@@ -99,10 +116,15 @@ def person_key(owner_key: Any) -> str:
     value = str(owner_key or "").strip()
     if not value:
         return ""
-    return "person:" + hashlib.sha256(("sanae-person:" + value).encode("utf-8")).hexdigest()[:16]
+    return (
+        "person:"
+        + hashlib.sha256(("sanae-person:" + value).encode("utf-8")).hexdigest()[:16]
+    )
 
 
-def current_profile(hermes_home: str | Path | None = None, scope: ChatScope | None = None) -> str:
+def current_profile(
+    hermes_home: str | Path | None = None, scope: ChatScope | None = None
+) -> str:
     """Resolve the active profile name from scope, hermes_home path, or default."""
     if scope is None:
         scope = current_chat_scope()
@@ -134,11 +156,15 @@ def _binding_keys(raw: Any) -> List[BindingKey]:
     profile = normalize_profile(raw.get("profile"))
     # Both spellings are explicit stable facts for the same adapter. Either name is usable, but
     # nothing is inferred when the operator supplied only one of them.
-    return [(profile, platform, account_id, scope)
-            for account_id in sorted({primary, alternate} - {""})]
+    return [
+        (profile, platform, account_id, scope)
+        for account_id in sorted({primary, alternate} - {""})
+    ]
 
 
-def configured_bindings(config: Any, *, profile: Optional[str] = None) -> List[BindingKey]:
+def configured_bindings(
+    config: Any, *, profile: Optional[str] = None
+) -> List[BindingKey]:
     """Declared account keys; duplicates collapse to one deterministic entry.
 
     A malformed or unsupported entry is dropped instead of guessed: it grants nothing.
@@ -161,11 +187,16 @@ def database_path(config: Any = None) -> Path:
 
 
 def _warn_binding_read_failure(reason: str) -> None:
-    logger.warning("Cannot verify maintainer account bindings: %s; maintainer access and tools withheld", reason)
+    logger.warning(
+        "Cannot verify maintainer account bindings: %s; maintainer access and tools withheld",
+        reason,
+    )
 
 
 def stored_bindings(
-    connection: Optional[sqlite3.Connection], *, profile: Optional[str] = None,
+    connection: Optional[sqlite3.Connection],
+    *,
+    profile: Optional[str] = None,
 ) -> Optional[Dict[BindingKey, str]]:
     """Confirmed rows and their anchors; ``None`` means the read failed, not "no bindings".
 
@@ -178,9 +209,12 @@ def stored_bindings(
         version = supported_schema_version(connection)
         if version == 0:
             return {}
-        if connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintainer_account_bindings'"
-        ).fetchone() is None:
+        if (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintainer_account_bindings'"
+            ).fetchone()
+            is None
+        ):
             _warn_binding_read_failure("maintainer_account_bindings table missing")
             return None
         rows = connection.execute(
@@ -188,13 +222,17 @@ def stored_bindings(
             "FROM maintainer_account_bindings"
         ).fetchall()
     except sqlite3.Error as exc:
-        _warn_binding_read_failure(f"query failed ({vars(exc).get('sqlite_errorname', type(exc).__name__)})")
+        _warn_binding_read_failure(
+            f"query failed ({vars(exc).get('sqlite_errorname', type(exc).__name__)})"
+        )
         return None
     except RuntimeError as exc:
         _warn_binding_read_failure(f"unsupported schema ({exc})")
         return None
-    found = {(str(row[0]), str(row[1]), str(row[2]), str(row[3])): str(row[4])
-             for row in rows}
+    found = {
+        (str(row[0]), str(row[1]), str(row[2]), str(row[3])): str(row[4])
+        for row in rows
+    }
     if profile is not None:
         wanted = normalize_profile(profile)
         found = {key: owner for key, owner in found.items() if key[0] == wanted}
@@ -218,7 +256,9 @@ class BindingMap:
 
 
 def read_mapping(
-    config: Any = None, *, connection: Optional[sqlite3.Connection] = None,
+    config: Any = None,
+    *,
+    connection: Optional[sqlite3.Connection] = None,
     profile: Optional[str] = None,
 ) -> Optional[BindingMap]:
     """The mapping every ownership branch decides from; ``None`` when the stored side is unreadable.
@@ -233,12 +273,15 @@ def read_mapping(
     path = database_path(config)
     try:
         path.stat()
-        own = sqlite3.connect(
-            path.resolve().as_uri() + "?mode=ro", uri=True)
+        own = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     except FileNotFoundError:
         return BindingMap({}, declared)
     except (OSError, sqlite3.Error) as exc:
-        reason = exc.errno if isinstance(exc, OSError) else vars(exc).get("sqlite_errorname", type(exc).__name__)
+        reason = (
+            exc.errno
+            if isinstance(exc, OSError)
+            else vars(exc).get("sqlite_errorname", type(exc).__name__)
+        )
         _warn_binding_read_failure(f"open failed ({reason})")
         return None
     with closing(own):
@@ -246,24 +289,8 @@ def read_mapping(
     return None if confirmed is None else BindingMap(confirmed, declared)
 
 
-def _configured_identity(config: Mapping[str, object] | None) -> Tuple[str, str, str, str]:
-    """(platform, primary, alternate, explicitly configured scope) of memory_identity."""
-    identity = read_memory_identity(config, os.environ)
-    return identity.platform.lower(), identity.user_id, identity.user_id_alt, identity.scope_id
-
-
 class OwnerDecision(NamedTuple):
-    """One ownership answer for one trusted scope.
-
-    ``owner`` is the storage owner this account may use. ``blocked`` records that the effective
-    mapping names this exact account for someone else: no branch may then fall back to the old
-    unscoped anchor, and no other declaration may widen this account's grant. ``fixed`` marks the
-    operator's configured ``memory_identity`` account itself: host profile files and the runtime
-    workspace follow that marker, never a newly bound memory account.
-    """
-
     owner: str = ""
-    source: str = ""  # "binding" (declared/confirmed) or "legacy" (the old unscoped anchor)
     blocked: bool = False
     fixed: bool = False
 
@@ -272,136 +299,87 @@ DECLINED = OwnerDecision()
 BLOCKED = OwnerDecision(blocked=True)
 
 
-def _is_configured_fixed(
-    platform: str, actors: Any, scope: str, config: Any, *, trusted_scopes: Any = (),
-) -> bool:
-    """Whether this stated account is the operator's fixed ``memory_identity`` account.
-
-    The same scope rules ``owner_decision`` applies: an operator-stated app/workspace is the only
-    one the fixed account answers for. Slack always needs that stated workspace (a bare ID is an
-    account nowhere there). An older QQ ``memory_identity`` without one still names this same
-    person, but only inside an app the account was explicitly declared/confirmed for: the same
-    openid in any other app is another account. Discord snowflakes are global.
-    """
-    fixed_platform, fixed_primary, fixed_alternate, fixed_scope = _configured_identity(config)
-    if platform != fixed_platform or not set(actors) & ({fixed_primary, fixed_alternate} - {""}):
-        return False
-    fixed = str(fixed_scope or "").strip()
-    if platform == "slack":
-        return bool(fixed) and scope == fixed
-    if platform in {"qq", "qqbot"}:
-        return scope == fixed if fixed else scope in set(trusted_scopes)
-    return True
-
-
-def _unscoped_legacy(
-    profile: str, name: str, primary: str, alternate: str, config: Any,
-    connection: Optional[sqlite3.Connection], owner: str,
-) -> OwnerDecision:
-    """The old anchor of a scope-stating platform whose host stated no scope.
-
-    No binding can be looked up without the scope it is keyed by, and none is invented. The
-    historical unscoped anchor still names this person; a confirmed row for another owner under
-    any app refuses it. Once the account lives inside a declared app, an app-less turn is that
-    account nowhere: it gets neither the anchor nor its own raw key as a private owner.
-    """
-    fixed_platform, fixed_primary, fixed_alternate, fixed_scope = _configured_identity(config)
-    actors = {value for value in (primary, alternate) if value}
-    if name != fixed_platform or not actors & ({fixed_primary, fixed_alternate} - {""}):
-        return DECLINED
-    if name == "slack":
-        # A workspace-less Slack ID is not this person's account anywhere: no anchor, no guess.
-        return DECLINED
-    mapping = read_mapping(config, connection=connection, profile=profile)
-    if mapping is None:
-        return BLOCKED
-    bound = {key for key in set(mapping.confirmed) | mapping.declared
-             if key[0] == profile and key[1] == name and key[2] in actors}
-    if any(mapping.confirmed.get(key, owner) != owner for key in bound):
-        return BLOCKED
-    if name in {"qq", "qqbot"} and (bound or str(fixed_scope or "").strip()):
-        return BLOCKED
-    return OwnerDecision(owner, "legacy", False, True)
-
-
 def owner_decision(
-    profile: Any, platform: Any, actor: Any, actor_alt: Any = "", scope_id: Any = "", *,
-    config: Any = None, connection: Optional[sqlite3.Connection] = None, anchor: Any = "",
+    profile: Any,
+    platform: Any,
+    actor: Any,
+    actor_alt: Any = "",
+    scope_id: Any = "",
+    *,
+    config: Any = None,
+    connection: Optional[sqlite3.Connection] = None,
+    anchor: Any = "",
+    load_mapping: Callable[[], BindingMap | None] | None = None,
 ) -> OwnerDecision:
-    """The single ownership decision: person anchor of this account, or nothing.
-
-    Profile, subject IDs and platform scope are normalized once and every branch reads the same
-    effective mapping. An existing row for another owner blocks the whole decision *before* the
-    legacy rule is considered, so ``account == anchor`` can never route around a confirmed
-    conflict, and a declaration in another profile/scope grants nothing here.
-    """
+    """Resolve a scoped account against one mapping and the fixed operator identity."""
     owner = str(anchor or "").strip()
-    name = str(platform or "").strip().lower()
-    if not owner or not name:
+    platform = str(platform or "").strip().lower()
+    primary, alternate = (str(value or "").strip() for value in (actor, actor_alt))
+    actors = {primary, alternate} - {""}
+    if not owner or not platform or not actors:
         return DECLINED
-    profile = normalize_profile(profile)
-    primary = str(actor or "").strip()
-    alternate = str(actor_alt or "").strip()
-    actors = sorted({value for value in (primary, alternate) if value})
-    if not actors:
-        return DECLINED
-    if name not in SUPPORTED_PLATFORMS:
-        # No account namespace exists on this platform, so nothing can be declared or confirmed
-        # there and nothing can conflict. The historical unscoped comparison is the whole rule.
-        account = _account_key(name, primary, alternate)
-        return DECLINED if account != owner else OwnerDecision(owner, "legacy", False, True)
-    scope = account_scope(name, scope_id)
-    if scope is None:
-        # The host states no scope on a platform whose accounts are only unique inside one:
-        # nothing can be looked up or declared, so only the old unscoped anchor can apply.
-        return _unscoped_legacy(profile, name, primary, alternate, config, connection, owner)
-    mapping = read_mapping(config, connection=connection, profile=profile)
-    if mapping is None:
-        # An unreadable mapping is not an empty one: nothing is granted from it.
-        return BLOCKED
-    same_platform = lambda key: key[0] == profile and key[1] == name  # noqa: E731
-    confirmed = {(key[2], key[3]): value
-                 for key, value in mapping.confirmed.items() if same_platform(key)}
-    declared = {(key[2], key[3]) for key in mapping.declared if same_platform(key)}
-    exact = [(account_id, scope) for account_id in actors]
-    # ``actor``/``actor_alt`` name the same account. One confirmed row for either spelling is
-    # authoritative, and a row for another owner refuses every spelling.
-    if any(confirmed.get(key, owner) != owner for key in exact):
-        return BLOCKED
-    if any(confirmed.get(key) == owner for key in exact) or any(key in declared for key in exact):
-        # A declared/confirmed account that is also the operator's fixed identity keeps its
-        # existing host rights; any other new binding adds memory ownership only. The scopes this
-        # same person's account is declared/confirmed for are the only ones a legacy (scope-less)
-        # fixed ``memory_identity`` may answer for.
-        trusted = {key_scope for (account_id, key_scope), stored in confirmed.items()
-                   if account_id in actors and stored == owner}
-        trusted |= {key_scope for account_id, key_scope in declared if account_id in actors}
-        return OwnerDecision(owner, "binding", False,
-                             _is_configured_fixed(name, actors, scope, config,
-                                                  trusted_scopes=trusted))
 
-    fixed_platform, fixed_primary, fixed_alternate, fixed_scope = _configured_identity(config)
-    if name != fixed_platform or not set(actors) & ({fixed_primary, fixed_alternate} - {""}):
+    legacy = OwnerDecision(owner, fixed=True)
+    if platform not in SUPPORTED_PLATFORMS:
+        return (
+            legacy if _account_key(platform, primary, alternate) == owner else DECLINED
+        )
+
+    profile = normalize_profile(profile)
+    scope = account_scope(platform, scope_id)
+    identity = read_memory_identity(config, os.environ)
+    fixed_scope = identity.scope_id
+    fixed_account = platform == identity.platform.lower() and bool(
+        actors & {identity.user_id, identity.user_id_alt}
+    )
+    if scope is None and (platform == "slack" or not fixed_account):
         return DECLINED
-    if name in {"qq", "qqbot"}:
-        fixed = str(fixed_scope or "").strip()
-        if fixed:
-            # An operator-stated app is the only app this old anchor answers for.
-            return OwnerDecision(owner, "legacy", False, True) if scope == fixed else DECLINED
-        # The same ID exists in every app: once any app-scoped declaration exists for it, only
-        # that exact scope can reach the anchor, and a scope-less turn cannot use a new binding.
-        bound_scopes = {key[1] for key in set(confirmed) | declared
-                        if key[0] in actors and key[1]}
-        return DECLINED if bound_scopes else OwnerDecision(owner, "legacy", False, True)
-    if name == "slack":
-        fixed = str(fixed_scope or "").strip()
-        return (OwnerDecision(owner, "legacy", False, True)
-                if fixed and scope == fixed else DECLINED)
-    return OwnerDecision(owner, "legacy", False, True)  # Discord snowflakes are global
+
+    mapping = (
+        load_mapping()
+        if load_mapping is not None
+        else read_mapping(config, connection=connection, profile=profile)
+    )
+    if mapping is None:
+        return BLOCKED
+
+    matching = {
+        key: claimed
+        for key, claimed in mapping.confirmed.items()
+        if key[:2] == (profile, platform) and key[2] in actors
+    }
+    conflicts = {key[3] for key, claimed in matching.items() if claimed != owner}
+    granted = {key[3] for key, claimed in matching.items() if claimed == owner}
+    granted.update(
+        key[3]
+        for key in mapping.declared
+        if key[:2] == (profile, platform) and key[2] in actors
+    )
+
+    if scope is None:
+        return BLOCKED if matching or granted or fixed_scope else legacy
+    if scope in conflicts:
+        return BLOCKED
+    if scope in granted:
+        fixed = fixed_account
+        if platform == "slack" or (platform in {"qq", "qqbot"} and fixed_scope):
+            fixed = fixed and scope == fixed_scope
+        return OwnerDecision(owner, fixed=fixed)
+
+    if not fixed_account:
+        return DECLINED
+    if platform == "slack" or (platform in {"qq", "qqbot"} and fixed_scope):
+        return legacy if scope == fixed_scope else DECLINED
+    if platform in {"qq", "qqbot"} and any(granted | conflicts):
+        return DECLINED
+    return legacy
 
 
 def read_owners(
-    anchor: str, *, config: Any = None, connection: Optional[sqlite3.Connection] = None,
+    anchor: str,
+    *,
+    config: Any = None,
+    connection: Optional[sqlite3.Connection] = None,
     profile: Optional[str] = None,
 ) -> Tuple[str, ...]:
     """Every historical owner key of this person's clearly bound accounts.
@@ -414,25 +392,41 @@ def read_owners(
     if not owner:
         return ()
     profile = normalize_profile(profile) if profile is not None else None
+    return historical_owners(
+        owner,
+        maintainer_anchor(config) if config is not None else "",
+        read_mapping(config, connection=connection, profile=profile),
+    )
+
+
+def historical_owners(
+    owner: str, anchor: str, mapping: BindingMap | None
+) -> Tuple[str, ...]:
     keys = {owner}
-    mapping = read_mapping(config, connection=connection, profile=profile)
     if mapping is None:
         return (owner,)
-    anchor = maintainer_anchor(config) if config is not None else ""
     declared = set(mapping.declared) if anchor and owner == anchor else set()
     for key, stored_owner in mapping.confirmed.items():
         if stored_owner == owner:
             declared.add(key)
-    declared = {key for key in declared
-                if not mapping.confirmed.get(key) or mapping.confirmed.get(key) == owner}
+    declared = {
+        key
+        for key in declared
+        if not mapping.confirmed.get(key) or mapping.confirmed.get(key) == owner
+    }
     from ..infra.textutil import _owner_key
+
     for _profile, platform, account_id, scope_id in declared:
         legacy = _owner_key(platform, user_id=account_id, scope_id=scope_id)
         if legacy:
             keys.add(legacy)
-        if platform in {"qq", "qqbot"} and scope_id and not any(
-            key[:3] == (_profile, platform, account_id) and stored_owner != owner
-            for key, stored_owner in mapping.confirmed.items()
+        if (
+            platform in {"qq", "qqbot"}
+            and scope_id
+            and not any(
+                key[:3] == (_profile, platform, account_id) and stored_owner != owner
+                for key, stored_owner in mapping.confirmed.items()
+            )
         ):
             unscoped = _owner_key(platform, user_id=account_id)
             if unscoped:
@@ -441,7 +435,10 @@ def read_owners(
 
 
 def confirm_bindings(
-    connection: sqlite3.Connection, config: Any, *, now: Optional[str] = None,
+    connection: sqlite3.Connection,
+    config: Any,
+    *,
+    now: Optional[str] = None,
     profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Persist the declared bindings in one transaction; a conflicting owner rolls all back.
@@ -451,38 +448,44 @@ def confirm_bindings(
     binding stays intact.
     """
     anchor = maintainer_anchor(config)
-    active_profile = normalize_profile(profile) if profile is not None else current_profile()
+    active_profile = (
+        normalize_profile(profile) if profile is not None else current_profile()
+    )
     entries = configured_bindings(config, profile=active_profile)
-    result: Dict[str, Any] = {"anchor": anchor, "confirmed": 0, "existing": 0, "ignored": 0}
+    result: Dict[str, Any] = {
+        "anchor": anchor,
+        "confirmed": 0,
+        "existing": 0,
+        "ignored": 0,
+    }
     if not anchor or not entries:
         result["ignored"] = len(entries)
         return result
-    stamp = str(now or datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+    stamp = str(
+        now or datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    )
     owns_transaction = not connection.in_transaction
     if owns_transaction:
         connection.execute("BEGIN IMMEDIATE")
     try:
-        for profile, platform, account_id, scope_id in entries:
-            row = connection.execute(
-                "SELECT person_owner_key FROM maintainer_account_bindings "
-                "WHERE profile=? AND platform=? AND account_id=? AND scope_id=?",
-                (profile, platform, account_id, scope_id),
-            ).fetchone()
-            if row is not None:
-                if str(row[0]) != anchor:
-                    raise AccountBindingConflict(
-                        f"{platform} account is already bound to another owner; "
-                        "no binding was changed"
-                    )
-                result["existing"] += 1
-                continue
-            connection.execute(
-                "INSERT INTO maintainer_account_bindings"
-                "(profile, platform, account_id, scope_id, person_owner_key, created_at)"
-                " VALUES(?,?,?,?,?,?)",
-                (profile, platform, account_id, scope_id, anchor, stamp),
-            )
-            result["confirmed"] += 1
+        stored = stored_bindings(connection, profile=active_profile)
+        if stored is None:
+            raise RuntimeError("failed to read confirmed account bindings")
+        for key in entries:
+            if key in stored and stored[key] != anchor:
+                raise AccountBindingConflict(
+                    f"{key[1]} account is already bound to another owner; "
+                    "no binding was changed"
+                )
+        new = [key for key in entries if key not in stored]
+        connection.executemany(
+            "INSERT INTO maintainer_account_bindings"
+            "(profile, platform, account_id, scope_id, person_owner_key, created_at)"
+            " VALUES(?,?,?,?,?,?)",
+            [(*key, anchor, stamp) for key in new],
+        )
+        result["existing"] = len(entries) - len(new)
+        result["confirmed"] = len(new)
         if owns_transaction:
             connection.commit()
     except BaseException:
@@ -494,9 +497,4 @@ def confirm_bindings(
 
 def maintainer_anchor(config: Any) -> str:
     """The existing ``memory_identity`` owner anchor; empty means no private person is configured."""
-    from ..infra.textutil import _owner_key
-    platform, user_id, alternate, scope_id = _configured_identity(config)
-    if not platform or not (user_id or alternate):
-        return ""
-    scope = scope_id if platform == "slack" else ""
-    return _owner_key(platform, user_id=user_id, user_id_alt=alternate, scope_id=scope)
+    return read_memory_identity(config, os.environ).owner_key

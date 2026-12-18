@@ -44,7 +44,7 @@ All runs use each model's sweet-spot reasoning effort for persona simulation:
 > </｜｜DSML｜｜invoke>
 > ```
 > *(Translation: `[{"action": "add", "content": "He said I always brush him off with templates and don't care about him. Those words left my chest feeling stifled."}]`)*  
-> This exact moment directly inspired [`llm_guard.py`](../../plugins/sanae_mem/governance/llm_guard.py)—which silently intercepts heat-of-the-moment friction at the write boundary and diverts it into `[In My Heart Right Now]` (fading in a day or two) so she never carves a momentary spat into permanent memory.
+> This exact moment directly inspired [`resident.py`](../../plugins/sanae_mem/governance/resident.py)—which silently intercepts heat-of-the-moment friction at the write boundary and diverts it into `[In My Heart Right Now]` (fading in a day or two) so she never carves a momentary spat into permanent memory.
 
 ---
 

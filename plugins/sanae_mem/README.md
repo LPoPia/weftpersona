@@ -97,8 +97,8 @@ auxiliary:
 
 ## 5. Module Responsibilities
 
-- **`plugin_entry.py` & `runtime/`**: Host `MemoryProvider` wiring, post-delivery 5-step settler (`private_delivery_settler.py`), unified staging buffer (`staging_window.py`, `staging_settlement.py`), sleep gate (`sleep_policy.py`), and unified-base detached wakes (`internal_wake.py`, `night_wake.py`, `night_intent.py`).
-- **`cognitive/`**: 6-axis mood & physical feeling (`state/mood_slot.py`), slow impressions (`impression.py`), pre-turn associative recall (`state/bridge_recall.py`), daily context & curiosity threads (`daily_semantics.py`), and public/group aftertaste (`public_aftertaste.py`).
-- **`governance/`**: Read/write gates (`read_gate.py`, `memory_guard.py`, `llm_guard.py`), staging review (`staging_review.py`), 45-day resident demotion (`resident.py`), account binding (`account_binding.py`), and group isolation (`group_scope.py`).
+- **`runtime/`**: Host `MemoryProvider` wiring, post-delivery 5-step settler (`private_delivery_settler.py`), unified staging buffer (`staging_window.py`), sleep gate (`sleep_policy.py`), and unified-base detached wakes (`internal_wake.py`, `sleep_policy.py`).
+- **`cognitive/`**: 6-axis mood & physical feeling (`turn.py`), slow impressions (`state/impressions.py`), pre-turn associative recall (`state/bridge_recall.py`), daily context & curiosity threads (`daily_semantics.py`), and public/group aftertaste (`public_aftertaste.py`).
+- **`governance/`**: Read/write gates (`read_gate.py`, `memory_guard.py`), staging review (`staging_review.py`), resident review and 45-day demotion (`resident.py`), account binding (`account_binding.py`), and group isolation (`group_scope.py`).
 - **`infra/`**: Circadian rhythm & 3-tier daytime rest ledger (`sleep_rhythm.py`), auxiliary & decision clients (`auxiliary.py`, `decision_client.py`), explicit host contract bridge (`host_bridge.py`), status store (`status_store.py`), and 04:00 sleep-day clock (`clock.py`).
-- **`storage/` & `domains/`**: Schema `v12` & migrations (`database.py`), forgetting curve & 3-stage collapse (`curve.py`), SQLite/Chroma retrieval (`retrieval.py`), commitments (`domains/commitments.py`), memes (`domains/memes.py`), and videos (`domains/video_memory.py`).
+- **`storage/` & `domains/`**: Schema `v12` & migrations (`database.py`), forgetting curve & 3-stage collapse (`event_store.py`), SQLite/Chroma retrieval (`event_store.py`), commitments (`domains/commitments.py`), memes (`domains/memes.py`), and videos (`domains/video_memory.py`).

@@ -1,617 +1,1029 @@
 from __future__ import annotations
 
-import hashlib
+import json
 import logging
-import re
 import sqlite3
-import threading
-from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Protocol
+from datetime import date, datetime, timedelta
+from math import isfinite
+from typing import TYPE_CHECKING, Any, Literal
+
+from ..infra.chat_scope import current_chat_scope
+from ..infra.clock import shanghai_datetime, sleep_day_iso
+from ..infra.event_fields import _split_known_meme_notes
+from ..infra.status_store import write_component_status
+from ..infra.turn_scope import TurnScope
+from .daily_evidence import _DESIGN_INTENT_CLAUSE as _DESIGN_INTENT_CLAUSE
+from .daily_evidence import (
+    KIND_PRIVATE_NOTE,
+    PRIVATE_CUE_TTL_DAYS,
+    ExtractionError,
+    _fact_rank,
+    _resolve_daily_expiry,
+    _row_source,
+    _shares_content,
+    extract_daily_decisions,
+)
+from .daily_evidence import _thread_same_topic as _thread_same_topic
+from .daily_evidence import _view_noise as _view_noise
+from .daily_evidence import private_topics as private_topics
+from .daily_evidence import (
+    strip_self_rule_and_design_intent as strip_self_rule_and_design_intent,
+)
+from .daily_inputs import (
+    _IMAGE_ONLY_TEXT,
+    _RECORD_SUPPRESSION,
+    _ROUTINE,
+    KIND_CONSTRAINT,
+    KIND_FACT,
+    KIND_THREAD,
+    MAX_BASIS_CHARS,
+    MAX_BLOCK_TEXT_CHARS,
+    MAX_OPEN_THREADS,
+    SELF_UTTERANCE_MARKER,
+    SHORT_LIVED_DAILY_TTL_SECONDS,
+    SOURCE_INFERENCE,
+    SOURCE_STATEMENT,
+    _Decision,
+    _is_system_injection,
+    _looks_secret,
+    _model_safe_text,
+    _now_iso,
+    _scrub_face_tags,
+    _semantic_eligible,
+    is_short_lived_daily_activity,
+)
+from .state.contracts import (
+    ChatDeliveryCompletion,
+    CuriosityThreadItem,
+    PrivateCue,
+    TurnStateSnapshot,
+)
+
+if TYPE_CHECKING:
+    from ..domains.commitments import Commitments
+    from ..runtime.provider import Runtime
 
 logger = logging.getLogger(__name__)
 
-from ..infra.event_fields import _split_known_meme_notes
-from .daily_inputs import (
-    SELF_UTTERANCE_MARKER, _assistant_quote_safe,
-    _image_parts, _is_second_person_clause,
-    _is_system_injection, _known_item_lines,
-    _looks_secret, _model_safe_text, _normalize_input,
-    _recent_dialogue,
-    _row_has, _semantic_eligible, turn_context_block as _turn_context_block,
-    flatten_user_text,
-)
-from sanae_mem.cognitive.state.contracts import CuriosityThreadItem, InboundMemeMatch
-from .daily_inputs import (
-    DAILY_SEMANTIC_MAX_TOKENS, DAILY_SEMANTIC_SEEN_MAX,
-    DAILY_SEMANTIC_TIMEOUT, KIND_CONSTRAINT, KIND_FACT, KIND_THREAD,
-    MAX_OPEN_THREADS,
-    SOURCE_STATEMENT,
-    _CHAT_META, _Decision, _EVENT_SLOT_PREFIX,
-    _IMAGE_ONLY_TEXT, _RECORD_SUPPRESSION, _life_fragment_slot,
-    _norm_text, _now_iso,
-)
-from ..infra.clock import sleep_day_iso
-from ..infra.status_store import write_component_status
-from ..governance.account_binding import daily_memory_identity as daily_memory_identity
-from .daily_semantics import SemanticItem, validate_candidates
-from .daily_state import KIND_PRIVATE_NOTE, DailyState, DailyWriteRejected, _row_source
-from sanae_mem.cognitive.state.curiosity_slot import active_curiosity_items
-from ..storage.sqlite_facade import SqliteFacade
-from ..governance.source_context import (
-    ChatIdentity,
-    ChatScope,
-    current_chat_scope,
-    current_source_record,
-    daily_profile_key as daily_profile_key,
-    in_public_interaction,
-    resolve_chat_identity,
-)
-
-from . import daily_semantics
-
-_ASCII_SLOT_RE = re.compile(r"^[A-Za-z0-9_:-]{1,32}$")
-
-
-def _event_slot(key: str) -> str:
-    normalized = re.sub(r"\s+", "", str(key or ""))
-    digest = hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:12]
-    return _EVENT_SLOT_PREFIX + digest
-
-
-def _semantic_slot(item: SemanticItem, text: str) -> str:
-    event_key = re.sub(r"\s+", "", item.event_key)
-    if item.kind == KIND_CONSTRAINT:
-        if event_key and _ASCII_SLOT_RE.fullmatch(event_key):
-            return event_key
-        seed = event_key or _norm_text(text)
-        digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
-        return "constraint:" + digest
-    if item.kind == KIND_THREAD:
-        seed = event_key or _norm_text(text)
-        digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
-        return "thread:" + digest
-    if item.kind == KIND_PRIVATE_NOTE:
-        return "note:" + event_key.casefold()
-    if event_key:
-        return _event_slot(event_key)
-    return _life_fragment_slot(text)
-
-
-def identity_matches(cached: tuple[str, ...], sender_id: str) -> bool:
-    sender = str(sender_id or "").strip()
-    return bool(sender) and sender in cached
-
-
-@dataclass(frozen=True)
-class DailyBinding:
-    session_id: str
-    agent_context: str
-    platform: str
-    owner_key: str
-    profile_key: str
-    owner_platform: str
-    owner_accounts: tuple[str, ...]
-
-    @property
-    def scope(self) -> tuple[str, str] | None:
-        if not self.owner_key or not self.profile_key:
-            return None
-        return self.owner_key, self.profile_key
-
-
-class DailyModel(Protocol):
-    def complete(
-        self, messages: list[dict[str, str]], *, task: str, temperature: float,
-        max_tokens: int, timeout: float, purpose: str,
-    ) -> object: ...
-
-
-@dataclass(frozen=True)
-class DailyTurnResult:
-    recorded: bool = False
-    error: str = ""
-    checked: bool = False
-
-
-@dataclass(frozen=True)
-class _DailyExtraction:
-    decisions: tuple[_Decision, ...] = ()
-    checked: bool = False
-    error: str = ""
-    entries: tuple[tuple[str, str, int, int], ...] = ()
-
-
-def _entry_versions(rows: Sequence[sqlite3.Row]) -> tuple[tuple[str, str, int, int], ...]:
-    return tuple(
-        (str(row["kind"]), str(row["slot"]), int(row["entry_id"]), int(row["version"]))
-        for row in rows
-    )
-
-
-class _DailyExtractionError(RuntimeError):
-    """An operational failure or rejected result from daily extraction."""
-
-
-def _format_inbound_memes(inbound_memes: Sequence[InboundMemeMatch]) -> str:
-    """Format structured InboundMemeMatch items for semantic daily_context extraction."""
-    lines: list[str] = []
-    seen: set[tuple[int, str]] = set()
-    for item in inbound_memes:
-        key = (item.record_id, item.title)
-        if key in seen:
-            continue
-        seen.add(key)
-        title = str(item.title or "").strip() or "未命名"
-        meaning = str(item.meaning or "").strip() or "（无文字解释，仅素材）"
-        rid_prefix = f"记录#{int(item.record_id)}" if item.record_id > 0 else "记录"
-        lines.append(f"- {rid_prefix}「{title}」：{meaning}")
-    return "\n".join(lines)
+KIND_PRIVATE_SHARE = "PRIVATE_SHARE"
+_INTERVENING_TURNS = 3
 
 
 class DailyContext:
-    def __init__(
-        self, sqlite: SqliteFacade, daily_state: DailyState, *,
-        config: Mapping[str, object], current_binding: Callable[[], DailyBinding],
-        current_model: Callable[[], DailyModel | None], persona_name: str,
-    ) -> None:
-        self._sqlite = sqlite
-        self._daily_state = daily_state
-        self._config = config
-        self._current_binding = current_binding
-        self._current_model = current_model
-        self._persona_name = persona_name.strip()
-        self._daily_semantic_seen: dict[tuple[str, str], None] = {}
-        self._daily_semantic_lock = threading.Lock()
+    def __init__(self, runtime: Runtime) -> None:
+        self._runtime = runtime
+        self._sqlite = runtime.sqlite
 
-    def reconfigure(self, *, config: Mapping[str, object], persona_name: str) -> None:
-        self._config = config
-        self._persona_name = persona_name.strip()
-        with self._daily_semantic_lock:
-            self._daily_semantic_seen.clear()
+    def _scope(self) -> tuple[str, str]:
+        return self._runtime.daily_owner_key, self._runtime.daily_profile_key
 
-    def check_pre_llm_identity(self, *, session_id: str, platform: str, sender_id: str) -> None:
-        # Diagnose identity failures before generation. Daily writes use verified delivery.
-        self._daily_turn_scope(session_id, platform, sender_id, require_current=True)
-
-    def _resolve_daily_identity(self) -> tuple[ChatScope, ChatIdentity] | None:
-        scope = current_chat_scope()
-        if not isinstance(scope, ChatScope):
-            raise TypeError(
-                f"current_chat_scope returned {type(scope).__name__}, expected ChatScope"
-            )
-        if scope.visibility == "unknown":
-            return None
-        if self._sqlite.is_open:
-            identity = self._sqlite.read(
-                lambda conn: resolve_chat_identity(scope, self._config, connection=conn)
-            )
-        else:
-            identity = resolve_chat_identity(scope, self._config, connection=None)
-        if not isinstance(identity, ChatIdentity):
-            raise TypeError(
-                f"resolve_chat_identity returned invalid identity {type(identity).__name__}"
-            )
-        return scope, identity
-
-    def _daily_turn_scope(
-        self, session_id: str, platform: str, sender_id: str, *, require_current: bool = False,
-    ) -> tuple[str, str] | None:
-        if not session_id or in_public_interaction():
-            return None
-        binding = self._current_binding()
-        if binding.agent_context != "primary":
-            return None
-        if require_current and session_id != binding.session_id:
-            return None
-        daily_scope = binding.scope
-        if daily_scope is None:
-            return None
-        try:
-            resolved = self._resolve_daily_identity()
-        except (sqlite3.Error, RuntimeError, TypeError) as exc:
-            logger.warning(
-                "sanae_mem: daily identity resolution failed (%s)", type(exc).__name__
-            )
-            return None
-        if resolved is not None:
-            scope, identity = resolved
-            if scope.visibility != "private" or not identity.maintainer:
-                return None
-            if identity.private_owner_key != daily_scope[0]:
-                return None
-            turn_platform = str(platform or scope.platform or "").strip().lower()
-            if scope.platform and turn_platform and turn_platform != scope.platform:
-                return None
-            if binding.platform and scope.platform and scope.platform != binding.platform:
-                return None
-            if sender_id and not identity_matches((scope.actor, scope.actor_alt), sender_id):
-                return None
-            return daily_scope
-        if platform != binding.platform or platform != binding.owner_platform:
-            return None
-        if platform == "slack":
-            return None
-        if not identity_matches(binding.owner_accounts, sender_id):
-            return None
-        return daily_scope
-
-    def record_completed_turn(
+    def record_delivery(
         self,
-        session_id: str,
-        assistant_content: str,
-        history: object,
-        *,
-        sender_id: str,
-        platform: str,
-        user_message: object,
-        turn_id: str,
-        plugin_user_context: str = "",
-    ) -> bool:
-        return self.record_completed_turn_result(
-            session_id, assistant_content, history, sender_id=sender_id, platform=platform,
-            user_message=user_message, turn_id=turn_id, plugin_user_context=plugin_user_context,
-        ).recorded
-
-    def record_completed_turn_result(
-        self,
-        session_id: str,
-        assistant_content: str,
-        history: object,
-        *,
-        sender_id: str,
-        platform: str,
-        user_message: object,
-        turn_id: str,
-        plugin_user_context: str = "",
-        inbound_memes: Sequence[InboundMemeMatch] = (),
-        delivered_at: float | None = None,
-        authored_user_message: str | None = None,
-    ) -> DailyTurnResult:
-        sender_id = str(sender_id or "")
-        platform = str(platform or "")
-        scope = self._daily_turn_scope(session_id, platform, sender_id)
-        if scope is None or not self._daily_source_allows(sender_id):
-            return DailyTurnResult(error="identity_rejected")
-        user_text, meme_notes = _split_known_meme_notes(flatten_user_text(user_message))
-        if "[OUT-OF-BAND]【B站收件箱内部唤醒】" in user_text:
-            return DailyTurnResult()
-        today = sleep_day_iso(delivered_at)
-        context = str(plugin_user_context or "")
-        elsewhere = _turn_context_block(context, SELF_UTTERANCE_MARKER)
-        meme_summary = _format_inbound_memes(inbound_memes)
-        meme = "\n".join(part for part in (meme_notes, meme_summary) if part)
-        key = (session_id, turn_id)
-        with self._daily_semantic_lock:
-            seen = self._daily_semantic_seen
-            if turn_id and key in seen:
-                return DailyTurnResult()
-            try:
-                extraction = self._daily_semantic_decisions(
-                    user_text, history, today, scope=scope, assistant=assistant_content,
-                    elsewhere=elsewhere, meme=meme, authored=(authored_user_message or "") if turn_id else "",
-                )
-            except _DailyExtractionError as exc:
-                logger.warning("sanae_mem: daily semantics skipped (%s)", exc)
-                extraction = _DailyExtraction(error=str(exc))
-            except sqlite3.Error as exc:
-                logger.warning("sanae_mem: daily semantics state read failed (%s)", type(exc).__name__)
-                extraction = _DailyExtraction(error="db_read_failed")
-            decisions = list(extraction.decisions)
-            if _image_parts(user_message) or meme_notes:
-                decisions.insert(0, _Decision(
-                    KIND_FACT, "media:image:" + today, "set", _IMAGE_ONLY_TEXT, "", None,
-                ))
-            try:
-                with self._sqlite.transaction():
-                    stale_slots: frozenset[tuple[str, str]] = frozenset()
-                    if extraction.checked and extraction.decisions:
-                        owner, profile = scope
-                        current = {
-                            (kind, slot): (eid, version)
-                            for kind, slot, eid, version in _entry_versions(
-                                self._semantic_entries(owner, profile, today)
-                            )
-                        }
-                        original = {
-                            (kind, slot): (eid, version)
-                            for kind, slot, eid, version in extraction.entries
-                        }
-                        stale_slots = frozenset(
-                            key for key in original.keys() | current.keys()
-                            if original.get(key) != current.get(key)
-                        )
-                    recorded = self._daily_state.apply(
-                        scope, decisions, today, session_id, stale_slots=stale_slots, turn_id=turn_id,
-                    )
-            except (sqlite3.Error, DailyWriteRejected) as exc:
-                logger.warning("sanae_mem: daily_context write failed (%s)", type(exc).__name__)
-                return DailyTurnResult(error="db_write_failed", checked=extraction.checked)
-            if turn_id:
-                seen[key] = None
-                while len(seen) > DAILY_SEMANTIC_SEEN_MAX:
-                    seen.pop(next(iter(seen)))
-            return DailyTurnResult(recorded=recorded, error=extraction.error, checked=extraction.checked)
-
-    def _semantic_entries(self, owner: str, profile: str, today: str) -> list[sqlite3.Row]:
-        return [
-            *self._daily_state.list_active_daily_entries(owner_key=owner, profile_key=profile, today=today),
-            *(row for row in self._daily_state.list_private_entries(
-                owner_key=owner, profile_key=profile, today=today,
-            ) if row["kind"] == KIND_PRIVATE_NOTE),
-        ]
-
-    def _daily_semantic_decisions(
-        self, user_text: str, conversation_history: object, today: str,
-        *, scope: tuple[str, str], assistant: str, elsewhere: str = "", meme: str = "", authored: str = "",
-    ) -> _DailyExtraction:
-        model_text = _model_safe_text(_normalize_input(user_text))
+        snapshot: TurnStateSnapshot,
+        completion: ChatDeliveryCompletion,
+        user_input: tuple[str, str],
+        authorized: Callable[[], bool],
+    ) -> str:
+        scope = snapshot.scope
+        if scope.scene != "private_maintainer" or not scope.is_maintainer:
+            return ""
+        receipt = completion.receipt
+        configured_scope = self._scope()
+        actors = {scope.chat.actor, scope.chat.actor_alt} - {""}
+        if (
+            scope.is_delegated_child
+            or not all(configured_scope)
+            or (scope.write_owner_key, scope.profile_key) != configured_scope
+            or (receipt.session_id, receipt.turn_id)
+            != (scope.session_id, scope.turn_id)
+            or completion.profile_home != scope.profile_home
+            or receipt.platform != scope.chat.platform
+            or receipt.sender_id not in actors
+        ):
+            return self._report_delivery(error="identity_rejected")
+        chat = current_chat_scope()
+        if (
+            not chat.owner
+            or (chat.actor_alt or chat.actor) not in actors
+            or chat.platform != scope.chat.platform
+        ):
+            logger.warning("sanae_mem: daily source rejected")
+            return self._report_delivery(error="identity_rejected")
+        body, _ = _split_known_meme_notes(receipt.user_message)
+        if "[OUT-OF-BAND]【B站收件箱内部唤醒】" in body:
+            return ""
+        text, media = user_input
+        message = _model_safe_text(text)
+        authored = completion.authored_user_message or "" if receipt.turn_id else ""
         if _looks_secret(authored) or _is_system_injection(authored):
             authored = ""
-        if not _semantic_eligible(model_text):
-            return _DailyExtraction()
-        model = self._current_model()
-        if model is None:
-            raise _DailyExtractionError("model_failed")
-        assistant = assistant.strip()
-        assistant_safe = assistant if _assistant_quote_safe(assistant) else ""
-        owner, profile = scope
-        rows = self._sqlite.read(
-            lambda _conn: self._semantic_entries(owner, profile, today)
-        )
-        note_rows = [row for row in rows if row["kind"] == KIND_PRIVATE_NOTE]
-        slot_counts = Counter(str(row["slot"]) for row in rows)
-        ambiguous = {str(row["slot"]) for row in note_rows if slot_counts[str(row["slot"])] > 1}
-        known = [
-            row for row in rows if row["kind"] != KIND_PRIVATE_NOTE and row["slot"] not in ambiguous
-            and (row["kind"] != KIND_FACT or _row_source(row) == SOURCE_STATEMENT)
-        ]
-        notes = [row for row in note_rows if row["slot"] not in ambiguous] if authored else []
-        if isinstance(conversation_history, (list, tuple)):
-            for index in range(len(conversation_history) - 1, -1, -1):
-                entry = conversation_history[index]
-                if isinstance(entry, Mapping) and entry.get("role") == "user":
-                    conversation_history = conversation_history[:index + 1]
-                    break
-        persona_name = self._persona_name
-        recent = (
-            _recent_dialogue(conversation_history, persona_name=persona_name)
-            if persona_name else _recent_dialogue(conversation_history)
-        )
-        known_lines, known_map, known_slots = _known_item_lines(known)
-        note_lines, note_map, note_slots = _known_item_lines(notes)
-        known_lines.extend(note_lines)
-        known_map.update(note_map)
-        known_slots.update(note_slots)
-        known_dates = {}
-        for row in (*known, *notes):
-            slot = str(row["slot"] or "")
-            if slot not in known_slots:
-                continue
-            opened = str(row["opened_on"] or "").strip() if _row_has(row, "opened_on") else ""
-            if opened:
-                known_dates[slot] = opened
-        raw = daily_semantics.call_llm(
-            model, message=model_text, recent=recent, known_items=known_lines,
-            timeout=DAILY_SEMANTIC_TIMEOUT, max_tokens=DAILY_SEMANTIC_MAX_TOKENS,
-            assistant=assistant_safe, elsewhere=elsewhere, meme=meme,
-            persona_name=persona_name, authored=authored,
-        )
-        if raw is None:
-            raise _DailyExtractionError("model_failed")
-        items = daily_semantics.parse_items(raw)
-        if items is None:
-            raise _DailyExtractionError("invalid_model_output")
-        sources = daily_semantics.Sources(
-            message=model_text,
-            known_map=known_map,
-            known_slots=known_slots,
-            known_dates=known_dates,
-            authored_message=authored,
-        )
-        validation = validate_candidates(items, sources=sources, today=today)
-        return _DailyExtraction(
-            decisions=tuple(self._semantic_items_to_decisions(validation.items, known_map)),
-            checked=True,
-            error="validation_rejected" if validation.rejected else "",
-            entries=_entry_versions(rows),
-        )
-
-    @staticmethod
-    def _semantic_items_to_decisions(
-        items: Sequence[SemanticItem], known_map: dict[str, str],
-    ) -> list[_Decision]:
-        out: list[_Decision] = []
-        for item in items:
-            text = str(item.text or "").strip()
-            expires = item.expires_on
-            if item.action == "close":
-                kind = known_map.get(item.target_slot, item.kind)
-                out.append(_Decision(kind, item.target_slot, "clear", "", item.quote))
-                continue
-            if item.kind == KIND_FACT and (
-                _CHAT_META.fullmatch(text) or _is_second_person_clause(text)
-            ):
-                continue
-            if not text:
-                continue
-            if _looks_secret(text) or _is_system_injection(text):
-                continue
-            if item.action == "update":
-                kind = known_map.get(item.target_slot, item.kind)
-                action = "update" if kind == KIND_PRIVATE_NOTE else "set"
-                out.append(_Decision(kind, item.target_slot, action, text, item.quote, expires, topics=item.topics))
-                continue
-            slot = _semantic_slot(item, text)
-            out.append(_Decision(item.kind, slot, "set", text, item.quote, expires, topics=item.topics))
-        return sorted(out, key=lambda decision: decision.kind == KIND_PRIVATE_NOTE and decision.action == "update")
-
-    def _daily_source_allows(self, sender_id: str) -> bool:
-        try:
-            scope = current_chat_scope()
-            if not isinstance(scope, ChatScope) or scope.visibility != "private":
-                visibility = (
-                    scope.visibility
-                    if isinstance(scope, ChatScope)
-                    and scope.visibility in {"unknown", "public", "local"}
-                    else "invalid"
-                )
-                logger.warning("sanae_mem: daily source rejected (scope_visibility=%s)", visibility)
-                return False
-            identity = self._sqlite.read_optional(
-                lambda conn: resolve_chat_identity(scope, self._config, connection=conn)
-            )
-            if not isinstance(identity, ChatIdentity) or not identity.maintainer:
-                logger.warning("sanae_mem: daily source rejected (non_maintainer_identity)")
-                return False
-            daily_owner_key = self._current_binding().owner_key
-            if not daily_owner_key or identity.private_owner_key != daily_owner_key:
-                logger.warning("sanae_mem: daily source rejected (owner_key_mismatch)")
-                return False
-            source = current_source_record(maintainer=identity.maintainer, scope=scope)
-            if not isinstance(source, dict) or str(source.get("kind") or "") != "maintainer":
-                if source is None:
-                    source_kind = "missing"
-                elif isinstance(source, dict):
-                    raw_kind = str(source.get("kind") or "")
-                    source_kind = (
-                        raw_kind
-                        if raw_kind in {"external_user", "group_member", "self", "video", "unknown"}
-                        else "invalid"
+        today = sleep_day_iso(receipt.delivered_at)
+        snapshot_rows = None
+        decisions: list[_Decision] = []
+        error = ""
+        if _semantic_eligible(message):
+            try:
+                rows = self._sqlite.read(
+                    lambda conn: (
+                        None
+                        if _past_delivery_day(conn, configured_scope[0], today)
+                        else conn.execute(
+                            _EXTRACTION_ROWS, (*configured_scope, today, today)
+                        ).fetchall()
                     )
-                else:
-                    source_kind = "invalid"
-                logger.warning("sanae_mem: daily source rejected (source_kind=%s)", source_kind)
-                return False
-            if sender_id and not identity_matches((scope.actor, scope.actor_alt), sender_id):
-                logger.warning("sanae_mem: daily source rejected (sender_mismatch)")
-                return False
-            author = str(source.get("author_id") or "").strip()
-            if not author or not identity_matches((scope.actor, scope.actor_alt), author):
-                logger.warning("sanae_mem: daily source rejected (author_mismatch)")
-                return False
-            scope_platform = str(scope.platform or "").strip().lower()
-            source_platform = str(source.get("platform") or "").strip().lower()
-            if not scope_platform or not source_platform or source_platform != scope_platform:
-                logger.warning("sanae_mem: daily source rejected (platform_mismatch)")
-                return False
-        except (sqlite3.Error, RuntimeError, TypeError, ValueError, KeyError) as exc:
-            logger.warning("sanae_mem: daily source check failed (%s)", type(exc).__name__)
-            return False
-        return True
+                )
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "sanae_mem: daily state read failed (%s)", type(exc).__name__
+                )
+                error = "db_read_failed"
+            else:
+                if rows is None:
+                    return ""
+                try:
+                    model = self._runtime.runtime_llm()
+                    if model is None:
+                        raise ExtractionError("model_failed")
+                    note = completion.plugin_user_context
+                    memes = () if note else snapshot.inbound_memes
+                    if not note and snapshot.self_utterances:
+                        note = "\n".join(
+                            (SELF_UTTERANCE_MARKER, *snapshot.self_utterances)
+                        )
+                    decisions, rejected = extract_daily_decisions(
+                        model,
+                        message,
+                        rows,
+                        today,
+                        persona=self._runtime.settings.persona.name.strip(),
+                        authored=authored,
+                        context=(receipt, note, memes, media),
+                    )
+                    snapshot_rows = rows
+                    if rejected:
+                        error = "validation_rejected"
+                except ExtractionError as exc:
+                    logger.warning("sanae_mem: daily semantics skipped (%s)", exc)
+                    error = str(exc)
+        if media:
+            decisions.insert(
+                0,
+                _Decision(
+                    KIND_FACT, "media:image:" + today, "set", _IMAGE_ONLY_TEXT, ""
+                ),
+            )
+        try:
+            recorded = self._apply(
+                configured_scope,
+                decisions,
+                today,
+                receipt.session_id,
+                authorized=authorized,
+                snapshot=snapshot_rows,
+                turn_id=receipt.turn_id,
+            )
+        except (sqlite3.Error, DailyWriteRejected) as exc:
+            logger.warning(
+                "sanae_mem: daily_context write failed (%s)", type(exc).__name__
+            )
+            return self._report_delivery(error="db_write_failed")
+        if recorded is None:
+            return self._report_delivery(error="identity_rejected")
+        return (
+            self._report_delivery(error=error, recorded=recorded)
+            if (error or snapshot_rows is not None)
+            else ""
+        )
 
-    def render_maintainer_daily_facts(self, *, now: float | datetime | None = None) -> str:
-        scope = self._current_binding().scope
-        if scope is None or not self._sqlite.is_open:
+    def _report_delivery(self, *, error: str, recorded: bool = False) -> str:
+        stage = (
+            "daily_failed" if error else "daily_recorded" if recorded else "daily_noop"
+        )
+        self._runtime.status_store.write_maintenance(
+            "daily_context", ok=not error, stage=stage, error=error, track_recovery=True
+        )
+        return error
+
+    def render_maintainer_daily_facts(
+        self, *, now: float | datetime | None = None
+    ) -> str:
+        scope = self._scope()
+        if not all(scope) or not self._sqlite.is_open:
             return ""
         try:
-            return self._daily_state.render(scope, sleep_day_iso(now), now=now)
+            return self.render(scope, sleep_day_iso(now), now=now)
         except (sqlite3.Error, RuntimeError) as exc:
-            logger.warning("sanae_mem: daily_context render failed (%s)", type(exc).__name__)
+            logger.warning(
+                "sanae_mem: daily_context render failed (%s)", type(exc).__name__
+            )
             return ""
-
-    def active_curiosity_thread_items(
-        self, *, today: str | None = None,
-    ) -> tuple[CuriosityThreadItem, ...]:
-        """Structured open curiosity threads for Step-3 TurnStateSnapshot."""
-        scope = self._current_binding().scope
-        if scope is None:
-            return ()
-        day = today or sleep_day_iso()
-        rows = self._daily_state.list_active_daily_entries(
-            owner_key=scope[0], profile_key=scope[1], today=day,
-        )
-        return active_curiosity_items(rows, day)
-
-    def active_curiosity_threads(self, *, today: str | None = None) -> list[str]:
-        """她自己留着待空闲时查一查的好奇心小尾巴（不进每轮聊天尾注）。"""
-        return [item.text for item in self.active_curiosity_thread_items(today=today)]
 
     def record_video_curiosity(
-        self, title: str, content: str, *, session_id: str = "", today: str | None = None,
-    ) -> DailyTurnResult:
-        """Extract at most one OPEN_THREAD curiosity when she finishes watching a video."""
-        model = self._current_model()
-        if model is None or not self._sqlite.is_open:
-            return DailyTurnResult()
-        binding = self._current_binding()
-        active_session = session_id or binding.session_id
-        scope = binding.scope
-        if scope is None:
-            return DailyTurnResult()
-        day = today or sleep_day_iso()
-        material = _model_safe_text(_normalize_input(f"《{title}》：{content}"))
+        self,
+        title: str,
+        content: str,
+        *,
+        session_id: str = "",
+        today: str | None = None,
+    ) -> None:
+        model = self._runtime.runtime_llm()
+        scope = self._scope()
+        if model is None or not self._sqlite.is_open or not all(scope):
+            return
+        material = _model_safe_text(f"《{title}》：{content}")
         if not material or _RECORD_SUPPRESSION.search(material):
-            return DailyTurnResult()
-        owner, profile = scope
-        def failure(stage: str, error: str) -> DailyTurnResult:
-            logger.warning("sanae_mem: video curiosity %s failed (%s)", stage, error)
+            return
+        active_session = session_id or self._runtime.session_id
+        day = today or sleep_day_iso()
+
+        def finish(stage: str, *, error: str = "") -> None:
+            if error:
+                logger.warning(
+                    "sanae_mem: video curiosity %s failed (%s)", stage, error
+                )
             if (db_path := self._sqlite.db_path) is not None:
                 write_component_status(
-                    db_path.parent, "video_curiosity", ok=False, stage=stage,
-                    error=error, session_id=active_session, track_recovery=True, transport=True,
-                )
-            return DailyTurnResult(error=error, checked=True)
-
-        try:
-            def _load_thread_snapshot(_conn: sqlite3.Connection) -> tuple[bool, list[sqlite3.Row]]:
-                stats = self._daily_state.daily_active_stats(owner_key=owner, profile_key=profile)
-                if stats["counts"].get(KIND_THREAD, 0) >= MAX_OPEN_THREADS:
-                    return True, []
-                return False, self._daily_state.list_active_daily_entries(
-                    owner_key=owner, profile_key=profile, today=day,
+                    db_path.parent,
+                    "video_curiosity",
+                    ok=not error,
+                    stage=stage,
+                    error=error,
+                    session_id=active_session,
+                    track_recovery=True,
+                    transport=True,
                 )
 
-            at_limit, rows = self._sqlite.read(_load_thread_snapshot)
-            if at_limit:
-                return DailyTurnResult()
-        except (sqlite3.Error, OSError) as exc:
-            return failure("read", type(exc).__name__)
-        known = [row for row in rows if str(row["kind"]) == KIND_THREAD]
-        known_lines, known_map, known_slots = _known_item_lines(known)
-        raw = daily_semantics.call_video_curiosity_llm(
-            model, material=material, known_items=known_lines,
-            timeout=DAILY_SEMANTIC_TIMEOUT, max_tokens=240,
-        )
-        parsed = daily_semantics.parse_items(raw)
-        if parsed is None:
-            return failure("extract", "model_unavailable" if raw is None else "invalid_model_output")
-        items = [
-            item for item in parsed
-            if str(item.get("kind") or "").upper() == KIND_THREAD
-            and str(item.get("action") or "set").lower() == "set"
-        ]
-        sources = daily_semantics.Sources(
-            message=material,
-            known_map=known_map, known_slots=known_slots,
-        )
-        validated = validate_candidates(items, sources=sources, today=day).items
-        book_title = f"《{str(title or '').strip('《》 ')}》" if str(title or "").strip("《》 ") else ""
-        decisions = []
-        for d in self._semantic_items_to_decisions(validated, known_map):
-            if d.kind == KIND_THREAD and d.action == "set":
-                quote = d.quote or ""
-                if book_title and book_title not in quote and book_title not in (d.text or ""):
-                    quote = f"{book_title} {quote}".strip()
-                decisions.append(_Decision(d.kind, d.slot, d.action, d.text, quote, d.expires_on))
-                break
-        if not decisions:
-            if (db_path := self._sqlite.db_path) is not None:
-                write_component_status(
-                    db_path.parent, "video_curiosity", ok=True, stage="check",
-                    session_id=active_session, track_recovery=True, transport=True,
-                )
-            return DailyTurnResult(checked=True)
         try:
-            with self._sqlite.transaction():
-                recorded = self._daily_state.apply(scope, decisions, day, active_session)
-        except (sqlite3.Error, OSError, DailyWriteRejected) as exc:
-            return failure("write", type(exc).__name__)
-        if (db_path := self._sqlite.db_path) is not None:
-            write_component_status(
-                db_path.parent, "video_curiosity", ok=True, stage="write",
-                session_id=active_session, track_recovery=True, transport=True,
+            rows = self._sqlite.fetchall(
+                _ACTIVE_ROWS + "AND kind=? ORDER BY entry_id", (*scope, KIND_THREAD)
             )
-        return DailyTurnResult(recorded=recorded, checked=True)
+        except (sqlite3.Error, OSError) as exc:
+            return finish("read", error=type(exc).__name__)
+        if len(rows) >= MAX_OPEN_THREADS:
+            return
+        try:
+            decisions, _ = extract_daily_decisions(
+                model,
+                material,
+                rows,
+                day,
+                persona=self._runtime.settings.persona.name.strip(),
+            )
+        except ExtractionError as exc:
+            return finish("extract", error=str(exc))
+        if not decisions:
+            return (
+                finish("check")
+                if scope == self._scope()
+                else finish("write", error="identity_rejected")
+            )
+        decision = decisions[0]
+        book_title = title.strip("《》 ")
+        if book_title:
+            book_title = f"《{book_title}》"
+            if book_title not in decision.quote and book_title not in decision.text:
+                decision = decision._replace(
+                    quote=f"{book_title} {decision.quote}".strip()
+                )
+        try:
+            recorded = self._apply(
+                scope,
+                (decision,),
+                day,
+                active_session,
+                authorized=lambda: scope == self._scope(),
+                snapshot=rows,
+            )
+        except (sqlite3.Error, OSError, DailyWriteRejected) as exc:
+            return finish("write", error=type(exc).__name__)
+        finish("write", error="identity_rejected" if recorded is None else "")
+
+    def _apply(
+        self,
+        scope: tuple[str, str],
+        decisions: Sequence[_Decision],
+        today: str,
+        session_id: str,
+        *,
+        authorized: Callable[[], bool],
+        snapshot: Sequence[sqlite3.Row] | None = None,
+        turn_id: str = "",
+    ) -> bool | None:
+        now = _now_iso()
+        with self._sqlite.transaction() as conn:
+            if not authorized():
+                return None
+            if turn_id and _past_delivery_day(conn, scope[0], today):
+                return False
+            rows = (
+                {
+                    (row["kind"], row["slot"]): row
+                    for row in conn.execute(_EXTRACTION_ROWS, (*scope, today, today))
+                }
+                if decisions
+                else {}
+            )
+            stale: set[tuple[str, str]] = set()
+            if snapshot is not None:
+                before = {
+                    (row["kind"], row["slot"]): (row["entry_id"], row["version"])
+                    for row in snapshot
+                }
+                current = {
+                    key: (row["entry_id"], row["version"]) for key, row in rows.items()
+                }
+                stale = {
+                    key
+                    for key in rows.keys() | before.keys()
+                    if before.get(key) != current.get(key)
+                }
+            conn.execute(
+                "UPDATE daily_context SET status='expired', version=version+1, updated_at=? "
+                "WHERE owner_key=? AND profile_key=? AND status='active' "
+                "AND ((kind='DAILY_FACT' AND opened_on<?) OR (expires_on<>'' AND expires_on<?))",
+                (now, *scope, today, today),
+            )
+            rows = {key: row for key, row in rows.items() if not _expired(row, today)}
+            note_slots = set()
+            if any(decision.kind == KIND_PRIVATE_NOTE for decision in decisions):
+                if not turn_id:
+                    raise DailyWriteRejected("private note missing source turn")
+                note_slots.update(
+                    row["slot"]
+                    for row in conn.execute(
+                        "SELECT slot FROM daily_context WHERE owner_key=? AND profile_key=? "
+                        "AND kind=? AND source_turn=?",
+                        (*scope, KIND_PRIVATE_NOTE, turn_id),
+                    )
+                )
+            changed = False
+            for decision in decisions:
+                kind, slot, action = decision.kind, decision.slot, decision.action
+                key = (kind, slot)
+                if key in stale:
+                    continue
+                row = rows.get(key)
+                source_turn = session_id
+                if kind == KIND_PRIVATE_NOTE:
+                    source_turn = turn_id
+                    if (
+                        action == "set"
+                        and (row is not None or note_slots)
+                        or action != "set"
+                        and slot in note_slots
+                        or action == "update"
+                        and row is None
+                    ):
+                        continue
+                if action == "clear":
+                    if row is not None:
+                        if not _close_entry(
+                            conn,
+                            scope,
+                            row["entry_id"],
+                            row["version"],
+                            now,
+                            kind=kind,
+                        ):
+                            raise DailyWriteRejected("daily_context close conflict")
+                        del rows[key]
+                        changed = True
+                    continue
+
+                text = _scrub_face_tags(decision.text).strip()
+                quote = (
+                    decision.quote
+                    if kind == KIND_PRIVATE_NOTE
+                    else _scrub_face_tags(decision.quote)
+                )
+                if (
+                    kind == KIND_THREAD
+                    and (not text or _ROUTINE.search(text))
+                    or _looks_secret(text)
+                    or _looks_secret(quote)
+                ):
+                    continue
+                if kind == KIND_THREAD and row is None:
+                    for candidate_key, candidate in rows.items():
+                        if candidate_key[0] != KIND_THREAD:
+                            continue
+                        candidate_text = candidate["text"]
+                        candidate_quote = candidate["source_quote"]
+                        if (
+                            _shares_content(text, candidate_text)
+                            or _shares_content(quote, candidate_quote)
+                            or _thread_same_topic(
+                                f"{text} {quote}", f"{candidate_text} {candidate_quote}"
+                            )
+                        ):
+                            key, row = candidate_key, candidate
+                            break
+                    if key in stale:
+                        continue
+                expires = _resolve_daily_expiry(decision, row, today)
+                if row is None:
+                    if not text or (
+                        kind == KIND_THREAD
+                        and sum(k == KIND_THREAD for k, _ in rows) >= MAX_OPEN_THREADS
+                    ):
+                        continue
+                    rows[key] = _insert_entry(
+                        conn,
+                        scope,
+                        decision._replace(
+                            slot=key[1], text=text, quote=quote, expires_on=expires
+                        ),
+                        today=today,
+                        now=now,
+                        source_turn=source_turn,
+                        author="maintainer",
+                    )
+                else:
+                    if not text:
+                        raise DailyWriteRejected("daily_context update not storable")
+                    if (
+                        row["text"] == text
+                        and (row["expires_on"] or None) == expires
+                        and (
+                            kind != KIND_PRIVATE_NOTE
+                            or tuple(json.loads(row["topics"])) == decision.topics
+                        )
+                        and _row_source(row) == decision.source_kind
+                    ):
+                        continue
+                    version = (row["entry_id"], *scope, row["version"])
+                    conn.execute(
+                        f"INSERT INTO daily_context ({_ENTRY_FIELDS}, status, version, created_at, updated_at) "
+                        f"SELECT {_ENTRY_FIELDS}, 'superseded', version, created_at, updated_at "
+                        f"FROM daily_context WHERE {_ENTRY_VERSION}",
+                        version,
+                    )
+                    updated = conn.execute(
+                        f"UPDATE daily_context SET text=?, opened_on=?, expires_on=?, source_quote=?, "
+                        f"source_turn=?, source_kind=?, topics=?, version=version+1, updated_at=? "
+                        f"WHERE {_ENTRY_VERSION} RETURNING *",
+                        (
+                            text,
+                            row["opened_on"] if kind == KIND_THREAD else today,
+                            expires,
+                            quote,
+                            source_turn,
+                            decision.source_kind,
+                            json.dumps(decision.topics, ensure_ascii=False),
+                            now,
+                            *version,
+                        ),
+                    ).fetchone()
+                    if updated is None:
+                        raise DailyWriteRejected("daily_context update conflict")
+                    rows[key] = updated
+                if kind == KIND_PRIVATE_NOTE:
+                    note_slots.add(slot)
+                changed = True
+            return changed
+
+    def open_daily_entry(
+        self,
+        *,
+        owner_key: str,
+        profile_key: str,
+        kind: str,
+        slot: str,
+        text: str,
+        opened_on: str,
+        now: str,
+        expires_on: str | None = None,
+        source_quote: str = "",
+        source_turn: str = "",
+        source_kind: str = "statement",
+        author_kind: str = "unknown",
+        topics: tuple[str, ...] = (),
+        source_ref: str = "",
+    ) -> int | None:
+        if not owner_key or not profile_key:
+            return None
+        return self._sqlite.write(
+            lambda conn: _insert_entry(
+                conn,
+                (owner_key, profile_key),
+                _Decision(
+                    kind,
+                    slot,
+                    "set",
+                    text,
+                    source_quote,
+                    expires_on,
+                    source_kind,
+                    topics,
+                ),
+                today=opened_on,
+                now=now,
+                source_turn=source_turn,
+                author=author_kind,
+                source_ref=source_ref,
+            )["entry_id"]
+        )
+
+    def curiosity_threads(
+        self,
+        scope: TurnScope,
+        day: str,
+        *,
+        observed: Sequence[tuple[int, int]] | None = None,
+    ) -> tuple[CuriosityThreadItem, ...]:
+        rows = self._sqlite.fetchall(
+            _ACTIVE_ROWS
+            + "AND kind=? AND COALESCE(NULLIF(expires_on,''),?)>=? ORDER BY entry_id",
+            (scope.write_owner_key, scope.profile_key, KIND_THREAD, day, day),
+        )
+        items = {
+            (row["entry_id"], row["version"]): CuriosityThreadItem(
+                thread_id=f"daily:{row['entry_id']}",
+                version=row["version"],
+                text=row["text"].strip(),
+                opened_on=row["opened_on"] or "",
+                expires_on=row["expires_on"] or "",
+                status="active",
+            )
+            for row in rows
+            if row["text"].strip()
+        }
+        if observed is None:
+            return tuple(items.values())
+        return tuple(items[identity] for identity in observed if identity in items)
+
+    def settle_free_think(
+        self,
+        turn: TurnScope,
+        *,
+        day: date,
+        share: PrivateShareSeed | None,
+        threads: Sequence[tuple[int, int]],
+    ) -> bool:
+        scope = turn.write_owner_key, turn.profile_key
+        now = _now_iso()
+        written = False
+        with self._sqlite.transaction() as conn:
+            if share is not None:
+                if (
+                    not all(scope)
+                    or scope[0] != self._runtime.daily_owner_key
+                    or not turn.turn_id.strip()
+                    or not share.text.strip()
+                    or not share.source_quote.strip()
+                    or not share.source_ref.strip()
+                    or not share.topics
+                    or any(
+                        _looks_secret(text)
+                        for text in (share.text, share.source_quote, share.source_ref)
+                    )
+                    or _is_system_injection(share.text)
+                ):
+                    raise DailyWriteRejected(
+                        "private share missing trusted scope or evidence"
+                    )
+                seen = conn.execute(
+                    "SELECT 1 FROM daily_context WHERE owner_key=? AND profile_key=? "
+                    "AND kind=? AND source_turn=?",
+                    (*scope, KIND_PRIVATE_SHARE, turn.turn_id),
+                ).fetchone()
+                if seen is None:
+                    _insert_entry(
+                        conn,
+                        scope,
+                        _Decision(
+                            KIND_PRIVATE_SHARE,
+                            f"share:{share.material_kind}:{turn.turn_id}",
+                            "set",
+                            share.text,
+                            share.source_quote,
+                            (
+                                day + timedelta(days=PRIVATE_CUE_TTL_DAYS - 1)
+                            ).isoformat(),
+                            SOURCE_INFERENCE
+                            if share.material_kind == "thought"
+                            else SOURCE_STATEMENT,
+                            share.topics,
+                        ),
+                        today=day.isoformat(),
+                        now=now,
+                        source_turn=turn.turn_id,
+                        author="self",
+                        source_ref=share.source_ref,
+                    )
+                    written = True
+            for entry_id, version in threads:
+                if not _close_entry(
+                    conn, scope, entry_id, version, now, kind=KIND_THREAD
+                ):
+                    raise DailyWriteRejected("free-think thread version changed")
+        return written
+
+    def prepare_private_cues(
+        self,
+        commitments: Commitments,
+        snapshot: TurnStateSnapshot,
+        authored_text: str | None,
+        *,
+        now: float,
+        decision_enabled: bool,
+    ) -> PrivateCueOptions:
+        scope = snapshot.scope
+        if (
+            not _verified_scope(scope)
+            or not authored_text
+            or not authored_text.strip()
+            or snapshot.spark is not None
+            or snapshot.mood is None
+        ):
+            return PrivateCueOptions()
+        axes = snapshot.mood.axes
+        relaxed = (
+            axes.private is not None
+            and axes.private.defense < 20
+            and not axes.private.conflict
+            and axes.head.mood >= -15
+            and axes.head.focus_out >= 35
+            and axes.head.tension in {"relaxed", "play"}
+        )
+        if not (axes.private_recall_open if decision_enabled else relaxed):
+            return PrivateCueOptions()
+        candidates: list[PrivateCue] = []
+        if scope.scene == "private_maintainer" and scope.is_maintainer:
+            rows = self._sqlite.fetchall(
+                _ACTIVE_ROWS + "AND kind=? AND expires_on>=? ORDER BY entry_id DESC",
+                (
+                    scope.write_owner_key,
+                    scope.profile_key,
+                    KIND_PRIVATE_NOTE,
+                    sleep_day_iso(now),
+                ),
+            )
+            for row in rows:
+                candidates.append(
+                    PrivateCue(
+                        kind="note",
+                        entry_id=int(row["entry_id"]),
+                        version=int(row["version"]),
+                        owner_key=scope.write_owner_key,
+                        text=str(row["text"]),
+                        topics=private_topics(json.loads(row["topics"])),
+                    )
+                )
+        candidates.extend(
+            commitments.private_probe_candidates(
+                current_owner=scope.write_owner_key,
+                now=shanghai_datetime(now),
+            )
+        )
+        if not candidates:
+            return PrivateCueOptions()
+        worded = authored_text.casefold()
+        literal_cue = next(
+            (
+                cue
+                for cue in candidates
+                if (
+                    (
+                        cue.kind == "note"
+                        and any(topic.casefold() in worded for topic in cue.topics)
+                    )
+                    or (
+                        cue.kind == "commitment"
+                        and _thread_same_topic(cue.text, authored_text)
+                    )
+                )
+            ),
+            None,
+        )
+        if literal_cue is not None:
+            return PrivateCueOptions(literal=literal_cue)
+        if not relaxed or axes.head.tension != "play" or axes.head.focus_out < 65:
+            return PrivateCueOptions()
+        try:
+            spacing = self._sqlite.fetchone(
+                "SELECT intervening_turns FROM private_cue_spacing WHERE profile_key=? AND owner_key=?",
+                (scope.profile_key, scope.write_owner_key),
+            )
+        except sqlite3.OperationalError as exc:
+            # A read-only worker can open v8 before the writable worker has migrated it.
+            if (
+                exc.sqlite_errorcode == sqlite3.SQLITE_ERROR
+                and "no such table: private_cue_spacing" in str(exc)
+            ):
+                return PrivateCueOptions()
+            raise
+        if (
+            spacing is None
+            or len(json.loads(spacing["intervening_turns"])) >= _INTERVENING_TURNS
+        ):
+            return PrivateCueOptions(fallback=candidates[0])
+        return PrivateCueOptions()
+
+    def settle_private_cue(
+        self,
+        commitments: Commitments,
+        snapshot: TurnStateSnapshot,
+        completion: ChatDeliveryCompletion,
+    ) -> None:
+        receipt = completion.receipt
+        scope = snapshot.scope
+        if (
+            not _verified_scope(scope)
+            or not receipt.turn_id
+            or receipt.turn_id != scope.turn_id
+            or not isfinite(receipt.delivered_at)
+            or receipt.delivered_at <= 0
+            or not receipt.delivered_text.strip()
+        ):
+            return
+        cue = snapshot.private_cue
+        owner, profile = scope.write_owner_key, scope.profile_key
+        with self._sqlite.transaction() as conn:
+            spacing = conn.execute(
+                "SELECT turn_id, delivered_at, intervening_turns FROM private_cue_spacing "
+                "WHERE profile_key=? AND owner_key=?",
+                (profile, owner),
+            ).fetchone()
+            turn_id = receipt.turn_id
+            at = receipt.delivered_at
+            if spacing is not None and (
+                at < spacing["delivered_at"] or turn_id == spacing["turn_id"]
+            ):
+                return
+            intervening = (
+                json.loads(spacing["intervening_turns"]) if spacing is not None else []
+            )
+            if turn_id in intervening:
+                return
+            consumed = False
+            if (
+                cue is not None
+                and not snapshot.snapshot_unavailable
+                and 0 < snapshot.captured_at <= at
+            ):
+                if cue.kind == "commitment":
+                    consumed = commitments.consume_private_probe(
+                        cue,
+                        current_owner=owner,
+                        turn_id=turn_id,
+                        delivered_at=shanghai_datetime(receipt.delivered_at),
+                    )
+                elif scope.is_maintainer and cue.owner_key == owner:
+                    consumed = _close_entry(
+                        conn,
+                        (owner, profile),
+                        cue.entry_id,
+                        cue.version,
+                        _now_iso(),
+                        kind=KIND_PRIVATE_NOTE,
+                    )
+            if consumed:
+                conn.execute(
+                    "INSERT INTO private_cue_spacing(profile_key, owner_key, turn_id, delivered_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(profile_key, owner_key) DO UPDATE SET turn_id=excluded.turn_id, "
+                    "delivered_at=excluded.delivered_at, intervening_turns='[]'",
+                    (profile, owner, turn_id, at),
+                )
+            elif spacing is not None and len(intervening) < _INTERVENING_TURNS:
+                conn.execute(
+                    "UPDATE private_cue_spacing SET intervening_turns=? WHERE profile_key=? AND owner_key=?",
+                    (json.dumps([*intervening, turn_id]), profile, owner),
+                )
+
+    def close_thread(
+        self,
+        *,
+        owner_key: str,
+        profile_key: str,
+        entry_id: int,
+        version: int,
+        opened_on: str,
+        now: str,
+    ) -> Literal["closed", "already_closed", "conflict"]:
+        scope = (owner_key, profile_key)
+        with self._sqlite.transaction() as conn:
+            if _close_entry(conn, scope, entry_id, version, now, kind=KIND_THREAD):
+                return "closed"
+            if (
+                conn.execute(
+                    "SELECT 1 FROM daily_context WHERE owner_key=? AND profile_key=? "
+                    "AND kind=? AND entry_id=? AND version=? AND opened_on=? AND status='closed'",
+                    (*scope, KIND_THREAD, entry_id, version + 1, opened_on),
+                ).fetchone()
+                is not None
+            ):
+                return "already_closed"
+            return "conflict"
+
+    def render(
+        self,
+        scope: tuple[str, str],
+        today: str,
+        *,
+        now: float | datetime | None = None,
+    ) -> str:
+        owner, profile = scope
+        rows = self._sqlite.fetchall(
+            "SELECT * FROM daily_context WHERE owner_key=? AND profile_key=? "
+            "AND status='active' AND opened_on=? AND kind IN (?,?) ORDER BY entry_id",
+            (owner, profile, today, KIND_CONSTRAINT, KIND_FACT),
+        )
+
+        now_dt = shanghai_datetime(now)
+
+        def stale_short_lived(row: Any, text: str) -> bool:
+            if not is_short_lived_daily_activity(text):
+                return False
+            stamp = str(row["updated_at"] or row["created_at"] or "").strip()
+            if not stamp:
+                return False
+            try:
+                updated_dt = shanghai_datetime(
+                    datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                )
+            except ValueError:
+                return False
+            return (now_dt - updated_dt).total_seconds() > SHORT_LIVED_DAILY_TTL_SECONDS
+
+        def rank(row: sqlite3.Row) -> tuple[int, int, int]:
+            if row["kind"] == KIND_CONSTRAINT:
+                return (0, 0, row["entry_id"])
+            if _row_source(row) == SOURCE_INFERENCE:
+                return (2, 0, row["entry_id"])
+            return (1, *_fact_rank(row))
+
+        lines: list[str] = []
+        for row in sorted(rows, key=rank):
+            text = str(row["text"] or "").strip()
+            if not text or stale_short_lived(row, text):
+                continue
+            if row["kind"] == KIND_FACT and _row_source(row) == SOURCE_INFERENCE:
+                basis = str(row["source_quote"] or "").strip()[:MAX_BASIS_CHARS]
+                qualifier = f"未确认；依据「{basis}」" if basis else "未确认"
+                lines.append(f"· {text}（{qualifier}）")
+            elif not _view_noise(text):
+                prefix = "眼下：" if row["kind"] == KIND_CONSTRAINT else ""
+                lines.append(f"· {prefix}{text}")
+        visible: list[str] = []
+        remaining = MAX_BLOCK_TEXT_CHARS
+        for line in lines:
+            size = len(line) + bool(visible)
+            if size <= remaining:
+                visible.append(line)
+                remaining -= size
+        return "\n".join(visible)
+
+    def recall_entries(
+        self,
+        *,
+        owner_key: str,
+        profile_key: str,
+        since: str,
+    ) -> list[sqlite3.Row]:
+        """Read-only daily rows for association; scoped owner+profile required.
+
+        Includes active/closed/expired rows (not the superseded old versions) so a
+        closed exam or an old work state can still be understood as history. It
+        never writes and never treats a daily row as a real-world ongoing state.
+        `OPEN_THREAD` is her own first-person curiosity, not a fact about him, so it
+        never enters association recall (read it in the curiosity queue).
+        """
+        assert self._sqlite.is_open
+        if not (owner_key and profile_key and since):
+            return []
+        since_date = str(since)[:10]
+        return self._sqlite.fetchall(
+            "SELECT * FROM daily_context WHERE owner_key=? AND profile_key=? "
+            "AND status<>'superseded' AND kind NOT IN ('OPEN_THREAD','PRIVATE_NOTE','PRIVATE_SHARE') "
+            "AND (created_at>=? OR opened_on>=?) "
+            "ORDER BY COALESCE(updated_at, created_at, opened_on) DESC, entry_id DESC",
+            (owner_key, profile_key, str(since), since_date),
+        )
+
+
+@dataclass(frozen=True)
+class PrivateShareSeed:
+    text: str
+    source_quote: str
+    source_ref: str
+    topics: tuple[str, ...]
+    material_kind: Literal["finding", "thought"]
+
+
+class DailyWriteRejected(RuntimeError):
+    pass
+
+
+_ACTIVE_ROWS = """
+    SELECT * FROM daily_context
+    WHERE owner_key=? AND profile_key=? AND status='active'
+"""
+
+_EXTRACTION_ROWS = (
+    _ACTIVE_ROWS
+    + """
+    AND (kind IN ('ACTIVE_CONSTRAINT', 'OPEN_THREAD')
+        OR (kind='DAILY_FACT' AND opened_on=?)
+        OR (kind='PRIVATE_NOTE' AND expires_on>=?))
+    ORDER BY CASE kind WHEN 'ACTIVE_CONSTRAINT' THEN 0 WHEN 'OPEN_THREAD' THEN 1
+        WHEN 'DAILY_FACT' THEN 2 ELSE 3 END,
+        CASE WHEN kind='PRIVATE_NOTE' THEN -entry_id ELSE entry_id END
+"""
+)
+
+
+_ENTRY_FIELDS = (
+    "owner_key, profile_key, kind, slot, text, opened_on, expires_on, "
+    "source_quote, source_turn, source_kind, author_kind, topics, source_ref"
+)
+
+_ENTRY_VERSION = """
+    entry_id=? AND owner_key=? AND profile_key=? AND version=? AND status='active'
+"""
+
+
+def _past_delivery_day(conn: sqlite3.Connection, owner: str, day: str) -> bool:
+    latest = conn.execute(
+        "SELECT MAX(delivered_at) FROM session_reply_watermarks WHERE owner_key=?",
+        (owner,),
+    ).fetchone()[0]
+    return latest is not None and sleep_day_iso(latest) > day
+
+
+def _expired(row: sqlite3.Row, today: str) -> bool:
+    return bool(row["expires_on"] and row["expires_on"] < today)
+
+
+def _insert_entry(
+    conn: sqlite3.Connection,
+    scope: tuple[str, str],
+    decision: _Decision,
+    *,
+    today: str,
+    now: str,
+    source_turn: str,
+    author: str,
+    source_ref: str = "",
+) -> sqlite3.Row:
+    return conn.execute(
+        f"INSERT INTO daily_context ({_ENTRY_FIELDS}, status, version, created_at, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'active',1,?,?) RETURNING *",
+        (
+            *scope,
+            decision.kind,
+            decision.slot,
+            decision.text,
+            today,
+            decision.expires_on,
+            decision.quote,
+            source_turn,
+            decision.source_kind,
+            author,
+            json.dumps(decision.topics, ensure_ascii=False),
+            source_ref,
+            now,
+            now,
+        ),
+    ).fetchone()
+
+
+def _close_entry(
+    conn: sqlite3.Connection,
+    scope: tuple[str, str],
+    entry_id: int,
+    version: int,
+    now: str,
+    *,
+    kind: str,
+) -> bool:
+    return (
+        conn.execute(
+            f"UPDATE daily_context SET status='closed', version=version+1, updated_at=? "
+            f"WHERE {_ENTRY_VERSION} AND kind=?",
+            (now, entry_id, *scope, version, kind),
+        ).rowcount
+        == 1
+    )
+
+
+def _verified_scope(scope: TurnScope) -> bool:
+    return (
+        scope.scene in {"private_maintainer", "private_external"}
+        and not scope.is_delegated_child
+        and bool(scope.profile_key and scope.write_owner_key)
+        and bool(
+            scope.chat.platform
+            and scope.chat.chat_id
+            and (scope.chat.actor or scope.chat.actor_alt)
+        )
+        and scope.chat.is_bot is not True
+    )
+
+
+@dataclass(frozen=True)
+class PrivateCueOptions:
+    literal: PrivateCue | None = None
+    fallback: PrivateCue | None = None

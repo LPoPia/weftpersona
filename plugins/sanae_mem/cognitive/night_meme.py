@@ -2,21 +2,27 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import groupby
+from operator import itemgetter
 
-from .daily_inputs import _looks_secret, _redact_secrets
-from .state.flash import StateFlashModel
-from .state.contracts import ChatDeliveryCompletion, TurnScope
-from ..domains.memes import MemeStore, ReviewedPrivateMeme
-from ..governance.account_binding import owner_decision, read_owners
+from ..domains.memes import NIGHTLY_MEME_EVIDENCE, NIGHTLY_MEME_SOURCE, MemeStore
+from ..governance.account_binding import (
+    BindingMap,
+    historical_owners,
+    maintainer_anchor,
+    owner_decision,
+    read_mapping,
+)
 from ..governance.memory_axis import DeliveredExchangeProof
-from ..infra.auxiliary import TextReply, complete_simple, try_load_braced_json
 from ..infra.clock import sleep_day_iso
 from ..infra.event_fields import parse_source
-from ..storage.sqlite_facade import SqliteFacade
-
+from ..storage.database import SqliteFacade, owner_predicate
+from .daily_inputs import _looks_secret, _redact_secrets
+from .state.contracts import ChatDeliveryCompletion, TurnScope
+from .state.flash import StateFlashModel, request_state_flash
 
 NIGHTLY_MEME_PROMPT = (
     "核对双方是否在三个不同睡眠日反复谈过同一件亲历的私聊趣事。"
@@ -41,75 +47,83 @@ class NightMemeTarget:
     staged_hint_refs: frozenset[str] = frozenset()
 
 
-@dataclass(frozen=True)
-class NightMemeExchange:
-    id: int
-    sleep_day: str
-    user_quote: str
-    reply_quote: str
-    incoming_message_id: str
-
-
-@dataclass(frozen=True)
-class NightMemeEvent:
-    event_id: int
-    owner_key: str
-    description: str
-    source: str
-    reviewed_through: int
-    exchanges: tuple[NightMemeExchange, ...]
-
-
 def delivered_exchange_proof(
-    scope: TurnScope, completion: ChatDeliveryCompletion,
+    scope: TurnScope,
+    completion: ChatDeliveryCompletion,
 ) -> DeliveredExchangeProof | None:
+    receipt = completion.receipt
+    incoming_id = getattr(receipt, "incoming_message_id", "")
     if (
-        not scope.is_maintainer or scope.is_delegated_child or scope.durable_native_thread
-        or not completion.incoming_message_id or not completion.message_id
-        or not completion.assistant_response
-        or not completion.delivered_text.startswith(completion.assistant_response)
+        not scope.is_maintainer
+        or scope.is_delegated_child
+        or scope.durable_native_thread
+        or not incoming_id
+        or not receipt.message_id
+        or not receipt.clean_text
+        or not receipt.delivered_text.startswith(receipt.clean_text)
     ):
         return None
     user = completion.authored_user_message
-    if user is None or not user.strip() or _looks_secret(user) or _looks_secret(completion.assistant_response):
+    if (
+        user is None
+        or not user.strip()
+        or _looks_secret(user)
+        or _looks_secret(receipt.clean_text)
+    ):
         return None
     return DeliveredExchangeProof(
-        completion.incoming_message_id, completion.message_id, user.strip(), completion.assistant_response,
+        incoming_id,
+        receipt.message_id,
+        user.strip(),
+        receipt.clean_text,
     )
 
 
 def _event_belongs_to_partner(
-    conn: sqlite3.Connection, source: str, target: NightMemeTarget,
+    mapping: BindingMap | None,
+    source: str,
+    target: NightMemeTarget,
 ) -> bool:
     origin = parse_source(source)
     if (
-        origin is None or origin["visibility"] != "private" or origin["certainty"] != "verified"
-        or origin["kind"] not in {"maintainer", "external_user"} or not origin["ref"]
-        or origin["profile"] != target.profile or origin["material_kind"]
+        origin is None
+        or origin["visibility"] != "private"
+        or origin["certainty"] != "verified"
+        or origin["kind"] not in {"maintainer", "external_user"}
+        or not origin["ref"]
+        or origin["profile"] != target.profile
+        or origin["material_kind"]
     ):
         return False
     owner = owner_decision(
-        target.profile, origin["platform"], origin["author_id"], scope_id=origin["scope_id"],
-        config=target.config, connection=conn, anchor=target.owner_key,
+        target.profile,
+        origin["platform"],
+        origin["author_id"],
+        scope_id=origin["scope_id"],
+        config=target.config,
+        load_mapping=lambda: mapping,
+        anchor=target.owner_key,
     )
     return owner.owner == target.owner_key
 
 
 def _read_candidates(
-    sqlite: SqliteFacade, target: NightMemeTarget,
-) -> tuple[NightMemeEvent, ...]:
-    def load(conn: sqlite3.Connection) -> tuple[NightMemeEvent, ...]:
-        owners = read_owners(
-            target.owner_key, config=target.config, connection=conn, profile=target.profile,
+    sqlite: SqliteFacade,
+    target: NightMemeTarget,
+) -> list[list[sqlite3.Row]]:
+    def load(conn: sqlite3.Connection) -> list[list[sqlite3.Row]]:
+        mapping = read_mapping(target.config, connection=conn, profile=target.profile)
+        owners = historical_owners(
+            target.owner_key, maintainer_anchor(target.config), mapping
         )
-        placeholders = ",".join("?" for _ in owners)
-        groups: dict[int, list[sqlite3.Row]] = {}
+        mention_scope, params = owner_predicate(owners)
+        event_scope, _ = owner_predicate(owners, column="e.owner_key")
         rows = conn.execute(
             f"""WITH exchanges AS (
                   SELECT id, event_id, sleep_day, user_quote, assistant_quote,
                          json_extract(evidence_json, '$.private_exchange.incoming_message_id') AS incoming_message_id
                   FROM memory_axis_mentions
-                  WHERE owner_key IN ({placeholders}) AND channel='delivered_remention'
+                  WHERE {mention_scope} AND channel='delivered_remention'
                     AND event_id IS NOT NULL AND sleep_day<=?
                     AND julianday(delivered_at)<=julianday(?)
                     AND user_quote<>'' AND assistant_quote<>''
@@ -125,35 +139,18 @@ def _read_candidates(
                        x.id, x.sleep_day, x.user_quote, x.assistant_quote, x.incoming_message_id
                 FROM due AS d JOIN events AS e ON e.id=d.event_id
                   JOIN exchanges AS x ON x.event_id=e.id
-                WHERE e.owner_key IN ({placeholders}) AND e.blacklist=0
+                WHERE {event_scope} AND e.blacklist=0
                   AND (e.expired_at IS NULL OR e.expired_at='')
                   AND e.night_meme_reviewed_through>=0 AND d.latest_id>e.night_meme_reviewed_through
                 ORDER BY e.id, x.sleep_day, x.id""",
-            (*owners, sleep_day_iso(target.close), target.close.isoformat(), *owners),
+            (*params, sleep_day_iso(target.close), target.close.isoformat(), *params),
         )
-        for row in rows:
-            groups.setdefault(int(row["event_id"]), []).append(row)
-        candidates: list[NightMemeEvent] = []
-        for event_id, exchanges in groups.items():
-            event = exchanges[0]
-            source = str(event["source_context"])
-            if not _event_belongs_to_partner(conn, source, target):
-                continue
-            candidates.append(
-                NightMemeEvent(
-                    event_id=event_id, owner_key=str(event["owner_key"]), source=source,
-                    description=_redact_secrets(str(event["raw"]))[:500],
-                    reviewed_through=int(event["night_meme_reviewed_through"]),
-                    exchanges=tuple(
-                        NightMemeExchange(
-                            int(row["id"]), str(row["sleep_day"]),
-                            str(row["user_quote"]), str(row["assistant_quote"]), str(row["incoming_message_id"]),
-                        )
-                        for row in exchanges
-                    ),
-                )
-            )
-        return tuple(candidates)
+        candidates = []
+        for _, exchanges in groupby(rows, key=itemgetter("event_id")):
+            group = list(exchanges)
+            if _event_belongs_to_partner(mapping, group[0]["source_context"], target):
+                candidates.append(group)
+        return candidates
 
     return sqlite.read(load)
 
@@ -165,90 +162,131 @@ class _MemeDraft:
     mention_ids: tuple[int, int, int]
 
 
-@dataclass(frozen=True)
-class _Review:
-    meme: _MemeDraft | None
-
-
-def _parse_review(response: object, event: NightMemeEvent) -> _Review | None:
-    decoded = try_load_braced_json(response.text) if isinstance(response, TextReply) else (
-        try_load_braced_json(response) if isinstance(response, str) else response
-    )
-    if not isinstance(decoded, Mapping) or "meme" not in decoded:
-        return None
+def _parse_review(
+    decoded: Mapping[str, object],
+    exchanges: Sequence[sqlite3.Row],
+) -> tuple[_MemeDraft | None, bool]:
+    if "meme" not in decoded:
+        return None, False
     meme = decoded["meme"]
     if meme is None:
-        return _Review(None)
+        return None, True
     if not isinstance(meme, Mapping):
-        return None
-    title, meaning, ids = meme.get("title"), meme.get("meaning"), meme.get("mention_ids")
-    if not isinstance(title, str) or not isinstance(meaning, str) or not isinstance(ids, list):
-        return None
+        return None, False
+    title, meaning, ids = (
+        meme.get("title"),
+        meme.get("meaning"),
+        meme.get("mention_ids"),
+    )
+    if (
+        not isinstance(title, str)
+        or not isinstance(meaning, str)
+        or not isinstance(ids, list)
+    ):
+        return None, False
     title, meaning = title.strip(), " ".join(meaning.split())
     if (
         not 2 <= len(title) <= 3
-        or not meaning or _looks_secret(meaning)
-        or len(ids) != 3 or not all(type(item) is int for item in ids)
+        or not meaning
+        or _looks_secret(meaning)
+        or len(ids) != 3
+        or not all(type(item) is int for item in ids)
     ):
-        return None
-    days_by_id = {item.id: item.sleep_day for item in event.exchanges}
-    if not all(item in days_by_id for item in ids) or len({days_by_id[item] for item in ids}) != 3:
-        return None
-    return _Review(_MemeDraft(title, meaning, (ids[0], ids[1], ids[2])))
+        return None, False
+    days_by_id = {item["id"]: item["sleep_day"] for item in exchanges}
+    if (
+        not all(item in days_by_id for item in ids)
+        or len({days_by_id[item] for item in ids}) != 3
+    ):
+        return None, False
+    return _MemeDraft(title, meaning, (ids[0], ids[1], ids[2])), True
 
 
 def _commit_review(
-    sqlite: SqliteFacade, memes: MemeStore, target: NightMemeTarget,
-    event: NightMemeEvent, review: _Review,
+    sqlite: SqliteFacade,
+    memes: MemeStore,
+    target: NightMemeTarget,
+    exchanges: Sequence[sqlite3.Row],
+    draft: _MemeDraft | None,
 ) -> None:
+    event = exchanges[0]
     with sqlite.transaction() as conn:
-        historical_owners = read_owners(
-            target.owner_key, config=target.config, connection=conn, profile=target.profile,
+        mapping = read_mapping(target.config, connection=conn, profile=target.profile)
+        owners = historical_owners(
+            target.owner_key, maintainer_anchor(target.config), mapping
         )
-        if event.owner_key not in historical_owners or not _event_belongs_to_partner(conn, event.source, target):
+        if event["owner_key"] not in owners or not _event_belongs_to_partner(
+            mapping, event["source_context"], target
+        ):
             return
-        watermark = -1 if review.meme else max(item.id for item in event.exchanges)
+        watermark = -1 if draft else max(item["id"] for item in exchanges)
         claim = conn.execute(
             """UPDATE events SET night_meme_reviewed_through=?
                WHERE id=? AND owner_key=? AND night_meme_reviewed_through=?
                  AND blacklist=0 AND (expired_at IS NULL OR expired_at='') AND source_context=?""",
-            (watermark, event.event_id, event.owner_key, event.reviewed_through, event.source),
+            (
+                watermark,
+                event["event_id"],
+                event["owner_key"],
+                event["night_meme_reviewed_through"],
+                event["source_context"],
+            ),
         )
-        if claim.rowcount == 1 and (draft := review.meme) is not None:
-            memes.save_reviewed_private_meme(
-                ReviewedPrivateMeme(
-                    target.owner_key, historical_owners, draft.title, draft.meaning,
-                    event.event_id, draft.mention_ids, target.close,
-                )
+        if claim.rowcount == 1 and draft is not None:
+            stamp = target.close.isoformat(timespec="seconds")
+            memes.save_verified_text(
+                conn,
+                owner_key=target.owner_key,
+                historical_owner_keys=owners,
+                title=draft.title,
+                meaning=draft.meaning,
+                source=NIGHTLY_MEME_SOURCE,
+                source_ref=json.dumps(
+                    {"event_id": event["event_id"], "mention_ids": draft.mention_ids}
+                ),
+                source_time=stamp,
+                evidence_status=NIGHTLY_MEME_EVIDENCE,
+                created_at=stamp,
             )
 
 
 def refresh_nightly_memes(
-    sqlite: SqliteFacade, memes: MemeStore, target: NightMemeTarget, model: StateFlashModel | None,
+    sqlite: SqliteFacade,
+    memes: MemeStore,
+    target: NightMemeTarget,
+    model: StateFlashModel | None,
 ) -> bool:
     complete = True
-    for event in _read_candidates(sqlite, target):
+    for exchanges in _read_candidates(sqlite, target):
         body = {
-            "待核对的私人旧事": event.description,
+            "待核对的私人旧事": _redact_secrets(exchanges[0]["raw"])[:500],
             "不同睡眠日的对话": [
-                {"证据编号": item.id, "睡眠日": item.sleep_day,
-                 "当事人原话摘录": item.user_quote, "我的已送达回复摘录": item.reply_quote,
-                 **({"有图像佐证的梗线索": True} if item.incoming_message_id in target.staged_hint_refs else {})}
-                for item in event.exchanges
+                {
+                    "证据编号": item["id"],
+                    "睡眠日": item["sleep_day"],
+                    "当事人原话摘录": item["user_quote"],
+                    "我的已送达回复摘录": item["assistant_quote"],
+                    **(
+                        {"有图像佐证的梗线索": True}
+                        if item["incoming_message_id"] in target.staged_hint_refs
+                        else {}
+                    ),
+                }
+                for item in exchanges
             ],
         }
-        response = complete_simple(
+        response = request_state_flash(
             model,
-            [
-                {"role": "system", "content": NIGHTLY_MEME_PROMPT},
-                {"role": "user", "content": json.dumps(body, ensure_ascii=False)},
-            ],
-            temperature=0.0, max_tokens=200, timeout=20, purpose="nightly_meme_review",
+            system_prompt=NIGHTLY_MEME_PROMPT,
+            payload=body,
+            max_tokens=200,
+            timeout=20,
+            purpose="nightly_meme_review",
             failure_message="nightly meme review Flash unavailable",
         )
-        review = _parse_review(response, event)
-        if review is None:
+        draft, valid = _parse_review(response.fields, exchanges)
+        if not valid:
             complete = False
             continue
-        _commit_review(sqlite, memes, target, event, review)
+        _commit_review(sqlite, memes, target, exchanges, draft)
     return complete

@@ -6,38 +6,53 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
+from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from sanae_mem.cognitive.state.contracts import ChatDeliveryCompletion
+from sanae_mem.cognitive.state.turn_snapshot import (
+    CachedTurnSnapshot,
+    turn_snapshots,
+)
 from sanae_mem.governance.runtime_registry import owns_delivery, register_delivery_owner
+from sanae_mem.runtime.manual_maintenance import confirm_private_maintenance
 
-from . import group_ingest
-from ..cognitive.daily_context import daily_profile_key
-from sanae_mem.cognitive.state.turn_snapshot import get_turn_snapshot, invalidate_turn_snapshot
 from ..governance.group_scope import group_feature_enabled
+from ..governance.source_context import (
+    PUBLIC_CHAT_TYPES,
+    ChatScope,
+    current_chat_scope,
+    daily_profile_key,
+)
 from ..infra.contracts import freeze_mapping
 from ..infra.host_bridge import (
-    CronTransportDelivery, delivery_receipt_fields, get_hermes_home, hermes_home_scope,
-    is_test_isolated_turn, receipt_plugin_user_context, receipt_transcript, turn_envelope_scope,
+    get_hermes_home,
+    hermes_home_scope,
+    is_test_isolated_turn,
+    turn_envelope_scope,
 )
+from ..infra.sleep_rhythm import DeliveredActivity
 from ..infra.status_store import write_component_status
-from ..storage.background_tasks import BackgroundLane, submit_background_job
-from ..storage.sleep_rhythm_store import open_sleep_rhythm
-from .scheduled import CronSettlementKey, cron_data_dir, settle_cron_outbound
-from sanae_mem.runtime.manual_maintenance import confirm_private_maintenance
-from .private_delivery_settler import (
-    VerifiedPrivateDelivery,
-    settle_private_delivery,
-)
-from .provider import SanaeMemProvider
-from .provider_wiring import chat_snapshot_scope
-from ..governance.source_context import ChatScope, PUBLIC_CHAT_TYPES, current_chat_scope
 from ..infra.textutil import _bool
+from ..storage.background_tasks import submit_background_job
+from ..storage.database import open_sleep_rhythm
+from . import group_ingest
+from .internal_wake import confirm_image_receipt
+from .private_delivery_settler import settle_private_delivery
+from .provider import Runtime, SanaeMemProvider
+from .scheduled import CronOccurrence, cron_data_dir, settle_personal_cron
+
+if TYPE_CHECKING:
+    from hermes_host_contracts import DeliveryReceipt
 
 logger = logging.getLogger(__name__)
 
 
-def runtime_footer_pattern(home: Path, platform: str, model: str = "") -> re.Pattern | None:
+def runtime_footer_pattern(
+    home: Path, platform: str, model: str = ""
+) -> re.Pattern | None:
     """Describe configured transport footer fields without importing gateway internals."""
     try:
         from ..infra.host_bridge import load_host_config
@@ -46,7 +61,10 @@ def runtime_footer_pattern(home: Path, platform: str, model: str = "") -> re.Pat
         display = config.get("display") or {}
         platform_config = (display.get("platforms") or {}).get(platform) or {}
         footer = {"enabled": False, "fields": ["model", "context_pct", "cwd"]}
-        for section in (display.get("runtime_footer"), platform_config.get("runtime_footer")):
+        for section in (
+            display.get("runtime_footer"),
+            platform_config.get("runtime_footer"),
+        ):
             if not isinstance(section, dict):
                 continue
             if "enabled" in section:
@@ -56,7 +74,10 @@ def runtime_footer_pattern(home: Path, platform: str, model: str = "") -> re.Pat
         if not footer["enabled"]:
             return None
     except (ImportError, OSError, ValueError, TypeError, RuntimeError) as exc:
-        logger.warning("sanae_mem: runtime_footer_pattern config load failed (%s)", type(exc).__name__)
+        logger.warning(
+            "sanae_mem: runtime_footer_pattern config load failed (%s)",
+            type(exc).__name__,
+        )
         return None
 
     parts = []
@@ -74,18 +95,24 @@ def runtime_footer_pattern(home: Path, platform: str, model: str = "") -> re.Pat
             try:
                 from ..infra.host_bridge import resolve_task_cwd
 
-                cwd = str(resolve_task_cwd()[0])
+                cwd = str(resolve_task_cwd())
                 home_path = str(home.expanduser().resolve())
                 if cwd.startswith(home_path):
-                    cwd = "~" + cwd[len(home_path):]
+                    cwd = "~" + cwd[len(home_path) :]
                 pattern, required = re.escape(cwd), bool(cwd)
             except (ImportError, OSError, RuntimeError, TypeError) as exc:
-                logger.warning("sanae_mem: runtime_footer_pattern cwd probe failed (%s)", type(exc).__name__)
+                logger.warning(
+                    "sanae_mem: runtime_footer_pattern cwd probe failed (%s)",
+                    type(exc).__name__,
+                )
                 continue
         elif field == "context_pct":
             pattern = r"(?:100|[1-9]?[0-9])%"
         elif field == "latency":
-            pattern, required = r"(?:<1s|[1-9]s|[1-5][0-9]s|[1-9][0-9]*m[0-5][0-9]s)", True
+            pattern, required = (
+                r"(?:<1s|[1-9]s|[1-5][0-9]s|[1-9][0-9]*m[0-5][0-9]s)",
+                True,
+            )
         elif field == "served_model":
             # The proxy may supply the served model after the generation request.
             pattern = r"[A-Za-z0-9_.:@/+\-]+ → [A-Za-z0-9_.:@/+\-]+"
@@ -97,7 +124,9 @@ def runtime_footer_pattern(home: Path, platform: str, model: str = "") -> re.Pat
 
 
 def clean_receipt_text(
-    delivered_text: str, clean_text: str = "", footer_pattern: re.Pattern | None = None,
+    delivered_text: str,
+    clean_text: str = "",
+    footer_pattern: re.Pattern | None = None,
 ) -> str:
     """Prefer the transport's clean body; otherwise strip only a matched final footer line."""
     if str(clean_text or "").strip():
@@ -108,15 +137,41 @@ def clean_receipt_text(
     separator = text.rfind("\n\n")
     if separator < 0:
         return text
-    footer = text[separator + 2:]
+    footer = text[separator + 2 :]
     if "\n" in footer or "\r" in footer or not footer_pattern.fullmatch(footer):
         return text
     return text[:separator].rstrip()
 
 
-def _open_private_hook_provider(prototype: SanaeMemProvider, scope: ChatScope, home: Path) -> SanaeMemProvider:
-    return prototype.open_runtime_worker(home, prototype.runtime_config(home),
-                                         session_id=scope.session_id, platform=scope.platform)
+_ROUTE_FIELDS = (
+    "platform",
+    "chat_type",
+    "chat_id",
+    "sender_id",
+    "sender_id_alt",
+    "scope_id",
+    "session_id",
+    "thread_id",
+    "profile",
+    "occurred_at",
+    "reply_to_message_id",
+)
+_RECEIPT_ROUTE_TEXT = frozenset(
+    (
+        *_ROUTE_FIELDS,
+        "session_key",
+        "incoming_message_id",
+        "parent_chat_id",
+        "thread_visibility",
+        "inbound_coverage",
+        "plugin_user_context",
+        "clean_text",
+    )
+)
+
+
+def _receipt_text(receipt: DeliveryReceipt, field: str) -> str:
+    return str(getattr(receipt, field, "") or "").strip()
 
 
 _ReplyKey = tuple[str, str, str]
@@ -125,33 +180,90 @@ _APPLIED_RECEIPT_TTL_SECONDS = 86400.0
 
 @dataclass(frozen=True)
 class _ObservedTurn:
-    turn_id: str
     inbound_id: str
     observed_at: float
+
+
+@dataclass(frozen=True, eq=False)
+class _DeliveryClaim:
+    reply_key: _ReplyKey
+    turn_id: str
+    keys: tuple[tuple[str, ...], ...]
 
 
 class DeliveryHistory:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.recent_turn_ids: dict[_ReplyKey, dict[str, _ObservedTurn]] = {}
-        self.in_flight_deliveries: dict[tuple[str, ...], object] = {}
+        self.in_flight_deliveries: dict[tuple[str, ...], _DeliveryClaim] = {}
         self.applied_deliveries: dict[tuple[str, ...], float] = {}
 
+    def claim(
+        self,
+        home: Path,
+        receipt: DeliveryReceipt,
+        reply: str,
+    ) -> _DeliveryClaim | None:
+        session = (str(home), receipt.session_id)
+        reply_key = (*session, reply)
+        inbound = receipt.incoming_message_id
+        outbound = receipt.message_id
+        with self.lock:
+            self.prune(time.time())
+            turn_id = (
+                receipt.turn_id
+                or self.matched_turn(reply_key, inbound)
+                or f"receipt:{outbound or inbound or int(receipt.delivered_at * 1000)}"
+            )
+            keys: list[tuple[str, ...]] = [(*session, "turn", turn_id)]
+            if outbound:
+                keys.append((*session, "msg", outbound))
+            if not (receipt.turn_id or outbound or inbound):
+                keys.append((*session, "receipt_time", str(receipt.delivered_at)))
+
+            # Register the weak alias even for identified sends, but let it veto only
+            # an ID-less replay. Two different sends may answer the same inbound text.
+            alias = (*session, "in_reply", inbound, reply)
+            if inbound and not (receipt.turn_id or outbound):
+                keys.append(alias)
+            if any(
+                key in self.applied_deliveries or key in self.in_flight_deliveries
+                for key in keys
+            ):
+                return None
+            if inbound and (receipt.turn_id or outbound):
+                keys.append(alias)
+            claim = _DeliveryClaim(reply_key, turn_id, tuple(keys))
+            for key in keys:
+                self.in_flight_deliveries.setdefault(key, claim)
+            return claim
+
     def complete_delivery(
-        self, keys: tuple[tuple[str, ...], ...], *, claim_id: object, consumed: bool,
+        self,
+        claim: _DeliveryClaim,
+        *,
+        consumed: bool = False,
     ) -> None:
         with self.lock:
             completed_at = time.time()
-            for key in keys:
-                if self.in_flight_deliveries.get(key) is claim_id:
+            if consumed:
+                if entries := self.recent_turn_ids.get(claim.reply_key):
+                    entries.pop(claim.turn_id, None)
+                    if not entries:
+                        del self.recent_turn_ids[claim.reply_key]
+            for key in claim.keys:
+                if self.in_flight_deliveries.get(key) is claim:
                     del self.in_flight_deliveries[key]
                     if consumed:
                         self.applied_deliveries[key] = completed_at
 
     def prune(self, now: float) -> None:
         for key, entries in list(self.recent_turn_ids.items()):
-            kept = {turn_id: entry for turn_id, entry in entries.items()
-                    if entry.observed_at >= now - 300.0}
+            kept = {
+                turn_id: entry
+                for turn_id, entry in entries.items()
+                if entry.observed_at >= now - 300.0
+            }
             if kept:
                 self.recent_turn_ids[key] = kept
             else:
@@ -163,7 +275,8 @@ class DeliveryHistory:
     def matched_turn(self, reply_key: _ReplyKey, inbound_id: str) -> str:
         home, session_id, _ = reply_key
         matches = (
-            entry.turn_id for entry in self.recent_turn_ids.get(reply_key, {}).values()
+            turn_id
+            for turn_id, entry in self.recent_turn_ids.get(reply_key, {}).items()
             if not inbound_id or entry.inbound_id == inbound_id
         )
         queued_match = ""
@@ -174,399 +287,383 @@ class DeliveryHistory:
                 queued_match = turn_id
         return queued_match
 
-    def forget_turn(self, reply_key: _ReplyKey, turn_id: str) -> None:
-        with self.lock:
-            entries = self.recent_turn_ids.get(reply_key)
-            if entries is not None:
-                entries.pop(turn_id, None)
-                if not entries:
-                    del self.recent_turn_ids[reply_key]
-
-    def observe(self, home: Path, session_id: str, turn_id: str, message_id: str, assistant_response: str) -> None:
+    def observe(
+        self,
+        home: Path,
+        session_id: str,
+        turn_id: str,
+        message_id: str,
+        assistant_response: str,
+    ) -> None:
         reply_key = (str(home.resolve()), session_id, assistant_response.strip())
         observed_at = time.time()
         with self.lock:
             self.prune(observed_at)
             entries = self.recent_turn_ids.setdefault(reply_key, {})
             entries.pop(turn_id, None)
-            entries[turn_id] = _ObservedTurn(turn_id, message_id.strip(), observed_at)
+            entries[turn_id] = _ObservedTurn(message_id.strip(), observed_at)
 
 
 class DeliveryRouter:
-    def __init__(self, home: Path, provider: SanaeMemProvider, *, discovery: bool) -> None:
+    def __init__(
+        self, home: Path, provider: SanaeMemProvider, *, discovery: bool
+    ) -> None:
         self.home = home
         self.provider = provider
         self.discovery = discovery
         self.history = DeliveryHistory()
-        self._attached = False
 
     def attach(self) -> Callable[[], None]:
-        self.history, release = register_delivery_owner(self.home, self, self.discovery, self.history)
-        self._attached = True
+        self.history, release = register_delivery_owner(
+            self.home, self, self.discovery, self.history
+        )
         return release
 
-    def owns_delivery(self) -> bool:
-        return self._attached and owns_delivery(self.home, self)
+    def observe(
+        self, session_id: str, turn_id: str, message_id: str, assistant_response: str
+    ) -> None:
+        if owns_delivery(self.home, self):
+            self.history.observe(
+                self.home, session_id, turn_id, message_id, assistant_response
+            )
 
-    def observe(self, session_id: str, turn_id: str, message_id: str, assistant_response: str) -> None:
-        if self.owns_delivery():
-            self.history.observe(self.home, session_id, turn_id, message_id, assistant_response)
+    def on_transport_receipt(self, receipt: DeliveryReceipt) -> None:
+        if receipt.transport_confirmed is not True or not owns_delivery(
+            self.home, self
+        ):
+            return
+        home = self.home
+        # Image attempts carry a durable transport identity even after their turn ended.
+        confirm_image_receipt(home, receipt)
+        if home != get_hermes_home().resolve():
+            return
+        config = self.provider.runtime_config(home)
+        if _bool(config.get("shadow"), False):
+            return
 
-    def on_transport_receipt(self, receipt_obj: object) -> None:
-        # The host pins the dispatching turn's runtime HOME around this synchronous emit, so the
-        # receipt is read in the HOME it was actually sent from. Only the provider registered in
-        # that same HOME owns it: a provider loaded for another profile would otherwise apply the
-        # same delivery to its own data_dir. Checked before any dedup claim, config or text read.
-        home = get_hermes_home().resolve()
-        if home != self.home:
+        if getattr(receipt, "is_cron", False) is True:
+            job, execution = (
+                _receipt_text(receipt, field) for field in ("job_id", "execution_id")
+            )
+            if job and execution:
+                settle_personal_cron(
+                    self.provider,
+                    CronOccurrence(home, cron_data_dir(home, config), job, execution),
+                    session_id=_receipt_text(receipt, "session_id"),
+                )
             return
-        if not self.owns_delivery():
+
+        values: dict[str, object] = {
+            field.name: _receipt_text(receipt, field.name)
+            for field in fields(receipt)
+            if field.type in (str, "str") or field.name in _RECEIPT_ROUTE_TEXT
+        }
+        chat_type = str(values["chat_type"]).lower()
+        group = chat_type in PUBLIC_CHAT_TYPES
+        sent_at = float(receipt.delivered_at or 0.0)
+        values.update(
+            platform=str(values["platform"]).lower(),
+            chat_type="dm" if chat_type == "c2c" else chat_type,
+            sender_id=values["sender_id"] or values["sender_id_alt"],
+            delivered_at=sent_at or time.time(),
+        )
+        receipt = replace(receipt, **values)
+        clean_text = receipt.clean_text
+        if (
+            not all(
+                (
+                    receipt.session_id,
+                    receipt.platform,
+                    receipt.chat_id,
+                    receipt.sender_id,
+                    receipt.user_message,
+                )
+            )
+            or (group and not values.get("incoming_message_id"))
+            or (
+                not group
+                and (
+                    receipt.chat_type not in {"dm", "private", "direct"}
+                    or receipt.delivered_at <= 0
+                )
+            )
+            or not (clean_text or receipt.delivered_text)
+            or (
+                receipt.platform == "slack"
+                and (
+                    not values.get("scope_id")
+                    or (not group and not values.get("session_key"))
+                )
+            )
+        ):
             return
-        prototype = self.provider
-        live_cfg = prototype.runtime_config(home)
-        if _bool(live_cfg.get("shadow"), False):
-            return
-        receipt = delivery_receipt_fields(receipt_obj)
-        if receipt is None:
-            return
-        if isinstance(receipt, CronTransportDelivery):
-            if receipt.job_id and receipt.execution_id:
-                key = CronSettlementKey(home, cron_data_dir(home, live_cfg), receipt.job_id, receipt.execution_id)
-                settle_cron_outbound(prototype, key)
+        footer = (
+            None
+            if clean_text
+            else runtime_footer_pattern(home, receipt.platform, receipt.model)
+        )
+        reply = clean_receipt_text(receipt.delivered_text, clean_text, footer)
+        claim = self.history.claim(home, receipt, reply)
+        if claim is None:
             return
         session_id = receipt.session_id
-        platform = receipt.platform
-        chat_type_raw = receipt.chat_type
-        chat_id = receipt.chat_id
-        sender_id = receipt.sender_id
-        sender_alt = receipt.sender_id_alt
-        scope_id = receipt.scope_id
-        receipt_session_key = receipt.session_key
-        thread_id = receipt.thread_id
-        profile = receipt.profile
-        delivered_text = receipt.delivered_text
-        receipt_clean_text = receipt.clean_text
-        user_msg = receipt.user_message
-        delivered_at = receipt.delivered_at or time.time()
-        private_chat = chat_type_raw in {"dm", "private", "direct", "c2c"}
-        group_chat = chat_type_raw in PUBLIC_CHAT_TYPES
-        if (not session_id or not platform or not chat_id or not (sender_id or sender_alt)
-                or not (private_chat or group_chat)
-                or (private_chat and delivered_at <= 0.0)
-                or not (receipt_clean_text or delivered_text) or not user_msg):
-            return
-        # Slack needs the workspace, and for a private chat the dispatch-time key the sender
-        # actually used: the same sender ID exists in every workspace. A group receipt instead
-        # needs only its workspace; its scene facts are the ones below.
-        if platform == "slack" and (not scope_id or (private_chat and not receipt_session_key)):
-            return
 
-        footer_pat = None
-        if not receipt_clean_text:
-            footer_pat = runtime_footer_pattern(
-                home, platform, str(receipt.model or "")
-            )
-        clean_reply = clean_receipt_text(delivered_text, receipt_clean_text, footer_pat)
-
-        incoming_id_early = str(receipt.incoming_message_id or "").strip()
-        if group_chat and not incoming_id_early:
-            return
-
-        explicit_turn_id = str(receipt.turn_id or "").strip()
-        outbound_msg_id = str(receipt.message_id or "").strip()
-        home_key = str(Path(home).resolve())
-        reply_key = (home_key, session_id, clean_reply)
-        turn_key_explicit = (
-            (home_key, session_id, "turn", explicit_turn_id)
-            if explicit_turn_id
-            else None
-        )
-        msg_dedup_key = (
-            (home_key, session_id, "msg", outbound_msg_id)
-            if outbound_msg_id
-            else None
-        )
-        in_reply_dedup_key = (
-            (home_key, session_id, "in_reply", incoming_id_early, clean_reply)
-            if incoming_id_early
-            else None
-        )
-        legacy_receipt_key = (
-            (home_key, session_id, "receipt_time", str(delivered_at))
-            if not (explicit_turn_id or outbound_msg_id or incoming_id_early)
-            else None
-        )
-        claim_id = object()
-        with self.history.lock:
-            self.history.prune(time.time())
-            if turn_key_explicit is not None and (
-                turn_key_explicit in self.history.applied_deliveries
-                or turn_key_explicit in self.history.in_flight_deliveries
-            ):
-                return
-            if any(
-                key in self.history.applied_deliveries or key in self.history.in_flight_deliveries
-                for key in (msg_dedup_key, legacy_receipt_key) if key is not None
-            ):
-                return
-            if (
-                not explicit_turn_id
-                and not outbound_msg_id
-                and in_reply_dedup_key is not None
-                and (
-                    in_reply_dedup_key in self.history.applied_deliveries
-                    or in_reply_dedup_key in self.history.in_flight_deliveries
+        def settle() -> None:
+            try:
+                self._settle(
+                    receipt,
+                    cached,
+                    data_dir,
+                    profile_key,
+                    group=group,
+                    timestamped=sent_at > 0,
                 )
-            ):
-                return
-            matched_turn_id = "" if explicit_turn_id else self.history.matched_turn(reply_key, incoming_id_early)
-            resolved_turn_id = (
-                explicit_turn_id
-                or matched_turn_id
-                or f"receipt:{outbound_msg_id or incoming_id_early or int(delivered_at * 1000)}"
-            )
-            turn_dedup_key = (home_key, session_id, "turn", resolved_turn_id)
-            if (
-                turn_dedup_key in self.history.applied_deliveries
-                or turn_dedup_key in self.history.in_flight_deliveries
-            ):
-                return
-            claim_keys = (
-                turn_dedup_key,
-                *(key for key in (msg_dedup_key, in_reply_dedup_key, legacy_receipt_key) if key is not None),
-            )
-            for key in claim_keys:
-                self.history.in_flight_deliveries.setdefault(key, claim_id)
-
-        def release_unstarted() -> None:
-            self.history.complete_delivery(claim_keys, claim_id=claim_id, consumed=False)
+            finally:
+                turn_snapshots.invalidate(home, session_id, claim.turn_id)
+                self.history.complete_delivery(claim, consumed=True)
 
         submitted = False
         try:
-            raw_data_dir = live_cfg.get("data_dir") or Path(home) / "sanae-mem"
-            if not isinstance(raw_data_dir, (str, Path)):
-                raise TypeError(f"invalid data_dir config type: {type(raw_data_dir).__name__}")
-            data_dir = Path(raw_data_dir).expanduser().resolve()
+            data_dir = cron_data_dir(home, config)
             profile_key = daily_profile_key(home)
-
-            def enqueue(lane: BackgroundLane, apply: Callable[[], None]) -> bool:
-                def consume() -> None:
-                    try:
-                        apply()
-                    finally:
-                        self.history.forget_turn(reply_key, resolved_turn_id)
-                        invalidate_turn_snapshot(home, session_id, resolved_turn_id)
-                        self.history.complete_delivery(claim_keys, claim_id=claim_id, consumed=True)
-
-                return submit_background_job(
-                    prototype.background_tasks, (data_dir, profile_key, lane), consume,
-                    session_id=session_id, on_drop=release_unstarted,
-                ) is not None
-
-            if group_chat:
-                # A group row must carry the inbound message it answers; this send's own id is not a
-                # substitute for it. Every other scene fact comes straight from this receipt.
-                incoming_id = incoming_id_early
-                parent_chat_id = str(receipt.parent_chat_id or "").strip()
-                thread_visibility = str(
-                    receipt.thread_visibility or "").strip().lower()
-                occurred_at = str(receipt.occurred_at or "").strip()
-                reply_to = str(receipt.reply_to_message_id or "").strip()
-                is_bot = receipt.is_bot
-                inbound_coverage = str(receipt.inbound_coverage or "").strip()
-                synthetic_reply_thread = receipt.synthetic_reply_thread is True
-                delivery_ref = outbound_msg_id
-                transcript = tuple(freeze_mapping(row) for row in receipt_transcript(receipt_obj))
-                cached_group = get_turn_snapshot(home, session_id, resolved_turn_id)
-
-                def execute_group_update() -> None:
-                    # Rebuilt from this receipt alone: the inbound turn's profile/scene has already
-                    # been cleared, and the group worker must never inherit either.
-                    with hermes_home_scope(home), turn_envelope_scope(
-                        inherit_context=False,
-                        platform=platform,
-                        chat_type=chat_type_raw,
-                        chat_id=chat_id,
-                        sender_id=sender_id or sender_alt,
-                        sender_id_alt=sender_alt,
-                        scope_id=scope_id,
-                        session_id=session_id,
-                        session_key=receipt_session_key,
-                        message_id=incoming_id,
-                        thread_id=thread_id,
-                        parent_chat_id=parent_chat_id,
-                        thread_visibility=thread_visibility,
-                        occurred_at=occurred_at,
-                        reply_to_message_id=reply_to,
-                        is_bot=is_bot,
-                        inbound_coverage=inbound_coverage,
-                        synthetic_reply_thread=synthetic_reply_thread,
-                        profile=profile,
-                    ):
-                        scope = current_chat_scope()
-                        config = prototype.runtime_config(home)
-                        if (scope.visibility == "public" and receipt.delivered_at > 0
-                                and not _bool(config.get("shadow"), False)
-                                and not is_test_isolated_turn(session_id)):
-                            try:
-                                with open_sleep_rhythm(data_dir, profile_key) as rhythm:
-                                    rhythm.observe_activity(delivered_at, load="ordinary")
-                            except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
-                                logger.warning("sanae_mem: group sleep rhythm activity failed (%s)", type(exc).__name__)
-                                write_component_status(
-                                    data_dir, "sleep_rhythm", ok=False, stage="group_delivery",
-                                    error=type(exc).__name__, session_id=session_id, transport=True,
-                                )
-                        allowed = (
-                            scope.visibility == "public"
-                            and not _bool(config.get("shadow"), False)
-                            and group_feature_enabled(config, scope, "long_term_memory")
-                        )
-                        if not allowed:
-                            return
-                        worker = _open_private_hook_provider(prototype, scope, home)
-                        try:
-                            if worker.scope.group_scope_grant() is None:
-                                return
-                            group_result = group_ingest.apply_group_delivery(
-                                worker,
-                                user_message=user_msg,
-                                assistant_response=clean_reply,
-                                turn_id=resolved_turn_id,
-                                delivered_at=delivered_at,
-                                delivery_ref=delivery_ref,
-                                transcript=transcript,
-                                user_message_authored=receipt.user_message_authored is True,
-                                group_sender_name=(
-                                    cached_group.group_sender_name if cached_group is not None
-                                    and cached_group.snapshot.scope.sender_id == (sender_id or sender_alt)
-                                    and cached_group.snapshot.scope.sender_id_alt == sender_alt else ""
-                                ),
-                                public_turn_scope=(
-                                    chat_snapshot_scope(worker.scope, home, session_id, resolved_turn_id, scope)
-                                    if receipt.delivered_at > 0 else None
-                                ),
-                            )
-                        except (sqlite3.Error, OSError) as exc:
-                            logger.warning(
-                                "sanae_mem: group delivery raised (%s, turn=%s)",
-                                type(exc).__name__,
-                                resolved_turn_id,
-                            )
-                            write_component_status(
-                                data_dir, "group_delivery", ok=False, stage="apply_group_delivery",
-                                error=type(exc).__name__, session_id=session_id,
-                                track_recovery=True, transport=True,
-                            )
-                            raise
-                        finally:
-                            if cached_group is not None and cached_group.meme_context_error and worker.sqlite.is_open:
-                                write_component_status(
-                                    data_dir, "meme_context", ok=False, stage="pre_llm_call",
-                                    error=cached_group.meme_context_error, session_id=session_id, transport=True,
-                                )
-                            worker.shutdown()
-                        impression = group_result.impression
-                        if impression.status not in {"noop", "skipped"}:
-                            write_component_status(
-                                data_dir, "group_impression", ok=impression.status not in {"failed", "rejected"},
-                                stage=impression.status, error=impression.error_code,
-                                session_id=session_id, transport=True,
-                            )
-                        if group_result.reason in {"group_switched_off", "missing_turn_material"}:
-                            return
-                        error = group_result.reason or impression.error_code or group_result.public_mood.error_code
-                        if not group_result.ok:
-                            logger.warning("sanae_mem: group delivery failed (turn=%s, reason=%s)",
-                                           resolved_turn_id, error)
-                        write_component_status(
-                            data_dir, "group_delivery", ok=group_result.ok, stage="apply_group_delivery",
-                            error=error if not group_result.ok else "", session_id=session_id,
-                            track_recovery=True, transport=True,
-                        )
-
-                submitted = enqueue("group", execute_group_update)
-                return
-
-            norm_chat_type = "dm" if chat_type_raw == "c2c" else chat_type_raw
-            session_key = receipt_session_key or f"agent:main:{platform}:{norm_chat_type}:{chat_id}"
-            # Keep the claimed snapshot available even if the worker starts after eviction.
-            cached_snap = get_turn_snapshot(home, session_id, resolved_turn_id)
-            delivery = VerifiedPrivateDelivery(
-                session_id=session_id,
-                turn_id=resolved_turn_id,
-                platform=platform,
-                chat_id=chat_id,
-                chat_type=norm_chat_type,
-                sender_id=sender_id or sender_alt,
-                sender_id_alt=sender_alt,
-                user_message=user_msg,
-                assistant_response=clean_reply,
-                delivered_text=delivered_text,
-                delivered_at=delivered_at,
-                message_id=outbound_msg_id,
-                incoming_message_id=incoming_id_early,
-                has_native_image=receipt.has_native_image is True,
-                transcript=receipt_transcript(receipt_obj),
-                user_message_authored=receipt.user_message_authored is True,
-                authored_user_message=receipt.authored_user_message,
-                profile=profile,
-                scope_id=scope_id,
-                session_key=session_key,
-                thread_id=thread_id,
-                occurred_at=str(receipt.occurred_at or "").strip(),
-                reply_to_message_id=str(receipt.reply_to_message_id or "").strip(),
-                is_bot=receipt.is_bot,
-                plugin_user_context=receipt_plugin_user_context(receipt_obj),
+            cached = turn_snapshots.get(home, session_id, claim.turn_id)
+            receipt = replace(
+                receipt,
+                turn_id=claim.turn_id,
+                clean_text=reply,
+                transcript=tuple(
+                    freeze_mapping(row) for row in receipt.transcript or ()
+                ),
             )
-
-            def execute_verified_update() -> None:
-                # Rebuild the worker scope from the original receipt.
-                with hermes_home_scope(home), turn_envelope_scope(
-                    inherit_context=False,
-                    platform=delivery.platform,
-                    chat_type=delivery.chat_type,
-                    chat_id=delivery.chat_id,
-                    sender_id=delivery.sender_id,
-                    sender_id_alt=delivery.sender_id_alt,
-                    scope_id=delivery.scope_id,
-                    session_id=delivery.session_id,
-                    session_key=delivery.session_key,
-                    message_id=delivery.incoming_message_id or delivery.message_id or "transport-ack",
-                    thread_id=delivery.thread_id,
-                    profile=delivery.profile,
-                    occurred_at=delivery.occurred_at,
-                    reply_to_message_id=delivery.reply_to_message_id,
-                    is_bot=delivery.is_bot,
-                    write_origin="foreground",
-                    is_messaging_surface=True,
-                ):
-                    scope = current_chat_scope()
-                    if not scope.owner or _bool(prototype.runtime_config(home).get("shadow"), False):
-                        return
-                    worker = _open_private_hook_provider(prototype, scope, home)
-                    try:
-                        result = settle_private_delivery(worker, delivery, cached=cached_snap)
-                        if result.processed:
-                            from .staging_settlement import confirm_staging_delivery
-
-                            confirm_staging_delivery(worker, delivery)
-                            confirm_private_maintenance(worker, delivery, scope)
-                            write_component_status(
-                                data_dir, "private_delivery", ok=not result.failed_steps,
-                                stage="settle_private_delivery", error=",".join(result.failed_steps),
-                                session_id=session_id, track_recovery=True,
-                            )
-                    except (OSError, sqlite3.Error) as exc:
-                        write_component_status(
-                            data_dir, "private_delivery", ok=False, stage="settle_private_delivery",
-                            error=type(exc).__name__, session_id=session_id, track_recovery=True,
-                        )
-                        raise
-                    finally:
-                        worker.shutdown()
-
-            submitted = enqueue("private", execute_verified_update)
+            submitted = (
+                submit_background_job(
+                    self.provider.background_tasks,
+                    (data_dir, profile_key, "group" if group else "private"),
+                    settle,
+                    session_id=session_id,
+                    on_drop=partial(self.history.complete_delivery, claim),
+                )
+                is not None
+            )
         finally:
             if not submitted:
-                release_unstarted()
+                self.history.complete_delivery(claim)
+
+    def _settle(
+        self,
+        receipt: DeliveryReceipt,
+        cached: CachedTurnSnapshot | None,
+        data_dir: Path,
+        profile_key: str,
+        *,
+        group: bool,
+        timestamped: bool,
+    ) -> None:
+        home, prototype = self.home, self.provider
+        session_key = getattr(receipt, "session_key", "")
+        if not group and not session_key:
+            session_key = (
+                f"agent:main:{receipt.platform}:{receipt.chat_type}:{receipt.chat_id}"
+            )
+        with (
+            hermes_home_scope(home),
+            turn_envelope_scope(
+                session_key=session_key,
+                message_id=getattr(receipt, "incoming_message_id", "")
+                or receipt.message_id
+                or "transport-ack",
+                parent_chat_id=getattr(receipt, "parent_chat_id", "") if group else "",
+                thread_visibility=getattr(receipt, "thread_visibility", "").lower()
+                if group
+                else "",
+                inbound_coverage=getattr(receipt, "inbound_coverage", "")
+                if group
+                else "",
+                synthetic_reply_thread=group
+                and getattr(receipt, "synthetic_reply_thread", False) is True,
+                is_bot=getattr(receipt, "is_bot", None),
+                write_origin="" if group else "foreground",
+                is_messaging_surface=not group,
+                **{key: getattr(receipt, key, "") for key in _ROUTE_FIELDS},
+            ),
+        ):
+            scope = current_chat_scope()
+            config = prototype.runtime_config(home)
+            if _bool(config.get("shadow"), False):
+                return
+            if group:
+                if scope.visibility != "public":
+                    return
+                if timestamped and not is_test_isolated_turn(receipt.session_id):
+                    try:
+                        with open_sleep_rhythm(data_dir, profile_key) as rhythm:
+                            rhythm.apply(
+                                DeliveredActivity(receipt.delivered_at, load="ordinary")
+                            )
+                    except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
+                        logger.warning(
+                            "sanae_mem: group sleep rhythm activity failed (%s)",
+                            type(exc).__name__,
+                        )
+                        write_component_status(
+                            data_dir,
+                            "sleep_rhythm",
+                            ok=False,
+                            stage="group_delivery",
+                            error=type(exc).__name__,
+                            session_id=receipt.session_id,
+                            transport=True,
+                        )
+                if not group_feature_enabled(config, scope, "long_term_memory"):
+                    return
+            elif not scope.owner:
+                return
+            with prototype.open_runtime(
+                home, config, session_id=scope.session_id, platform=scope.platform
+            ) as runtime:
+                if group:
+                    self._apply_group(
+                        runtime, receipt, cached, data_dir, timestamped=timestamped
+                    )
+                else:
+                    self._apply_private(
+                        runtime,
+                        ChatDeliveryCompletion(
+                            home,
+                            receipt,
+                            plugin_user_context=getattr(
+                                receipt, "plugin_user_context", ""
+                            ),
+                        ),
+                        cached,
+                        data_dir,
+                        scope,
+                    )
+
+    def _apply_group(
+        self,
+        worker: Runtime,
+        receipt: DeliveryReceipt,
+        cached: CachedTurnSnapshot | None,
+        data_dir: Path,
+        *,
+        timestamped: bool,
+    ) -> None:
+        session_id, turn_id = receipt.session_id, receipt.turn_id
+        try:
+            group_result = group_ingest.apply_group_delivery(
+                worker,
+                receipt,
+                timestamped=timestamped,
+                group_sender_name=(
+                    cached.group_sender_name
+                    if cached is not None
+                    and cached.snapshot.scope.chat.actor == receipt.sender_id
+                    and cached.snapshot.scope.chat.actor_alt == receipt.sender_id_alt
+                    else ""
+                ),
+            )
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning(
+                "sanae_mem: group delivery raised (%s, turn=%s)",
+                type(exc).__name__,
+                turn_id,
+            )
+            write_component_status(
+                data_dir,
+                "group_delivery",
+                ok=False,
+                stage="apply_group_delivery",
+                error=type(exc).__name__,
+                session_id=session_id,
+                track_recovery=True,
+                transport=True,
+            )
+            raise
+        finally:
+            if (
+                cached is not None
+                and cached.meme_context_error
+                and worker.sqlite.is_open
+            ):
+                write_component_status(
+                    data_dir,
+                    "meme_context",
+                    ok=False,
+                    stage="pre_llm_call",
+                    error=cached.meme_context_error,
+                    session_id=session_id,
+                    transport=True,
+                )
+        impression = group_result.impression
+        if impression.status not in {"noop", "skipped"}:
+            write_component_status(
+                data_dir,
+                "group_impression",
+                ok=impression.status not in {"failed", "rejected"},
+                stage=impression.status,
+                error=impression.error_code,
+                session_id=session_id,
+                transport=True,
+            )
+        if group_result.reason in {
+            "group_switched_off",
+            "missing_turn_material",
+        }:
+            return
+        error = (
+            group_result.reason
+            or impression.error_code
+            or group_result.public_mood.error_code
+        )
+        if not group_result.ok:
+            logger.warning(
+                "sanae_mem: group delivery failed (turn=%s, reason=%s)",
+                turn_id,
+                error,
+            )
+        write_component_status(
+            data_dir,
+            "group_delivery",
+            ok=group_result.ok,
+            stage="apply_group_delivery",
+            error=error if not group_result.ok else "",
+            session_id=session_id,
+            track_recovery=True,
+            transport=True,
+        )
+
+    def _apply_private(
+        self,
+        worker: Runtime,
+        delivery: ChatDeliveryCompletion,
+        cached: CachedTurnSnapshot | None,
+        data_dir: Path,
+        scope: ChatScope,
+    ) -> None:
+        session_id = delivery.receipt.session_id
+        try:
+            result = settle_private_delivery(worker, delivery, cached=cached)
+            if result.processed:
+                worker.confirm_staging_delivery(delivery)
+                confirm_private_maintenance(worker, delivery, scope)
+                write_component_status(
+                    data_dir,
+                    "private_delivery",
+                    ok=not result.failed_steps,
+                    stage="settle_private_delivery",
+                    error=",".join(result.failed_steps),
+                    session_id=session_id,
+                    track_recovery=True,
+                )
+        except (OSError, sqlite3.Error) as exc:
+            write_component_status(
+                data_dir,
+                "private_delivery",
+                ok=False,
+                stage="settle_private_delivery",
+                error=type(exc).__name__,
+                session_id=session_id,
+                track_recovery=True,
+            )
+            raise

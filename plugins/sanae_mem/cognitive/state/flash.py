@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
 from ...infra import auxiliary
-from ...infra.auxiliary import try_load_braced_json
+from ...infra.auxiliary import TextReply, try_load_braced_json
 from ..daily_inputs import DAILY_SEMANTIC_TIMEOUT
 
 
@@ -25,12 +25,6 @@ class StateFlashModel(Protocol):
     ) -> object: ...
 
 
-@runtime_checkable
-class _FlashTextReply(Protocol):
-    @property
-    def text(self) -> str: ...
-
-
 def _extract_outer_json(raw: object) -> tuple[dict[str, object], str]:
     if raw is None:
         return {}, "flash_unavailable"
@@ -38,7 +32,7 @@ def _extract_outer_json(raw: object) -> tuple[dict[str, object], str]:
         return {str(k): v for k, v in raw.items()}, ""
     if isinstance(raw, str):
         text = raw
-    elif isinstance(raw, _FlashTextReply):
+    elif isinstance(raw, TextReply):
         text = raw.text
     else:
         return {}, "bad_json"
@@ -57,8 +51,14 @@ class StateFlashResult:
 
 
 def request_state_flash(
-    model: StateFlashModel | None, *, system_prompt: str, payload: Mapping[str, object],
-    purpose: str = "inner_state_update", failure_message: str = "inner state Flash unavailable",
+    model: StateFlashModel | None,
+    *,
+    system_prompt: str,
+    payload: Mapping[str, object],
+    purpose: str = "inner_state_update",
+    failure_message: str = "inner state Flash unavailable",
+    max_tokens: int = 768,
+    timeout: float = DAILY_SEMANTIC_TIMEOUT,
 ) -> StateFlashResult:
     raw = auxiliary.complete_simple(
         model,
@@ -67,8 +67,8 @@ def request_state_flash(
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ],
         temperature=0.0,
-        max_tokens=768,
-        timeout=DAILY_SEMANTIC_TIMEOUT,
+        max_tokens=max_tokens,
+        timeout=timeout,
         purpose=purpose,
         failure_message=failure_message,
     )

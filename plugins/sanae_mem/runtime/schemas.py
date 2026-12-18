@@ -6,7 +6,10 @@ ADD_SCHEMA = {
     "parameters": {
         "type": "object",
         "properties": {
-            "content": {"type": "string", "description": "要记住的完整事件，用第一人称自足地写清背景与结果，只写已经发生的客观事实（做过什么、出了什么岔子、结果如何），不写「以后不能」「下次必须」这类规矩教条或自我检讨，不在正文引用内部 id；近重复会合并到已有事件，返回 id 不代表新建"},
+            "content": {
+                "type": "string",
+                "description": "要记住的完整事件，用第一人称自足地写清背景与结果，只写已经发生的客观事实（做过什么、出了什么岔子、结果如何），不写「以后不能」「下次必须」这类规矩教条或自我检讨，不在正文引用内部 id；近重复会合并到已有事件，返回 id 不代表新建",
+            },
             "topic": {"type": "string", "description": "可选话题分类"},
             "importance": {"type": "number", "minimum": 0, "maximum": 1},
             "ttl_days": {"type": "integer", "minimum": 1},
@@ -28,7 +31,10 @@ SEARCH_SCHEMA = {
             "top_k": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
             "topic": {"type": "string"},
             "days": {"type": "integer", "minimum": 1},
-            "scheduled": {"type": "boolean", "description": "仅供预排程关心任务取一次素材"},
+            "scheduled": {
+                "type": "boolean",
+                "description": "仅供预排程关心任务取一次素材",
+            },
         },
         "required": ["query"],
     },
@@ -82,7 +88,8 @@ COMPACT_SCHEMA = {
         "type": "object",
         "properties": {
             "demote_target": {
-                "type": "string", "enum": ["memory", "user"],
+                "type": "string",
+                "enum": ["memory", "user"],
                 "description": "要退居的常驻文件；不填即只做日常整理",
             },
             "demote_entry": {
@@ -128,9 +135,21 @@ _PRIVATE_REVIEW_SCHEMA = {
         "properties": {
             "mode": {"type": "string", "enum": ["grounded_user", "stage"]},
             "text": {"type": "string"},
-            "evidence_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 3},
-            "replaces": {"type": "string", "description": "要修订的旧 USER 条目完整原文"},
-            "target_hint": {"type": "string", "enum": ["user", "memory"], "default": "user"},
+            "evidence_ids": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "minItems": 1,
+                "maxItems": 3,
+            },
+            "replaces": {
+                "type": "string",
+                "description": "要修订的旧 USER 条目完整原文",
+            },
+            "target_hint": {
+                "type": "string",
+                "enum": ["user", "memory"],
+                "default": "user",
+            },
             "event_id": {"type": "integer"},
         },
         "required": ["mode"],

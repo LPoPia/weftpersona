@@ -1,36 +1,53 @@
+"""Resolve visible meme and sticker context from authorized records."""
+
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
-from contextlib import closing
-from dataclasses import dataclass
 import base64
 import binascii
-import hashlib
 import json
-import math
-from datetime import datetime
 import logging
+import math
 import os
-from pathlib import Path
 import re
 import sqlite3
+from collections.abc import Collection, Iterable, Mapping
+from contextlib import closing
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 from urllib.parse import urlparse
 
-from . import meme_assets
-from sanae_mem.infra.event_fields import InboundMemeMatch
 from ..governance.prompt_presenter import render_meme_context_blocks
-from ..infra.event_fields import _split_known_meme_notes
-from ..storage.sqlite_facade import connect_readonly
+from ..infra.event_fields import InboundMemeMatch, _split_known_meme_notes
+from ..infra.textutil import _cosine, _embed_text, _tokens, _unpack_vector
+from ..storage.database import connect_readonly
+from .meme_media import IMAGE_EXTS, decode_data_url, file_sha256
+
+if TYPE_CHECKING:
+    from ..governance.turn_authority import TurnAuthority
+
 
 logger = logging.getLogger(__name__)
+
 
 InboundMemeVia = Literal["image", "host_known_image", "alias"]
 MessagePart = Union[Mapping[str, Any], str, bytes]
 TurnMessageInput = Optional[Union[str, bytes, Sequence[MessagePart], Mapping[str, Any]]]
 TrustedKnownNotesMap = Mapping[str, tuple[InboundMemeMatch, ...]]
 
+_IMAGE_HINT_RE = re.compile(r"\[Image attached at:\s*([^\]]+)\]")
 _FENCE_TAG_RE = re.compile(r"</?\s*memory-context\s*>", re.IGNORECASE)
 _INTERNAL_CONTEXT_RE = re.compile(
     r"<\s*memory-context\s*>[\s\S]*?</\s*memory-context\s*>",
@@ -51,13 +68,17 @@ def _sanitize_host_memory_context(text: str) -> str:
     return cleaned
 
 
-def _validate_turn_message_input(value: object, *, field_name: str, depth: int = 0) -> None:
+def _validate_turn_message_input(
+    value: object, *, field_name: str, depth: int = 0
+) -> None:
     if depth > 6 or value is None or isinstance(value, (str, bytes)):
         return
     if isinstance(value, Mapping):
         if "content" in value and value["content"] is not None:
             _validate_turn_message_input(
-                value["content"], field_name=f"{field_name}.content", depth=depth + 1,
+                value["content"],
+                field_name=f"{field_name}.content",
+                depth=depth + 1,
             )
         return
     if isinstance(value, (list, tuple)):
@@ -67,7 +88,9 @@ def _validate_turn_message_input(value: object, *, field_name: str, depth: int =
                     f"{field_name}[{idx}] must be Mapping, str, or bytes; got {type(item).__name__}"
                 )
             _validate_turn_message_input(
-                item, field_name=f"{field_name}[{idx}]", depth=depth + 1,
+                item,
+                field_name=f"{field_name}[{idx}]",
+                depth=depth + 1,
             )
         return
     raise TypeError(
@@ -86,15 +109,14 @@ class CollectedTurnMemes:
     private_view: bool = False
 
     @property
-    def rendered(self) -> str:
-        durable, ephemeral = render_meme_context_blocks(
+    def prompt_blocks(self) -> tuple[str, str]:
+        return render_meme_context_blocks(
             self.matches,
             suppressed_record_ids=self.suppressed_display_ids,
             reminder_items=self.reminder_items,
             available_sticker_titles=self.available_sticker_titles,
             has_owner=self.private_view,
         )
-        return "\n\n".join(part for part in (durable, ephemeral) if part)
 
 
 @dataclass(frozen=True)
@@ -107,67 +129,20 @@ class HostKnownImageHit:
 
 def inbound_image_record_ids(items: Sequence[InboundMemeMatch]) -> frozenset[int]:
     """Return record IDs verified from actual inbound images or trusted host image notes."""
-    return frozenset(item.record_id for item in items if item.is_verified_image)
+    return frozenset(
+        item.record_id
+        for item in items
+        if item.is_verified_image and item.record_id > 0
+    )
 
 
 def inbound_image_asset_ids(items: Sequence[InboundMemeMatch]) -> frozenset[str]:
     """Return asset IDs verified from actual inbound images or trusted host image notes."""
     return frozenset(
-        item.asset_id for item in items if item.is_verified_image and item.asset_id
+        asset_id
+        for item in items
+        if item.is_verified_image and (asset_id := item.asset_id.strip())
     )
-
-
-def normalize_exclude_record_ids(record_ids: Collection[int] | None) -> frozenset[int]:
-    """Strictly validate and freeze record IDs for sticker exclusion (no silent drops)."""
-    if record_ids is None:
-        return frozenset()
-    if isinstance(record_ids, (str, bytes)):
-        raise TypeError(
-            f"exclude_record_ids must be a collection of int; got {type(record_ids).__name__}"
-        )
-    out: set[int] = set()
-    for rid in record_ids:
-        if type(rid) is not int:
-            raise TypeError(
-                f"exclude_record_ids entries must be exact int; got {type(rid).__name__}"
-            )
-        out.add(rid)
-    return frozenset(out)
-
-
-def normalize_exclude_asset_ids(asset_ids: Collection[int | str] | None) -> frozenset[str]:
-    """Strictly validate and freeze asset IDs for sticker exclusion (no silent drops)."""
-    if asset_ids is None:
-        return frozenset()
-    if isinstance(asset_ids, (str, bytes)):
-        raise TypeError(
-            f"exclude_asset_ids must be a collection of int or str; got {type(asset_ids).__name__}"
-        )
-    out: set[str] = set()
-    for aid in asset_ids:
-        if type(aid) is not int and type(aid) is not str:
-            raise TypeError(
-                f"exclude_asset_ids entries must be exact int or str; got {type(aid).__name__}"
-            )
-        text = str(aid).strip()
-        if text:
-            out.add(text)
-    return frozenset(out)
-
-
-def _sanitize_host_memory_context_line(record_id: int, title: str, meaning: str) -> str:
-    clean_title = " ".join(_sanitize_host_memory_context(str(title or "")).split()) or "未命名"
-    clean_meaning = (
-        " ".join(_sanitize_host_memory_context(str(meaning or "")).split())
-        or "只收藏了这张素材，未记文字解释"
-    )
-    return _sanitize_host_memory_context(
-        f"[已知梗图] 我收过的记录#{int(record_id)}「{clean_title}」：{clean_meaning}"
-    )
-
-
-def _format_known_meme_note(record_id: int, title: str, meaning: str) -> str:
-    return _sanitize_host_memory_context_line(record_id, title, meaning)
 
 
 NIGHTLY_MEME_SOURCE = "我夜间拟的暗号"
@@ -199,33 +174,14 @@ def _verified_meme_from_row(
     )
 
 
-def _raw_message_text(value: TurnMessageInput) -> str:
-    """Extract raw user/host text without stripping ``[Image attached at: ...]`` markers."""
-    _validate_turn_message_input(value, field_name="known_context")
-    if value is None or isinstance(value, bytes):
-        return ""
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, (list, tuple)):
-        parts = [_raw_message_text(item) for item in value]
-        return "\n".join(part for part in parts if part).strip()
-    if isinstance(value, Mapping):
-        kind = str(value.get("type") or "").strip().lower()
-        if kind in {"text", "input_text"}:
-            return str(value.get("text") or "").strip()
-        if kind in {"image", "image_url", "input_image", "image_path"}:
-            return ""
-        if "text" in value:
-            return str(value.get("text") or "").strip()
-        if "content" in value and value.get("content") is not None:
-            return _raw_message_text(value.get("content"))
-    return ""
-
-
 def host_meme_note_lines(known_context: TurnMessageInput) -> tuple[str, ...]:
     _validate_turn_message_input(known_context, field_name="known_context")
-    _authored, notes = _split_known_meme_notes(_raw_message_text(known_context))
-    return tuple(dict.fromkeys(line.strip() for line in notes.splitlines() if line.strip()))
+    _authored, notes = _split_known_meme_notes(
+        _turn_text(known_context, host_note=True)
+    )
+    return tuple(
+        dict.fromkeys(line.strip() for line in notes.splitlines() if line.strip())
+    )
 
 
 def resolve_known_inbound_images(
@@ -240,321 +196,227 @@ def resolve_known_inbound_images(
     db = Path(db_path)
     if not db.is_file():
         return MappingProxyType({})
-    owners = sorted({str(value) for value in (owner_keys or (owner_key,)) if str(value)})
-    if owners:
-        private_clause = "r.owner_key IN (%s)" % ",".join("?" for _ in owners)
-        if allow_legacy_blank_owner:
-            private_clause = f"({private_clause} OR r.owner_key='')"
-    else:
-        private_clause = "0"
-    resolved: dict[str, HostKnownImageHit] = {}
-    with closing(connect_readonly(db)) as conn:
-        for value in paths:
-            path = Path(value)
-            if not path.is_absolute() or not path.is_file():
-                continue
+    clause, owners = meme_read_filter(
+        owner_key,
+        owner_keys,
+        allow_legacy_blank_owner=allow_legacy_blank_owner,
+        host_image=True,
+    )
+    digests = {}
+    for value in paths:
+        path = Path(value)
+        if path.is_absolute() and path.is_file():
             try:
-                digest = meme_assets.file_sha256(path)
+                digests[value] = file_sha256(path)
             except OSError:
                 logger.debug("sanae_mem: inbound meme image unavailable", exc_info=True)
-                continue
-            row = conn.execute(
-                "SELECT r.id, r.title, r.meaning, r.aliases, r.evidence_status, a.id AS asset_id "
-                "FROM meme_assets a JOIN meme_records r ON r.id=a.record_id "
-                "WHERE a.sha256=? AND ((r.visibility_scope='public' AND r.tier='eye_familiar' "
-                "AND r.evidence_status='confirmed') "
-                f"OR (r.visibility_scope='private' AND {private_clause}))",
-                (digest, *owners),
-            ).fetchone()
-            if row is not None:
-                title = " ".join(_sanitize_host_memory_context(str(row["title"] or "")).split()) or "未命名"
-                meaning = (
-                    " ".join(_sanitize_host_memory_context(_display_meaning(row)).split())
-                    or "只收藏了这张素材，未记文字解释"
-                )
-                note = _format_known_meme_note(int(row["id"]), title, meaning)
-                verified = InboundMemeMatch(
-                    record_id=int(row["id"]),
-                    asset_id=str(int(row["asset_id"])),
-                    sha256=digest,
-                    title=title,
-                    meaning=meaning,
-                    aliases=tuple(parse_aliases(row["aliases"])),
-                    matched_via="host_known_image",
-                )
-                resolved[value] = HostKnownImageHit(note=note, meme=verified)
+    if not digests:
+        return MappingProxyType({})
+    with closing(connect_readonly(db)) as conn:
+        allowed = {
+            row["sha256"]: row
+            for row in conn.execute(
+                f"""SELECT r.id,r.title,r.meaning,r.aliases,r.evidence_status,a.id AS asset_id,a.sha256
+                     FROM meme_assets a JOIN meme_records r ON r.id=a.record_id
+                    WHERE a.sha256 IN (SELECT value FROM json_each(?)) AND ({clause})""",
+                (json.dumps(list(digests.values())), *owners),
+            )
+        }
+    resolved = {}
+    for value, digest in digests.items():
+        if (row := allowed.get(digest)) is None:
+            continue
+        matched = _verified_meme_from_row(
+            row, asset_id=str(row["asset_id"]), sha256=digest, via="host_known_image"
+        )
+        title = (
+            " ".join(_sanitize_host_memory_context(matched.title).split()) or "未命名"
+        )
+        meaning = (
+            " ".join(_sanitize_host_memory_context(matched.meaning).split())
+            or "只收藏了这张素材，未记文字解释"
+        )
+        resolved[value] = HostKnownImageHit(
+            note=_sanitize_host_memory_context(
+                f"[已知梗图] 我收过的记录#{matched.record_id}「{title}」：{meaning}"
+            ),
+            meme=replace(matched, title=title, meaning=meaning),
+        )
     return MappingProxyType(resolved)
 
 
-def message_text(value: TurnMessageInput) -> str:
-    _validate_turn_message_input(value, field_name="user_message")
-    if value is None:
-        return ""
+_TEXT_BLOCK = {"text", "input_text"}
+_IMAGE_BLOCK = {"image", "image_url", "input_image", "image_path"}
+
+
+def _turn_text(value: TurnMessageInput, *, host_note: bool = False) -> str:
     if isinstance(value, str):
-        text = meme_assets.IMAGE_HINT_RE.sub(" ", value).strip()
+        if host_note:
+            return value.strip()
+        text = _IMAGE_HINT_RE.sub(" ", value).strip()
         if text.startswith("data:"):
             return ""
         try:
             candidate = Path(text).expanduser()
-            if candidate.suffix.lower() in meme_assets.IMAGE_EXTS and candidate.is_file():
+            if candidate.suffix.lower() in IMAGE_EXTS and candidate.is_file():
                 return ""
         except (OSError, ValueError):
             pass
         return text
     if isinstance(value, (list, tuple)):
-        parts: List[str] = []
-        for item in value:
-            parts.append(message_text(item))
-        return " ".join(part for part in parts if part).strip()
+        separator = "\n" if host_note else " "
+        return separator.join(
+            filter(None, (_turn_text(item, host_note=host_note) for item in value))
+        )
     if isinstance(value, Mapping):
         kind = str(value.get("type") or "")
-        if kind in {"text", "input_text"}:
-            return str(value.get("text") or "").strip()
-        if kind in {"image", "image_url", "input_image", "image_path"}:
+        if host_note:
+            kind = kind.strip().lower()
+        if kind in _IMAGE_BLOCK:
             return ""
-        if "text" in value:
+        if kind in _TEXT_BLOCK or "text" in value:
             return str(value.get("text") or "").strip()
-        if "content" in value and value.get("content") is not None:
-            return message_text(value.get("content"))
+        return _turn_text(value.get("content"), host_note=host_note)
     return ""
 
 
-def known_meme_terms(
-    conn: Optional[sqlite3.Connection], parts: Sequence[str], *, shadow: bool,
-) -> List[str]:
-    """Return only verbatim public-safe word faces, never explanations or ids."""
-    if shadow or conn is None:
-        return []
-    rows = conn.execute(
-        "SELECT title, aliases, tier, visibility_scope FROM meme_records "
-        "WHERE tier='eye_familiar' AND visibility_scope='public' "
-        "AND evidence_status='confirmed' ORDER BY id"
-    ).fetchall()
-    terms: List[str] = []
-    for _row, term in public_text_hits(parts, rows):
-        if term not in terms:
-            terms.append(term)
-    return terms
-
-
 def public_meme_senses(
-    conn: Optional[sqlite3.Connection], parts: Sequence[str], *, shadow: bool,
+    conn: Optional[sqlite3.Connection],
+    parts: Sequence[str],
+    *,
+    shadow: bool,
 ) -> List[Dict[str, Any]]:
     if shadow or conn is None:
         return []
-    rows = conn.execute(
-        "SELECT r.id, r.title, r.meaning, r.aliases, r.tier, r.visibility_scope, "
-        "r.source_ref, sm.extra_metadata FROM meme_records r "
-        "LEFT JOIN source_materials sm ON sm.id=r.source_material_id "
-        "WHERE r.tier='eye_familiar' AND r.visibility_scope='public' "
-        "AND r.evidence_status='confirmed' ORDER BY r.id"
-    ).fetchall()
-    return [{"id": row["id"], "term": term, "meaning": row["meaning"].strip(),
-             "source": _verified_source_url(row)}
-            for row, term in public_text_hits(parts, rows) if str(row["meaning"] or "").strip()]
+    rows = _material_rows(conn, _PUBLIC_RECORD, ())
+    return [
+        {
+            "id": row["id"],
+            "term": term,
+            "meaning": row["meaning"].strip(),
+            "source": _verified_source_url(row),
+        }
+        for row, term in public_text_hits(parts, rows)
+        if str(row["meaning"] or "").strip()
+    ]
 
 
-def _owner_read_clause(
-    owner_key: str, owner_keys: Sequence[str] = (), *, allow_legacy_blank_owner: bool = False,
-) -> Tuple[str, Tuple[str, ...]]:
-    owners = sorted({str(value) for value in (owner_keys or (owner_key,)) if str(value)})
-    if not owners:
-        return "owner_key=''", ()
-    clause = "owner_key IN (%s)" % ",".join("?" for _ in owners)
-    if allow_legacy_blank_owner:
-        clause = f"({clause} OR owner_key='')"
-    return clause, tuple(owners)
+_PUBLIC_RECORD = "r.visibility_scope='public' AND r.tier='eye_familiar' AND r.evidence_status='confirmed'"
 
 
-def context_for_public_material(
-    conn: Optional[sqlite3.Connection], parts: Sequence[str], *, shadow: bool, public: bool, public_only: bool = False,
-    owner_key: str = "", allow_legacy_blank_owner: bool = False,
+def confirm_public_sense(
+    proposed: Mapping[str, Any],
+    current: Iterable[Mapping[str, Any]],
+) -> bool:
+    """A suggestion from an earlier read must still be public and unchanged."""
+    return any(sense == proposed for sense in current)
+
+
+def meme_read_filter(
+    owner_key: str,
     owner_keys: Sequence[str] = (),
-) -> str:
-    if shadow or conn is None or (public and not public_only):
-        return ""
-    if public_only:
-        grouped: dict[int, str] = {}
-        for sense in public_meme_senses(conn, parts, shadow=shadow):
-            source = sense["source"]
-            suffix = f"（出处：{source}）" if source else ""
-            grouped.setdefault(sense["id"], f"- {sense['term']}：{sense['meaning']}{suffix}")
-        return "\n".join(grouped.values())
-    if owner_key:
-        private_owner_clause, params = _owner_read_clause(
-            owner_key, owner_keys, allow_legacy_blank_owner=allow_legacy_blank_owner)
-        private_owner_clause = private_owner_clause.replace("owner_key", "r.owner_key")
-        rows = conn.execute(
-            "SELECT r.id, r.title, r.meaning, r.aliases, r.tier, r.visibility_scope, "
-            "r.source_ref, r.evidence_status, sm.extra_metadata FROM meme_records r "
-            "LEFT JOIN source_materials sm ON sm.id=r.source_material_id "
-            "WHERE (r.visibility_scope='public' AND r.tier='eye_familiar' "
-            "AND r.evidence_status='confirmed') OR "
-            "(r.visibility_scope='private' AND r.tier='common' AND "
-            f"{private_owner_clause}) ORDER BY r.id", params
-        ).fetchall()
-    else:
-        return ""
-    seen: set[int] = set()
-    lines: List[str] = []
-    for row, term in public_text_hits(parts, rows):
-        record_id = int(row["id"])
-        if record_id in seen:
-            continue
-        seen.add(record_id)
-        meaning = _display_meaning(row)
-        if meaning:
-            source_url = _verified_source_url(row)
-            source_suffix = f"（出处：{source_url}）" if source_url else ""
-            lines.append(f"- {term}：{meaning}{source_suffix}")
-    return "\n".join(lines)
+    *,
+    allow_legacy_blank_owner: bool = False,
+    host_image: bool = False,
+) -> tuple[str, tuple[str, ...]]:
+    owners = tuple(
+        sorted({str(value) for value in (owner_keys or (owner_key,)) if str(value)})
+    )
+    if not owners:
+        return _PUBLIC_RECORD, ()
+    scope = f"r.owner_key IN ({','.join('?' for _ in owners)})"
+    if allow_legacy_blank_owner:
+        scope = f"({scope} OR r.owner_key='')"
+    # Host notes historically accept any private tier for an exact image match.
+    tier = "" if host_image else "AND r.tier='common'"
+    return (
+        f"({_PUBLIC_RECORD}) OR (r.visibility_scope='private' {tier} AND {scope})",
+        owners,
+    )
+
+
+def _authorized_meme_filter(access: TurnAuthority) -> tuple[str, tuple[str, ...]]:
+    cron_owner = access.search_owner
+    owner = cron_owner or (
+        access.write_owner if access.scope.chat.visibility == "private" else ""
+    )
+    return meme_read_filter(
+        owner,
+        access.read_owners if owner else (),
+        allow_legacy_blank_owner=access.scope.is_maintainer or bool(cron_owner),
+    )
+
+
+def _material_rows(
+    conn: sqlite3.Connection, clause: str, params: tuple[str, ...]
+) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT r.id, r.title, r.meaning, r.aliases, r.tier, r.visibility_scope, "
+        "r.source_ref, r.evidence_status, sm.extra_metadata FROM meme_records r "
+        "LEFT JOIN source_materials sm ON sm.id=r.source_material_id "
+        f"WHERE {clause} ORDER BY r.id",
+        params,
+    ).fetchall()
 
 
 def _verified_source_url(row: sqlite3.Row) -> str:
     """Return only the verified page URL, never the fetched page text or quote."""
-    metadata = row["extra_metadata"] if "extra_metadata" in row.keys() else ""
+    if row["visibility_scope"] != "public":
+        return ""
     try:
-        meta = json.loads(str(metadata or "{}"))
+        meta = json.loads(str(row["extra_metadata"] or "{}"))
     except (TypeError, ValueError):
         meta = {}
-    candidate = str(meta.get("verification_url") or "").strip() if isinstance(meta, dict) else ""
-    if not candidate:
-        candidate = str(row["source_ref"] or "").strip() if "source_ref" in row.keys() else ""
+    verified = meta.get("verification_url") if isinstance(meta, dict) else ""
+    candidate = str(verified or "").strip() or str(row["source_ref"] or "").strip()
     parsed = urlparse(candidate)
-    if "visibility_scope" in row.keys() and row["visibility_scope"] != "public":
-        return ""
     return candidate if parsed.scheme in {"http", "https"} and parsed.netloc else ""
 
 
-def available_sticker_titles(
-    conn: Optional[sqlite3.Connection],
-    *,
-    shadow: bool,
-    public: bool,
-    owner_key: str = "",
-    allow_legacy_blank_owner: bool = False,
-    owner_keys: Sequence[str] = (),
-    exclude_record_ids: Collection[int] | None = None,
-    exclude_asset_ids: Collection[int | str] | None = None,
+_STICKER_ASSETS = (
+    "(SELECT GROUP_CONCAT(a.id) FROM meme_assets a WHERE a.record_id=r.id) AS asset_ids"
+)
+
+
+def _sticker_titles(
+    rows: Iterable[sqlite3.Row],
+    excluded_records: Collection[int] = (),
+    excluded_assets: Collection[str] = (),
 ) -> tuple[str, ...]:
-    """Return full normalized short titles (including post-colon usage) for available stickers."""
-    excluded_records = normalize_exclude_record_ids(exclude_record_ids)
-    excluded_assets = normalize_exclude_asset_ids(exclude_asset_ids)
-    if shadow or conn is None or public or not owner_key:
-        return ()
-    private_owner_clause, params = _owner_read_clause(
-        owner_key, owner_keys, allow_legacy_blank_owner=allow_legacy_blank_owner)
-    private_owner_clause = private_owner_clause.replace("owner_key", "r.owner_key")
-    rows = conn.execute(
-        "SELECT r.id, r.title, a.id AS asset_id FROM meme_records r "
-        "JOIN meme_assets a ON a.record_id = r.id WHERE "
-        "(r.visibility_scope='public' AND r.tier='eye_familiar' "
-        "AND r.evidence_status='confirmed') OR "
-        "(r.visibility_scope='private' AND r.tier='common' AND "
-        f"{private_owner_clause}) ORDER BY r.id, a.id", params
-    ).fetchall()
-    titles: List[str] = []
-    seen_titles: set[str] = set()
+    titles = {}
     for row in rows:
-        record_id = int(row["id"])
-        asset_id = str(int(row["asset_id"]))
-        if record_id in excluded_records or asset_id in excluded_assets:
+        if int(row["id"]) in excluded_records or not row["asset_ids"]:
             continue
-        name = " ".join(str(row["title"] or "").split())
-        if not name or name in seen_titles:
-            continue
-        seen_titles.add(name)
-        titles.append(name)
+        if any(
+            asset_id not in excluded_assets for asset_id in row["asset_ids"].split(",")
+        ):
+            name = " ".join(str(row["title"] or "").split())
+            if name:
+                titles[name] = None
     return tuple(titles)
 
 
-def available_sticker_summary(
-    conn: Optional[sqlite3.Connection], *, shadow: bool, public: bool, owner_key: str = "",
-    allow_legacy_blank_owner: bool = False, owner_keys: Sequence[str] = (),
-    exclude_record_ids: Collection[int] | None = None,
-    exclude_asset_ids: Collection[int | str] | None = None,
-) -> str:
-    titles = available_sticker_titles(
-        conn,
-        shadow=shadow,
-        public=public,
-        owner_key=owner_key,
-        allow_legacy_blank_owner=allow_legacy_blank_owner,
-        owner_keys=owner_keys,
-        exclude_record_ids=exclude_record_ids,
-        exclude_asset_ids=exclude_asset_ids,
-    )
-    if not titles:
-        return ""
-    return (
-        "当前库里双方共享、平时闲聊应景或斗图回敬时可搜取发送的有图表情："
-        + "、".join(titles)
-        + "（直接甩图或配半句短话回敬即可，不必解释图意，也不必每轮都发）。"
-    )
-
-
-def _load_permitted_meme_rows(
-    conn: sqlite3.Connection,
-    *,
-    public: bool,
-    owner_key: str,
-    allow_legacy_blank_owner: bool,
-    owner_keys: Sequence[str],
-) -> tuple[List[sqlite3.Row], List[sqlite3.Row]]:
-    public_rows = conn.execute(
-        "SELECT * FROM meme_records WHERE tier='eye_familiar' "
-        "AND visibility_scope='public' AND evidence_status='confirmed' ORDER BY id DESC"
-    ).fetchall()
-    private_rows: List[Any] = []
-    if not public and owner_key:
-        owner_clause, private_params = _owner_read_clause(
-            owner_key, owner_keys, allow_legacy_blank_owner=allow_legacy_blank_owner)
-        private_rows = conn.execute(
-            "SELECT * FROM meme_records WHERE tier='common' AND visibility_scope='private' "
-            f"AND {owner_clause} ORDER BY id DESC", private_params,
-        ).fetchall()
-    return public_rows, private_rows
-
-
-def _trusted_host_note_matches(
-    known_context: TurnMessageInput,
-    *,
-    trusted_known_notes: TrustedKnownNotesMap,
-    permitted_by_id: Mapping[int, sqlite3.Row],
-) -> tuple[list[InboundMemeMatch], set[int]]:
-    verified: list[InboundMemeMatch] = []
-    suppressed_display_ids: set[int] = set()
-    seen_image_keys: set[tuple[int, str]] = set()
-    for line in host_meme_note_lines(known_context):
-        for matched in trusted_known_notes.get(line, ()):
-            if not matched.is_verified_image or matched.record_id not in permitted_by_id:
-                continue
-            suppressed_display_ids.add(matched.record_id)
-            image_key = (matched.record_id, matched.asset_id)
-            if image_key not in seen_image_keys:
-                seen_image_keys.add(image_key)
-                verified.append(matched)
-    return verified, suppressed_display_ids
-
-
 def _structured_image_ref_bytes(ref: object, depth: int = 0) -> list[bytes]:
-    if depth > 4 or ref is None:
+    if depth > 4 or not ref:
         return []
     if isinstance(ref, bytes):
-        return [ref] if ref else []
+        return [ref]
     if isinstance(ref, Mapping):
-        out: list[bytes] = []
-        for key in ("url", "path", "image_path", "image_url"):
-            if key in ref:
-                out.extend(_structured_image_ref_bytes(ref.get(key), depth + 1))
-        return out
+        return [
+            data
+            for key in ("url", "path", "image_path", "image_url")
+            if key in ref
+            for data in _structured_image_ref_bytes(ref[key], depth + 1)
+        ]
     if isinstance(ref, str):
         text = ref.strip()
         if not text or text.startswith(("http://", "https://")):
             return []
-        if text.startswith("data:image/") or text.startswith("data:application/octet-stream"):
+        if text.startswith("data:image/") or text.startswith(
+            "data:application/octet-stream"
+        ):
             try:
-                decoded = meme_assets.decode_data_url(text)
+                decoded = decode_data_url(text)
                 return [decoded] if decoded else []
             except ValueError:
                 return []
@@ -562,7 +424,7 @@ def _structured_image_ref_bytes(ref: object, depth: int = 0) -> list[bytes]:
         if candidate.lower().startswith("file://"):
             candidate = candidate[7:]
         path = Path(os.path.expanduser(candidate))
-        if path.suffix.lower() not in meme_assets.IMAGE_EXTS:
+        if path.suffix.lower() not in IMAGE_EXTS:
             return []
         try:
             return [path.read_bytes()] if path.is_file() else []
@@ -571,191 +433,152 @@ def _structured_image_ref_bytes(ref: object, depth: int = 0) -> list[bytes]:
     return []
 
 
-def _structured_inbound_image_bytes(value: TurnMessageInput, depth: int = 0) -> list[bytes]:
+def _structured_inbound_image_bytes(
+    value: TurnMessageInput, depth: int = 0
+) -> list[bytes]:
     """Extract bytes ONLY from explicit binary/multimodal image blocks (never plain text paths)."""
     if depth > 6 or value is None or isinstance(value, str):
         return []
     if isinstance(value, bytes):
         return [value] if value else []
     if isinstance(value, (list, tuple)):
-        images: list[bytes] = []
-        for item in value:
-            images.extend(_structured_inbound_image_bytes(item, depth + 1))
-        return images
+        return [
+            data
+            for item in value
+            for data in _structured_inbound_image_bytes(item, depth + 1)
+        ]
     if isinstance(value, Mapping):
         kind = str(value.get("type") or "").strip().lower()
-        if kind in {"text", "input_text"}:
+        if kind in _TEXT_BLOCK:
             return []
-        if kind in {"image", "image_url", "input_image", "image_path"}:
+        if kind in _IMAGE_BLOCK:
             for key in ("image_url", "url", "path", "image_path"):
                 if key in value:
                     found = _structured_image_ref_bytes(value.get(key))
                     if found:
                         return found
             source = value.get("source")
-            if isinstance(source, Mapping) and str(source.get("type") or "").strip().lower() == "base64":
-                try:
-                    raw = base64.b64decode(str(source.get("data") or ""), validate=True)
-                    return [raw] if raw else []
-                except (ValueError, binascii.Error):
-                    return []
-            data = value.get("data")
-            if isinstance(data, str) and data:
-                try:
-                    raw = base64.b64decode(data, validate=True)
-                    return [raw] if raw else []
-                except (ValueError, binascii.Error):
-                    return []
-            return []
+            if (
+                isinstance(source, Mapping)
+                and str(source.get("type") or "").strip().lower() == "base64"
+            ):
+                data = str(source.get("data") or "")
+            else:
+                data = value.get("data")
+            if not isinstance(data, str) or not data:
+                return []
+            try:
+                raw = base64.b64decode(data, validate=True)
+                return [raw] if raw else []
+            except (ValueError, binascii.Error):
+                return []
         content = value.get("content")
         if isinstance(content, (list, tuple, Mapping)):
             return _structured_inbound_image_bytes(content, depth + 1)
     return []
 
 
-def _identify_inbound_memes_from_rows(
+def _identify_inbound_memes(
     conn: sqlite3.Connection,
-    user_message: TurnMessageInput,
+    text: str,
+    digests: tuple[str, ...],
+    notes: tuple[str, ...],
     *,
-    known_context: TurnMessageInput,
     trusted_known_notes: TrustedKnownNotesMap,
-    public_rows: Sequence[sqlite3.Row],
-    private_rows: Sequence[sqlite3.Row],
+    rows: list[sqlite3.Row],
 ) -> tuple[tuple[InboundMemeMatch, ...], set[int]]:
-    permitted_by_id: dict[int, sqlite3.Row] = {int(row["id"]): row for row in [*public_rows, *private_rows]}
-    host_verified, suppressed_display_ids = _trusted_host_note_matches(
-        known_context,
-        trusted_known_notes=trusted_known_notes,
-        permitted_by_id=permitted_by_id,
-    )
-    results: list[InboundMemeMatch] = []
-    seen_image_keys: set[tuple[int, str]] = set()
-    seen_record_ids: set[int] = set()
+    permitted = {row["id"]: row for row in rows}
+    images: dict[tuple[int, str], InboundMemeMatch] = {}
+    if digests:
+        for row in conn.execute(
+            """SELECT a.id,a.record_id,a.sha256 FROM json_each(?) AS wanted
+                 JOIN meme_assets a ON a.sha256=wanted.value ORDER BY wanted.key""",
+            (json.dumps(digests),),
+        ):
+            if row["record_id"] in permitted:
+                key = (row["record_id"], str(row["id"]))
+                images[key] = _verified_meme_from_row(
+                    permitted[key[0]],
+                    asset_id=key[1],
+                    sha256=row["sha256"],
+                    via="image",
+                )
 
-    for data in _structured_inbound_image_bytes(user_message):
-        hit = asset_record_for_image(conn, data)
-        if hit is None:
-            continue
-        record_id = int(hit.row["id"])
-        image_key = (record_id, str(hit.asset_id))
-        if record_id not in permitted_by_id or image_key in seen_image_keys:
-            continue
-        seen_image_keys.add(image_key)
-        seen_record_ids.add(record_id)
-        results.append(_verified_meme_from_row(
-            hit.row, asset_id=str(hit.asset_id), sha256=hit.sha256, via="image",
-        ))
+    suppressed = set()
+    for note in notes:
+        for match in trusted_known_notes.get(note, ()):
+            if match.is_verified_image and match.record_id in permitted:
+                suppressed.add(match.record_id)
+                images.setdefault((match.record_id, match.asset_id), match)
 
-    for item in host_verified:
-        image_key = (item.record_id, item.asset_id)
-        if image_key not in seen_image_keys:
-            seen_image_keys.add(image_key)
-            seen_record_ids.add(item.record_id)
-            results.append(item)
-
-    text = message_text(user_message)
+    results = list(images.values())
+    seen = {item.record_id for item in results}
     if text:
-        for row, _term in public_text_hits([text], public_rows):
-            record_id = int(row["id"])
-            if record_id not in seen_record_ids:
-                seen_record_ids.add(record_id)
+        public_rows = [row for row in rows if row["visibility_scope"] == "public"]
+        private_rows = [row for row in rows if row["visibility_scope"] == "private"]
+        hits = [
+            *(row for row, _ in public_text_hits([text], public_rows)),
+            *alias_records(text, private_rows),
+        ]
+        for row in hits:
+            if row["id"] not in seen:
                 results.append(_verified_meme_from_row(row, via="alias"))
-        for row in alias_records(text, private_rows):
-            record_id = int(row["id"])
-            if record_id not in seen_record_ids:
-                seen_record_ids.add(record_id)
-                results.append(_verified_meme_from_row(row, via="alias"))
-
-    return tuple(results), suppressed_display_ids
+                seen.add(row["id"])
+    return tuple(results), suppressed
 
 
-def _collect_display_material(
-    conn: sqlite3.Connection,
-    matches: tuple[InboundMemeMatch, ...],
+def _collect_turn_memes(
+    conn: Optional[sqlite3.Connection],
+    text: str,
+    image_digests: tuple[str, ...],
+    notes: tuple[str, ...],
     *,
-    suppressed_display_ids: Collection[int],
-    public: bool,
-    owner_key: str,
-    allow_legacy_blank_owner: bool,
-    owner_keys: Sequence[str],
+    trusted_known_notes: TrustedKnownNotesMap,
+    private_view: bool,
+    clause: str,
+    params: tuple[str, ...],
 ) -> CollectedTurnMemes:
-    private_view = not public and bool(owner_key)
-    sticker_titles: tuple[str, ...] = ()
-    reminder_pairs: list[tuple[str, str]] = []
+    """Read permitted matches and display data without composing prompt text."""
+    if conn is None:
+        return CollectedTurnMemes(matches=())
+    assets = f", {_STICKER_ASSETS}" if private_view else ""
+    rows = conn.execute(
+        f"SELECT r.id, r.title, r.meaning, r.aliases, r.tier, r.visibility_scope, r.source_ref, "
+        f"r.evidence_status, r.updated_at{assets} FROM meme_records r "
+        f"WHERE {clause} ORDER BY r.id DESC",
+        params,
+    ).fetchall()
+    identified, suppressed = _identify_inbound_memes(
+        conn,
+        text,
+        image_digests,
+        notes,
+        trusted_known_notes=trusted_known_notes,
+        rows=rows,
+    )
+    sticker_titles = ()
+    reminders = []
     if private_view:
-        sticker_titles = available_sticker_titles(
-            conn,
-            shadow=False,
-            public=False,
-            owner_key=owner_key,
-            allow_legacy_blank_owner=allow_legacy_blank_owner,
-            owner_keys=owner_keys,
-            exclude_record_ids=inbound_image_record_ids(matches),
-            exclude_asset_ids=inbound_image_asset_ids(matches),
+        sticker_titles = _sticker_titles(
+            reversed(rows),
+            inbound_image_record_ids(identified),
+            inbound_image_asset_ids(identified),
         )
-        reminder_clause, reminder_params = _owner_read_clause(
-            owner_key, owner_keys, allow_legacy_blank_owner=allow_legacy_blank_owner,
-        )
-        reminder_rows = conn.execute(
-            "SELECT title, meaning, evidence_status FROM meme_records WHERE tier='common' "
-            "AND visibility_scope='private' AND " + reminder_clause +
-            " ORDER BY updated_at DESC, id DESC LIMIT 3",
-            reminder_params,
-        ).fetchall()
-        for row in reminder_rows:
+        for row in sorted(
+            (row for row in rows if row["visibility_scope"] == "private"),
+            key=lambda row: (row["updated_at"], row["id"]),
+            reverse=True,
+        )[:3]:
             title = " ".join(str(row["title"] or "").split())
             meaning = " ".join(_display_meaning(row).split())
             if title and meaning:
-                reminder_pairs.append((title, meaning))
+                reminders.append((title, meaning))
     return CollectedTurnMemes(
-        matches=matches,
-        suppressed_display_ids=tuple(sorted(suppressed_display_ids)),
-        reminder_items=tuple(reminder_pairs),
+        matches=identified,
+        suppressed_display_ids=tuple(sorted(suppressed)),
+        reminder_items=tuple(reminders),
         available_sticker_titles=sticker_titles,
         private_view=private_view,
-    )
-
-
-def collect_turn_memes(
-    conn: Optional[sqlite3.Connection],
-    user_message: TurnMessageInput,
-    *,
-    known_context: TurnMessageInput = None,
-    trusted_known_notes: TrustedKnownNotesMap = MappingProxyType({}),
-    shadow: bool,
-    public: bool,
-    owner_key: str = "",
-    allow_legacy_blank_owner: bool = False,
-    owner_keys: Sequence[str] = (),
-) -> CollectedTurnMemes:
-    """Read permitted matches and display data without composing prompt text."""
-    _validate_turn_message_input(user_message, field_name="user_message")
-    _validate_turn_message_input(known_context, field_name="known_context")
-    if shadow or conn is None:
-        return CollectedTurnMemes(matches=())
-    public_rows, private_rows = _load_permitted_meme_rows(
-        conn,
-        public=public,
-        owner_key=owner_key,
-        allow_legacy_blank_owner=allow_legacy_blank_owner,
-        owner_keys=owner_keys,
-    )
-    identified, suppressed_display_ids = _identify_inbound_memes_from_rows(
-        conn,
-        user_message,
-        known_context=known_context,
-        trusted_known_notes=trusted_known_notes,
-        public_rows=public_rows,
-        private_rows=private_rows,
-    )
-    return _collect_display_material(
-        conn,
-        identified,
-        suppressed_display_ids=suppressed_display_ids,
-        public=public,
-        owner_key=owner_key,
-        allow_legacy_blank_owner=allow_legacy_blank_owner,
-        owner_keys=owner_keys,
     )
 
 
@@ -768,7 +591,11 @@ def parse_aliases(value: Any) -> List[str]:
             parsed = json.loads(value or "[]")
         except (ValueError, TypeError):
             return []
-        return [str(item).strip() for item in parsed if str(item).strip()] if isinstance(parsed, list) else []
+        return (
+            [str(item).strip() for item in parsed if str(item).strip()]
+            if isinstance(parsed, list)
+            else []
+        )
     if isinstance(value, (list, tuple)):
         return [str(item).strip() for item in value if str(item).strip()]
     return []
@@ -779,67 +606,45 @@ def _norm(value: Any) -> str:
 
 
 def record_text(title: str, aliases: List[str], meaning: str) -> str:
-    return "\n".join(part for part in (title, "、".join(aliases), meaning) if part).strip()
-
-
-def fts_ids(conn: Any, query: str) -> set[int]:
-    if conn is None or not query:
-        return set()
-    try:
-        safe = query.replace('"', '""')
-        return {
-            int(row[0])
-            for row in conn.execute(
-                "SELECT rowid FROM meme_fts WHERE meme_fts MATCH ?",
-                (f'"{safe}"',),
-            ).fetchall()
-        }
-    except sqlite3.Error as exc:
-        logger.warning("sanae_mem: meme FTS lookup failed (%s: %s)", type(exc).__name__, exc)
-        return set()
+    return "\n".join(
+        part for part in (title, "、".join(aliases), meaning) if part
+    ).strip()
 
 
 def rank_records(
     query: str,
-    top_k: int,
-    *,
-    embed_text: Callable[..., Any],
-    tokens: Callable[[str], Any],
-    cosine: Callable[[Any, Any], float],
-    unpack_vector: Callable[[Any], Any],
+    limit: int,
     rows: Sequence[sqlite3.Row],
-    matched_fts_ids: set[int],
-) -> List[dict[str, Any]]:
-    query = str(query or "").strip()
-    limit = max(1, min(10, int(top_k)))
+    *,
+    data_dir: str | Path,
+) -> list[tuple[sqlite3.Row, float, str]]:
     if not query:
-        return [
-            {"row": row, "score": 0.0, "match": "recent"}
-            for row in sorted(rows, key=lambda item: int(item["id"]), reverse=True)[:limit]
-        ]
+        return [(row, 0.0, "recent") for row in rows]
 
-    query_tokens = set(tokens(query))
+    query_tokens = set(_tokens(query))
     query_norm = _norm(query)
-    query_vector, embedding_real = embed_text(query, query=True)
+    query_vector, embedding_real = _embed_text(query, query=True, data_dir=data_dir)
     now = datetime.now().astimezone()
-    scored: List[Tuple[float, Any, str, float, float, bool]] = []
+    scored = []
     for row in rows:
         aliases = parse_aliases(row["aliases"])
         text = record_text(str(row["title"] or ""), aliases, str(row["meaning"] or ""))
-        row_tokens = set(tokens(text))
+        row_tokens = set(_tokens(text))
         lexical = (
             len(query_tokens & row_tokens) / max(1, len(query_tokens))
-            if query_tokens else 0.0
+            if query_tokens
+            else 0.0
         )
-        semantic = cosine(query_vector, unpack_vector(row["vec"]))
+        semantic = _cosine(query_vector, _unpack_vector(row["vec"]))
         alias_hit = any(
-            alias_norm and (
+            alias_norm
+            and (
                 alias_norm == query_norm
                 or (len(alias_norm) >= 2 and alias_norm in query_norm)
             )
             for alias_norm in (_norm(alias) for alias in aliases)
         )
-        fts_hit = int(row["id"]) in matched_fts_ids
+        fts_hit = bool(row["fts_hit"])
         try:
             created = datetime.fromisoformat(str(row["created_at"]))
             age_days = max(0.0, (now - created).total_seconds() / 86400)
@@ -847,10 +652,7 @@ def rank_records(
             age_days = _RECENCY_DAYS
         recency = math.exp(-age_days / _RECENCY_DAYS)
         if not (
-            alias_hit
-            or lexical > 0
-            or fts_hit
-            or (embedding_real and semantic >= 0.25)
+            alias_hit or lexical > 0 or fts_hit or (embedding_real and semantic >= 0.25)
         ):
             continue
         score = (
@@ -866,20 +668,9 @@ def rank_records(
             match = "text"
         else:
             match = "semantic"
-        scored.append((score, row, match, max(0.0, float(semantic)), lexical, fts_hit))
-    scored.sort(key=lambda item: (item[0], int(item[1]["id"])), reverse=True)
-    return [
-        {
-            "row": row,
-            "score": score,
-            "match": match,
-            "semantic": semantic,
-            "lexical": lexical,
-            "fts_hit": fts_hit,
-            "embedding_real": bool(embedding_real),
-        }
-        for score, row, match, semantic, lexical, fts_hit in scored[:limit]
-    ]
+        scored.append((row, score, match))
+    scored.sort(key=lambda item: (item[1], int(item[0]["id"])), reverse=True)
+    return scored[:limit]
 
 
 def alias_records(text: str, rows: Sequence[sqlite3.Row]) -> List[sqlite3.Row]:
@@ -899,35 +690,6 @@ def alias_records(text: str, rows: Sequence[sqlite3.Row]) -> List[sqlite3.Row]:
     return matched
 
 
-@dataclass(frozen=True)
-class AssetRecordMatch:
-    """Matched stored meme record and exact asset identity for an image hash."""
-
-    row: sqlite3.Row
-    asset_id: int
-    sha256: str
-
-
-def asset_record_for_image(
-    conn: Optional[sqlite3.Connection], data: bytes
-) -> Optional[AssetRecordMatch]:
-    """Return an ``AssetRecordMatch`` when *data* matches a stored asset."""
-    if conn is None:
-        return None
-    sha256 = hashlib.sha256(data).hexdigest()
-    asset = conn.execute(
-        "SELECT id, record_id FROM meme_assets WHERE sha256=?", (sha256,)
-    ).fetchone()
-    if asset is None:
-        return None
-    row = conn.execute(
-        "SELECT * FROM meme_records WHERE id=?", (int(asset["record_id"]),)
-    ).fetchone()
-    if row is None:
-        return None
-    return AssetRecordMatch(row=row, asset_id=int(asset["id"]), sha256=sha256)
-
-
 def public_terms(title: str, aliases: Sequence[str]) -> List[str]:
     title = str(title or "")
     if "/" in title:
@@ -943,14 +705,16 @@ def public_terms(title: str, aliases: Sequence[str]) -> List[str]:
     return result
 
 
-def public_text_hits(parts: Sequence[str], rows: Sequence[sqlite3.Row]) -> List[Tuple[sqlite3.Row, str]]:
-    segments = [str(part) for part in parts if isinstance(part, str) and part]
+def public_text_hits(
+    parts: Sequence[str], rows: Sequence[sqlite3.Row]
+) -> List[Tuple[sqlite3.Row, str]]:
+    segments = [_norm(part) for part in parts if isinstance(part, str) and part]
     if not segments:
         return []
     hits: List[Tuple[sqlite3.Row, str]] = []
     for row in rows:
         for term in public_terms(row["title"], parse_aliases(row["aliases"])):
             norm_term = _norm(term)
-            if norm_term and any(norm_term in _norm(segment) for segment in segments):
+            if norm_term and any(norm_term in segment for segment in segments):
                 hits.append((row, term))
     return hits

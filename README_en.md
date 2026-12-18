@@ -11,7 +11,7 @@ Move past customer-service tone and brittle rule-books so virtual characters ret
 
 🌐 [**简体中文**](README.md) | **English**
 
-[**Architecture**](#-1-how-it-works-at-a-glance) · [**Quick Start**](#-2-quick-start-only-one-extra-no-thinking-flash-model-required) · [**Empirical Takeaways**](#-3-cross-model-benchmarks--key-engineering-takeaways) · [**Docs & Source**](#-4-documentation--source-navigation) · [**License**](#-5-license--acknowledgements)
+[**Architecture**](#overview) · [**Quick Start**](#getting-started) · [**Empirical Takeaways**](#benchmarks) · [**Docs & Source**](#documentation) · [**License**](#license)
 
 </div>
 
@@ -24,6 +24,8 @@ Move past customer-service tone and brittle rule-books so virtual characters ret
 > **Operational Note**: Forgetting curves, staged verification, and nightly metabolism greatly reduce upkeep, but **cannot replace periodic human audits**. Back up and periodically inspect `MEMORY.md`, `USER.md`, commitments, and vector indexes.
 
 ---
+
+<a name="overview"></a>
 
 ## 1. How It Works at a Glance
 
@@ -40,7 +42,7 @@ flowchart TB
         A1["6-Axis Mood × First-Person Inner Voice<br/>Global Continuity · Per-Person Isolation"]
         A2["Unified Staging Buffer (memory_staging)<br/>30m/10-Turn Evidence → Fast Route → Offline Deep Review"]
         A3["Orthogonal Circadian Clock (sleep_rhythm_state)<br/>00:00–08:00 Baseline · 3-Tier Daytime Rest · Held Unreads"]
-        A4["Unified-Base Detached Wakes (internal_wake / night_wake)<br/>Free-Think · Async Drawing · Public Isolation · Sleep Reflection"]
+        A4["Unified-Base Detached Wakes (internal_wake / sleep_policy)<br/>Free-Think · Async Drawing · Public Isolation · Sleep Reflection"]
     end
 
     Prompt -->|"Platform Delivery Confirmed (DeliveryReceipt)"| Async
@@ -73,6 +75,8 @@ flowchart TB
 4. **Unified Persona Base Across Detached Wakes & Async Drawing**: Private free-think (`private_owner`), public browsing (`public_clean`), and overnight reflection (`no_outbound`) all share the full persona base (`build_sanae_wake_base`: active persona, `SOUL.md`, `BEHAVIOR.md`, resident files, and read-only own memory). Public browsing isolates only private chat transcripts and outsiders' memories; drawing runs asynchronously in the background with a single-line transient progress indicator; overnight reflection is physically zero-outbound with bounded read-only memory search, separating objective `journal` entries from an optional subjective `afterglow` carried gently into next morning's wake.
 
 ---
+
+<a name="getting-started"></a>
 
 ## 2. Quick Start (Only One Extra No-Thinking Flash Model Required)
 
@@ -128,6 +132,8 @@ auxiliary:
 
 ---
 
+<a name="benchmarks"></a>
+
 ## 3. Cross-Model Benchmarks & Key Engineering Takeaways
 
 Across six-stage prompt ablations and controlled stress tests on DeepSeek V4 Pro, Kimi K3.1 Pro, GPT 6.1 Sol, and Gemini 4 Argon (full tables and raw transcripts in [Live Benchmark Samples](docs/en/benchmark-samples.md) and [Research Directions & Laws](docs/en/research-directions-and-laws.md)):
@@ -138,6 +144,8 @@ Across six-stage prompt ablations and controlled stress tests on DeepSeek V4 Pro
 
 ---
 
+<a name="documentation"></a>
+
 ## 4. Documentation & Source Navigation
 
 - **[Live Benchmark Samples](docs/en/benchmark-samples.md)** — 4-model side-by-side transcripts, CoT excerpts, `v5 → v10` ablation metrics, and known limitations
@@ -147,6 +155,8 @@ Across six-stage prompt ablations and controlled stress tests on DeepSeek V4 Pro
 - **[`prompts/SOUL.md`](prompts/SOUL.md)** · **[`prompts/BEHAVIOR.md`](prompts/BEHAVIOR.md)** · **[Persona Example](prompts/examples/persona_sanae.example.md)** · **[Host Patches](patches/hermes-agent/README_en.md)**
 
 ---
+
+<a name="license"></a>
 
 ## 5. License & Acknowledgements
 

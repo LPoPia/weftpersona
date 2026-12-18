@@ -4,14 +4,18 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from ..infra.event_fields import _split_known_meme_notes
-from ..infra.defaults import DEFAULT_PARTNER_ROLE
-from ..storage.impression_store import (
-    Impression, compose_impression_sections, effective_impression, impression_recent_fragments, parse_impression_sections,
-)
-from .daily_inputs import _assistant_quote_safe, _normalize_input
-from .daily_semantics import _DESIGN_INTENT_CLAUSE
+from sanae_mem.infra.contracts import Impression
 
+from ..config_schema import DEFAULT_PARTNER_ROLE
+from ..infra.event_fields import _split_known_meme_notes
+from ..storage.impression_store import (
+    compose_impression_sections,
+    effective_impression,
+    impression_recent_fragments,
+    parse_impression_sections,
+)
+from .daily_context import _DESIGN_INTENT_CLAUSE
+from .daily_inputs import _assistant_quote_safe, _normalize_input
 
 IMPRESSION_SCHEMA = {
     "name": "sanae_impression",
@@ -26,7 +30,10 @@ IMPRESSION_SCHEMA = {
         "type": "object",
         "properties": {
             "operation": {"type": "string", "enum": ["read", "write"]},
-            "text": {"type": "string", "description": "write 时，用第一人称写下我现在的理解"},
+            "text": {
+                "type": "string",
+                "description": "write 时，用第一人称写下我现在的理解",
+            },
         },
         "required": ["operation"],
         "additionalProperties": False,
@@ -87,7 +94,9 @@ class StatedRecent:
 
 
 def ground_stated_recent(
-    raw: object, authored: str, previous: tuple[str, ...],
+    raw: object,
+    authored: str,
+    previous: tuple[str, ...],
 ) -> StatedRecent | None:
     if not isinstance(raw, Mapping):
         return None
@@ -95,22 +104,39 @@ def ground_stated_recent(
     if not isinstance(text, str) or not isinstance(quote, str):
         return None
     text = text.strip()
-    if (not text or not 2 <= len(quote) <= 160 or quote not in authored
-            or not _assistant_quote_safe(quote) or _DESIGN_INTENT_CLAUSE.search(f"{text} {quote}")
-            or len(impression_recent_fragments(text)) != 1 or "【" in text):
+    if (
+        not text
+        or not 2 <= len(quote) <= 160
+        or quote not in authored
+        or not _assistant_quote_safe(quote)
+        or _DESIGN_INTENT_CLAUSE.search(f"{text} {quote}")
+        or len(impression_recent_fragments(text)) != 1
+        or "【" in text
+    ):
         return None
-    if replaces is not None and (type(replaces) is not int or not 1 <= replaces <= len(previous)):
+    if replaces is not None and (
+        type(replaces) is not int or not 1 <= replaces <= len(previous)
+    ):
         return None
     return StatedRecent(text, quote, replaces)
 
 
-def delivered_manual_baselines(transcript: Sequence[Mapping[str, object]]) -> tuple[str, ...]:
-    start = next((i for i in range(len(transcript) - 1, -1, -1) if transcript[i].get("role") == "user"), -1)
+def delivered_manual_baselines(
+    transcript: Sequence[Mapping[str, object]],
+) -> tuple[str, ...]:
+    start = next(
+        (
+            i
+            for i in range(len(transcript) - 1, -1, -1)
+            if transcript[i].get("role") == "user"
+        ),
+        -1,
+    )
     if start < 0:
         return ()
     drafts: list[str] = []
     impression_calls: set[str] = set()
-    for message in transcript[start + 1:]:
+    for message in transcript[start + 1 :]:
         calls = message.get("tool_calls")
         if message.get("role") == "assistant" and isinstance(calls, (tuple, list)):
             for call in calls:
@@ -118,13 +144,20 @@ def delivered_manual_baselines(transcript: Sequence[Mapping[str, object]]) -> tu
                     continue
                 function = call.get("function")
                 call_id = call.get("id")
-                if isinstance(function, Mapping) and function.get("name") == "sanae_impression" and isinstance(call_id, str):
+                if (
+                    isinstance(function, Mapping)
+                    and function.get("name") == "sanae_impression"
+                    and isinstance(call_id, str)
+                ):
                     impression_calls.add(call_id)
         if message.get("role") != "tool":
             continue
         call_id, name = message.get("tool_call_id"), message.get("name")
-        if (not isinstance(call_id, str) or not call_id
-                or (call_id not in impression_calls and name != "sanae_impression")):
+        if (
+            not isinstance(call_id, str)
+            or not call_id
+            or (call_id not in impression_calls and name != "sanae_impression")
+        ):
             continue
         content = message.get("content")
         if not isinstance(content, str):
@@ -136,14 +169,19 @@ def delivered_manual_baselines(transcript: Sequence[Mapping[str, object]]) -> tu
         if not isinstance(result, dict) or result.get("ok") is not True:
             continue
         receipt = result.get("result")
-        draft = receipt.get("impression_proposal") if isinstance(receipt, dict) else None
+        draft = (
+            receipt.get("impression_proposal") if isinstance(receipt, dict) else None
+        )
         if isinstance(draft, str) and (baseline := parse_impression_sections(draft)[0]):
             drafts.append(baseline)
     return tuple(drafts)
 
 
 def build_impression_prompt(
-    *, partner_name: str = "", partner_role: str = DEFAULT_PARTNER_ROLE, partner_pronoun: str = "他",
+    *,
+    partner_name: str = "",
+    partner_role: str = DEFAULT_PARTNER_ROLE,
+    partner_pronoun: str = "他",
     is_maintainer: bool = True,
 ) -> str:
     text = IMPRESSION_PROMPT
@@ -153,8 +191,10 @@ def build_impression_prompt(
 
     if not is_maintainer:
         text = (
-            text.replace("对方（user）是我的挚友（称呼他一律用「他」，不用「她」）。",
-                         "对方（user）是当前对话者（外部私聊朋友/陌生网友，绝不沿用固定的关系称呼）。")
+            text.replace(
+                "对方（user）是我的挚友（称呼他一律用「他」，不用「她」）。",
+                "对方（user）是当前对话者（外部私聊朋友/陌生网友，绝不沿用固定的关系称呼）。",
+            )
             .replace("我最近眼里的他", "我对当前对话者的印象")
             .replace("像挚友之间", "在正常交往中")
             .replace("我的挚友", "当前对话者")
@@ -163,10 +203,15 @@ def build_impression_prompt(
         if name:
             text = text.replace("对方（user）", f"{name}（user）", 1)
         if role != "挚友":
-            text = text.replace("我的挚友", f"我的{role}").replace("像挚友之间", f"像{role}之间")
+            text = text.replace("我的挚友", f"我的{role}").replace(
+                "像挚友之间", f"像{role}之间"
+            )
         if pronoun == "她":
             text = (
-                text.replace("（称呼他一律用「他」，不用「她」）", "（称呼她一律用「她」，不用「他」）")
+                text.replace(
+                    "（称呼他一律用「他」，不用「她」）",
+                    "（称呼她一律用「她」，不用「他」）",
+                )
                 .replace("我最近眼里的他", "我最近眼里的她")
                 .replace("我对他", "我对她")
                 .replace("他维护或修改我", "她维护或修改我")
@@ -188,7 +233,10 @@ class GroundedImpression:
 
 
 def ground_impression(
-    candidate: Mapping[str, object], *, user: str, user_authored: bool,
+    candidate: Mapping[str, object],
+    *,
+    user: str,
+    user_authored: bool,
 ) -> GroundedImpression | None:
     speaker = str(candidate.get("speaker") or "").strip()
     evidence = str(candidate.get("quote") or candidate.get("evidence") or "").strip()
@@ -209,12 +257,19 @@ def ground_impression(
         or evidence not in authored
     ):
         return None
-    return GroundedImpression(text=text, baseline=baseline, recent=recent, evidence=evidence)
+    return GroundedImpression(
+        text=text, baseline=baseline, recent=recent, evidence=evidence
+    )
 
 
 def compose_impression_revision(
-    candidate: GroundedImpression, base: Impression | None, *,
-    revision: int, turn_id: str, now: float, source_context: str,
+    candidate: GroundedImpression,
+    base: Impression | None,
+    *,
+    revision: int,
+    turn_id: str,
+    now: float,
+    source_context: str,
 ) -> Impression | None:
     raw_text = candidate.text
     cand_baseline, cand_recent = candidate.baseline, candidate.recent
@@ -250,7 +305,11 @@ def compose_impression_revision(
     if base is not None and effective_base is not None:
         if text == effective_base.text:
             return None
-        if not (turn_id and base.turn_id) and base.speaker == "user" and candidate.evidence == base.evidence:
+        if (
+            not (turn_id and base.turn_id)
+            and base.speaker == "user"
+            and candidate.evidence == base.evidence
+        ):
             return None
 
     return Impression(
