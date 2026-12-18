@@ -3,13 +3,311 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
-from contextlib import closing
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from datetime import date, datetime
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any, TypeVar
 
 from ..infra.atomic_io import atomic_write_text
-from .sqlite_facade import connect_readonly, connect_readwrite
+from ..infra.sleep_rhythm import SleepRhythmState, SleepRhythmStore
+
+T = TypeVar("T")
+SqlParams = Sequence[Any] | Mapping[str, Any]
+
+
+def _configure_connection(
+    conn: sqlite3.Connection,
+    *,
+    readonly: bool = False,
+    wal: bool = True,
+) -> sqlite3.Connection:
+    """Apply standard PRAGMAs and Row factory to a SQLite connection."""
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=10000")
+    if readonly:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    if wal:
+        for attempt in range(10):
+            try:
+                row = conn.execute("PRAGMA journal_mode").fetchone()
+                mode = str(row[0]).lower() if row is not None else ""
+                if mode == "wal":
+                    break
+                conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" not in msg and "busy" not in msg) or attempt == 9:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _connect_database(
+    path: Path | str, *, readonly: bool = False, create: bool = False, wal: bool = True
+) -> sqlite3.Connection:
+    file = Path(path)
+    if create:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        target = str(file)
+    else:
+        mode = "ro" if readonly else "rw"
+        target = f"{file.resolve().as_uri()}?mode={mode}"
+    conn = sqlite3.connect(
+        target, uri=not create, timeout=10.0, check_same_thread=False
+    )
+    try:
+        return _configure_connection(conn, readonly=readonly, wal=wal)
+    except BaseException:
+        conn.close()
+        raise
+
+
+def connect_readonly(path: Path | str) -> sqlite3.Connection:
+    return _connect_database(path, readonly=True)
+
+
+def connect_readwrite(
+    path: Path | str, *, create: bool = True, wal: bool = True
+) -> sqlite3.Connection:
+    return _connect_database(path, create=create, wal=wal)
+
+
+def table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
+def owner_predicate(
+    owners: Sequence[str], *, column: str = "owner_key"
+) -> tuple[str, list[str]]:
+    """Translate authorized owner keys into a fail-closed SQL predicate."""
+    if not owners:
+        return "0", []
+    return f"{column} IN ({','.join('?' for _ in owners)})", list(owners)
+
+
+class _ThreadReadState(threading.local):
+    readonly: sqlite3.Connection | None = None
+
+
+class SqliteFacade:
+    """One writer with nested savepoints and independent thread-local readers."""
+
+    def __init__(
+        self,
+        *,
+        lock: threading.RLock | None = None,
+        conn: sqlite3.Connection | None = None,
+        db_path: Path | str | None = None,
+    ) -> None:
+        self._lock = lock if lock is not None else threading.RLock()
+        self._metadata_lock = threading.Lock()
+        self._thread_state = _ThreadReadState()
+        self.attach(conn, db_path=db_path)
+
+    @property
+    def is_open(self) -> bool:
+        if self._thread_state.readonly is not None:
+            return True
+        with self._metadata_lock:
+            return self._metadata[0]
+
+    @property
+    def connection(self) -> sqlite3.Connection | None:
+        with self.read_connection() as conn:
+            return conn
+
+    @property
+    def db_path(self) -> Path | None:
+        with self._metadata_lock:
+            return self._metadata[1]
+
+    @property
+    def tx_depth(self) -> int:
+        with self._lock:
+            return self._tx_depth
+
+    def attach(
+        self,
+        conn: sqlite3.Connection | None,
+        *,
+        db_path: Path | str | None = None,
+    ) -> None:
+        with self._lock:
+            if db_path is None and conn is not None:
+                db_path = next(
+                    (
+                        row[2]
+                        for row in conn.execute("PRAGMA database_list")
+                        if row[1] == "main"
+                    ),
+                    None,
+                )
+            path = Path(db_path).resolve() if db_path else None
+            self._owned_conn = conn
+            self._tx_depth = 0
+            with self._metadata_lock:
+                self._metadata = (conn is not None, path)
+
+    def close(self) -> None:
+        with self._lock:
+            with self._metadata_lock:
+                self._metadata = (False, None)
+            conn, self._owned_conn = self._owned_conn, None
+            self._tx_depth = 0
+            if conn is not None:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                finally:
+                    conn.close()
+
+    def read(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        with self.read_connection(required=True) as conn:
+            assert conn is not None
+            return fn(conn)
+
+    @contextmanager
+    def read_connection(
+        self, *, required: bool = False
+    ) -> Iterator[sqlite3.Connection | None]:
+        if self._thread_state.readonly is not None:
+            yield self._thread_state.readonly
+            return
+        with self._lock:
+            conn = self._owned_conn
+            if required and conn is None:
+                raise RuntimeError("SQLite connection is not open")
+            yield conn
+
+    def permission_reader(
+        self, connection: sqlite3.Connection | None
+    ) -> AbstractContextManager[sqlite3.Connection | None]:
+        """Use the caller's write transaction, or read committed grants without its lock."""
+        if connection is not None:
+            return nullcontext(connection)
+        return (
+            self.thread_readonly()
+            if self.db_path is not None
+            else self.read_connection()
+        )
+
+    def read_optional(self, fn: Callable[[sqlite3.Connection | None], T]) -> T:
+        with self.read_connection() as conn:
+            return fn(conn)
+
+    def fetchone(self, sql: str, params: SqlParams = ()) -> sqlite3.Row | None:
+        return self.read(lambda conn: conn.execute(sql, params).fetchone())
+
+    def fetchall(self, sql: str, params: SqlParams = ()) -> list[sqlite3.Row]:
+        return self.read(lambda conn: conn.execute(sql, params).fetchall())
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Acquire the facade's reentrant lock without opening a transaction."""
+        with self._lock:
+            yield
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        if self._thread_state.readonly is not None:
+            raise RuntimeError(
+                "cannot open write transaction inside read-only thread scope"
+            )
+        with self._lock:
+            conn = self._owned_conn
+            if conn is None:
+                raise RuntimeError("SQLite connection is not open")
+            savepoint = f"_sanae_sp_{self._tx_depth}" if conn.in_transaction else ""
+            conn.execute(f"SAVEPOINT {savepoint}" if savepoint else "BEGIN IMMEDIATE")
+            self._tx_depth += 1
+            try:
+                yield conn
+                if savepoint:
+                    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                elif conn.in_transaction:
+                    conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    if savepoint:
+                        conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    else:
+                        conn.rollback()
+                raise
+            finally:
+                self._tx_depth -= 1
+
+    def write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        with self.transaction() as conn:
+            return fn(conn)
+
+    def execute(self, sql: str, params: SqlParams = ()) -> sqlite3.Cursor:
+        with self.transaction() as conn:
+            return conn.execute(sql, params)
+
+    @contextmanager
+    def thread_readonly(
+        self,
+        *,
+        deadline: float | None = None,
+    ) -> Iterator[sqlite3.Connection | None]:
+        if self._thread_state.readonly is not None:
+            yield self._thread_state.readonly
+            return
+        with self._metadata_lock:
+            is_open, path = self._metadata
+        if not is_open:
+            raise RuntimeError("SQLite connection is not open")
+        if path is None or not path.is_file():
+            yield None
+            return
+        conn = connect_readonly(path)
+        try:
+            if deadline is not None:
+                conn.set_progress_handler(
+                    lambda: int(time.monotonic() >= deadline), 5000
+                )
+            self._thread_state.readonly = conn
+            yield conn
+        finally:
+            self._thread_state.readonly = None
+            conn.close()
+
+
+@contextmanager
+def open_sleep_rhythm(data_dir: Path, profile_key: str) -> Iterator[SleepRhythmStore]:
+    path = data_dir / "sanae.db"
+    if path.is_file():
+        with closing(connect_readwrite(path, create=False)) as connection:
+            if supported_schema_version(connection) == CURRENT_SCHEMA_VERSION:
+                yield SleepRhythmStore(connection, profile_key)
+                return
+    with closing(open_database(path)) as connection:
+        yield SleepRhythmStore(connection, profile_key)
+
+
+def read_sleep_rhythm(data_dir: Path, profile_key: str) -> SleepRhythmState | None:
+    path = data_dir / "sanae.db"
+    if not path.is_file():
+        return None
+    with closing(open_readonly_database(path)) as connection:
+        if supported_schema_version(connection) != CURRENT_SCHEMA_VERSION:
+            return None
+        return SleepRhythmStore(connection, profile_key).view()
 
 
 def supported_schema_version(conn: sqlite3.Connection) -> int:
@@ -61,14 +359,20 @@ def _check_existing_database(path: Path) -> None:
         except FileNotFoundError as exc:
             # SQLite may checkpoint or finish rollback between seeing a sidecar
             # and opening it. Discard that copy and check the current layout.
-            if attempt == 2 or exc.filename is None or Path(exc.filename) not in sidecars:
+            if (
+                attempt == 2
+                or exc.filename is None
+                or Path(exc.filename) not in sidecars
+            ):
                 raise
         else:
             return
 
 
 def open_database(
-    path: Path | str, *, archive_dir: Path | str | None = None,
+    path: Path | str,
+    *,
+    archive_dir: Path | str | None = None,
 ) -> sqlite3.Connection:
     """Open a supported database and ensure its current schema.
 
@@ -84,61 +388,136 @@ def open_database(
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             version = supported_schema_version(conn)
-            if version == 8:
-                _upgrade_daily_context(conn)
-            statement = ""
-            for line in CURRENT_SCHEMA_SQL.splitlines(keepends=True):
-                statement += line
-                if sqlite3.complete_statement(statement):
-                    conn.execute(statement)
-                    statement = ""
-            for table, additions in (
-                ("events", {"night_meme_reviewed_through": "INTEGER NOT NULL DEFAULT 0"}),
-                ("meme_records", {
-                    "tier": "TEXT NOT NULL DEFAULT 'common'",
-                    "visibility_scope": "TEXT NOT NULL DEFAULT 'private'",
-                    "evidence_status": "TEXT NOT NULL DEFAULT 'uncertain'",
-                    "source_material_id": "INTEGER",
-                }),
-                ("impression_revisions", {"source_context": "TEXT NOT NULL DEFAULT ''"}),
-                ("impression_night_evidence", {"outgoing_message_id": "TEXT NOT NULL DEFAULT ''"}),
-                ("impression_night_recent", {"perspective": "TEXT NOT NULL DEFAULT ''"}),
-                ("commitments", {
-                    "source_context": "TEXT NOT NULL DEFAULT ''",
-                    "private_probe_turn": "TEXT NOT NULL DEFAULT ''",
-                    "private_probe_at": "TEXT NOT NULL DEFAULT ''",
-                    "deadline_at": "TEXT",
-                }),
-                ("cron_state_settlements", {"curiosity_snapshot": "TEXT"}),
-                ("memory_staging", {"review_ready_at": "REAL"}),
-                ("inner_state_revisions", {
-                    "pending_spark_id": "TEXT NOT NULL DEFAULT ''",
-                    "pending_spark_text": "TEXT NOT NULL DEFAULT ''",
-                }),
-                ("sleep_rhythm_state", {
-                    "sleep_hours_accumulated": "REAL NOT NULL DEFAULT 0",
-                    "wake_buffer_minutes": "INTEGER NOT NULL DEFAULT 10",
-                    "sleep_kind": "TEXT NOT NULL DEFAULT ''",
-                    "sleep_need_hours": "REAL NOT NULL DEFAULT 8.0",
-                }),
-                ("sleep_wake_claims", {
-                    "afterglow": "TEXT NOT NULL DEFAULT ''",
-                }),
-            ):
-                columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-                for column, definition in additions.items():
-                    if column not in columns:
-                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-            if version in (8, 9):
-                _rebuild_commitments_status_check(conn)
-            _ensure_night_evidence_indexes(conn)
-            _retire_free_think_reflections(conn, database_path=database_path, archive_dir=archive_dir)
-            if version != CURRENT_SCHEMA_VERSION:
-                conn.execute(f"PRAGMA user_version={CURRENT_SCHEMA_VERSION}")
+            if version != CURRENT_SCHEMA_VERSION or not _current_layout(conn):
+                _install_schema(conn, version, database_path, archive_dir)
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+_ADDITIVE_COLUMNS = {
+    "events": ("night_meme_reviewed_through",),
+    "meme_records": (
+        "tier",
+        "visibility_scope",
+        "evidence_status",
+        "source_material_id",
+    ),
+    "impression_revisions": ("source_context",),
+    "impression_night_evidence": ("outgoing_message_id",),
+    "impression_night_recent": ("perspective",),
+    "commitments": (
+        "source_context",
+        "private_probe_turn",
+        "private_probe_at",
+        "deadline_at",
+    ),
+    "cron_state_settlements": ("curiosity_snapshot",),
+    "memory_staging": ("review_ready_at",),
+    "inner_state_revisions": ("pending_spark_id", "pending_spark_text"),
+    "sleep_rhythm_state": (
+        "sleep_hours_accumulated",
+        "wake_buffer_minutes",
+        "sleep_kind",
+        "sleep_need_hours",
+    ),
+    "sleep_wake_claims": ("afterglow",),
+}
+
+
+@cache
+def _schema() -> tuple[tuple[str, ...], frozenset[str], dict[tuple[str, str], str]]:
+    statements = []
+    statement = ""
+    for line in CURRENT_SCHEMA_SQL.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            statements.append(statement)
+            statement = ""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript(CURRENT_SCHEMA_SQL)
+        conn.execute(_NIGHT_EVIDENCE_TIME_INDEX_SQL)
+        names = frozenset(
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"
+            )
+        )
+        defaults = {}
+        for table, additions in _ADDITIVE_COLUMNS.items():
+            for _, column, data_type, required, default, _ in conn.execute(
+                "SELECT * FROM pragma_table_info(?)", (table,)
+            ):
+                if column in additions:
+                    defaults[table, column] = (
+                        data_type
+                        + (" NOT NULL" if required else "")
+                        + (f" DEFAULT {default}" if default is not None else "")
+                    )
+        if len(defaults) != sum(map(len, _ADDITIVE_COLUMNS.values())):
+            raise RuntimeError("current schema is missing a migratable column")
+        return tuple(statements), names, defaults
+
+
+def _missing_columns(
+    conn: sqlite3.Connection,
+    definitions: dict[tuple[str, str], str],
+) -> dict[tuple[str, str], str]:
+    tables = tuple(_ADDITIVE_COLUMNS)
+    marks = ",".join("?" for _ in tables)
+    columns = {
+        (table, column)
+        for table, column in conn.execute(
+            f"""SELECT schema.name, info.name FROM sqlite_schema AS schema
+                JOIN pragma_table_info(schema.name) AS info
+                WHERE schema.type='table' AND schema.name IN ({marks})""",
+            tables,
+        )
+    }
+    return {
+        key: definition for key, definition in definitions.items() if key not in columns
+    }
+
+
+_RETIRED_VIDEO_TRIGGERS = ("video_ai", "video_ad", "video_au")
+
+
+def _current_layout(conn: sqlite3.Connection) -> bool:
+    _, expected_names, additions = _schema()
+    names = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema")}
+    if (
+        not expected_names <= names
+        or names.intersection(_RETIRED_VIDEO_TRIGGERS)
+        or "free_think_reflections" in names
+        or "idx_impression_night_personal_occurrence" in names
+        or _missing_columns(conn, additions)
+    ):
+        return False
+    return not _legacy_night_unique_key(conn)
+
+
+def _install_schema(
+    conn: sqlite3.Connection,
+    version: int,
+    path: Path,
+    archive_dir: Path | str | None,
+) -> None:
+    if version == 8:
+        _upgrade_daily_context(conn)
+    for trigger in _RETIRED_VIDEO_TRIGGERS:
+        conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+    statements, _, additions = _schema()
+    for statement in statements:
+        conn.execute(statement)
+    for (table, column), definition in _missing_columns(conn, additions).items():
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    if version in (8, 9):
+        _rebuild_commitments_status_check(conn)
+    _ensure_night_evidence_indexes(conn)
+    _retire_free_think_reflections(conn, database_path=path, archive_dir=archive_dir)
+    if version != CURRENT_SCHEMA_VERSION:
+        conn.execute(f"PRAGMA user_version={CURRENT_SCHEMA_VERSION}")
 
 
 def _retire_free_think_reflections(
@@ -148,10 +527,7 @@ def _retire_free_think_reflections(
     archive_dir: Path | str | None,
 ) -> None:
     """Archive any legacy ``free_think_reflections`` rows before dropping the retired table."""
-    exists = conn.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='free_think_reflections'"
-    ).fetchone()
-    if exists is None:
+    if not table_exists(conn, "free_think_reflections"):
         return
     rows = conn.execute(
         """SELECT owner_key, execution_id, job_id, session_id, finished_at, reflection, created_at
@@ -166,23 +542,6 @@ def _retire_free_think_reflections(
         )
         archive_path = target_dir / "free_think_reflections-archived.jsonl"
         archived_at = datetime.now().astimezone().isoformat()
-        records = [
-            json.dumps(
-                {
-                    "archived_at": archived_at,
-                    "table": "free_think_reflections",
-                    "owner_key": row[0],
-                    "execution_id": row[1],
-                    "job_id": row[2],
-                    "session_id": row[3],
-                    "finished_at": row[4],
-                    "reflection": row[5],
-                    "created_at": row[6],
-                },
-                ensure_ascii=False,
-            )
-            for row in rows
-        ]
         existing_lines: list[str] = []
         seen_keys: set[tuple[str, str]] = set()
         if archive_path.is_file():
@@ -196,63 +555,112 @@ def _retire_free_think_reflections(
                 except ValueError:
                     continue
                 if isinstance(parsed, dict):
-                    seen_keys.add((str(parsed.get("owner_key") or ""), str(parsed.get("execution_id") or "")))
+                    seen_keys.add(
+                        (
+                            str(parsed.get("owner_key") or ""),
+                            str(parsed.get("execution_id") or ""),
+                        )
+                    )
         new_records = [
-            record for row, record in zip(rows, records)
-            if (str(row[0]), str(row[1])) not in seen_keys
+            json.dumps(
+                {
+                    "archived_at": archived_at,
+                    "table": "free_think_reflections",
+                    **dict(row),
+                },
+                ensure_ascii=False,
+            )
+            for row in rows
+            if (str(row["owner_key"]), str(row["execution_id"])) not in seen_keys
         ]
         if new_records:
-            atomic_write_text(archive_path, "\n".join([*existing_lines, *new_records]) + "\n")
+            atomic_write_text(
+                archive_path, "\n".join([*existing_lines, *new_records]) + "\n"
+            )
     conn.execute("DROP INDEX IF EXISTS idx_free_think_reflections_owner_time")
     conn.execute("DROP TABLE free_think_reflections")
 
 
-def _upgrade_daily_context(conn: sqlite3.Connection) -> None:
-    if conn.execute("SELECT 1 FROM pragma_table_info('daily_context')").fetchone() is None:
-        return
-    sequence = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='daily_context'").fetchone()
-    conn.execute(_DAILY_CONTEXT_TABLE_SQL.replace("daily_context (", "daily_context_next (", 1))
-    columns = (
-        "entry_id, owner_key, profile_key, kind, slot, text, opened_on, expires_on, "
-        "source_quote, source_turn, source_kind, author_kind, status, version, created_at, updated_at"
+def _rebuild_legacy_table(
+    conn: sqlite3.Connection,
+    table: str,
+    ddl: str,
+    columns: str,
+    *,
+    autoincrement: bool = False,
+) -> None:
+    replacement = table + "_replacement"
+    sequence = (
+        conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name=?", (table,)
+        ).fetchone()
+        if autoincrement
+        else None
     )
-    conn.execute(f"INSERT INTO daily_context_next ({columns}) SELECT {columns} FROM daily_context")
-    conn.execute("DROP TABLE daily_context")
-    conn.execute("ALTER TABLE daily_context_next RENAME TO daily_context")
+    conn.execute(ddl.replace(f"{table} (", f"{replacement} (", 1))
+    conn.execute(f"INSERT INTO {replacement} ({columns}) SELECT {columns} FROM {table}")
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {replacement} RENAME TO {table}")
     if sequence is not None:
-        conn.execute("DELETE FROM sqlite_sequence WHERE name='daily_context'")
-        conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('daily_context', ?)", sequence)
+        updated = conn.execute(
+            "UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name=?",
+            (sequence[0], table),
+        )
+        if not updated.rowcount:
+            conn.execute(
+                "INSERT INTO sqlite_sequence(name,seq) VALUES (?,?)",
+                (table, sequence[0]),
+            )
+
+
+def _upgrade_daily_context(conn: sqlite3.Connection) -> None:
+    if (
+        conn.execute("SELECT 1 FROM pragma_table_info('daily_context')").fetchone()
+        is not None
+    ):
+        _rebuild_legacy_table(
+            conn,
+            "daily_context",
+            _DAILY_CONTEXT_TABLE_SQL,
+            "entry_id, owner_key, profile_key, kind, slot, text, opened_on, expires_on, "
+            "source_quote, source_turn, source_kind, author_kind, status, version, created_at, updated_at",
+            autoincrement=True,
+        )
+
+
+def _legacy_night_unique_key(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            """SELECT 1 FROM pragma_index_list('impression_night_evidence') AS indexes
+           WHERE indexes.origin='u' AND (
+               SELECT group_concat(name, ',') FROM
+                 (SELECT name FROM pragma_index_info(indexes.name) ORDER BY seqno)
+           )='profile_key,owner_key,perspective,topic,episode' LIMIT 1"""
+        ).fetchone()
+        is not None
+    )
 
 
 def _ensure_night_evidence_indexes(conn: sqlite3.Connection) -> None:
-    legacy_key = ("profile_key", "owner_key", "perspective", "topic", "episode")
     legacy_personal_index = "idx_impression_night_personal_occurrence"
-    indexes = conn.execute(
-        """SELECT name, origin FROM pragma_index_list('impression_night_evidence')
-           WHERE origin='u' OR name=?""",
-        (legacy_personal_index,),
-    ).fetchall()
-    has_legacy_key = any(
-        tuple(column[0] for column in conn.execute(
-            "SELECT name FROM pragma_index_info(?) ORDER BY seqno", (name,),
-        )) == legacy_key
-        for name, origin in indexes if origin == "u"
+    has_legacy_key = _legacy_night_unique_key(conn)
+    has_legacy_personal_index = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?",
+            (legacy_personal_index,),
+        ).fetchone()
+        is not None
     )
-    has_legacy_personal_index = any(name == legacy_personal_index for name, _ in indexes)
     if has_legacy_key or has_legacy_personal_index:
         _repair_night_recent_occurrence_days(conn)
     if has_legacy_key:
-        conn.execute("ALTER TABLE impression_night_evidence RENAME TO impression_night_evidence_legacy")
-        conn.execute(_NIGHT_EVIDENCE_TABLE_SQL)
-        conn.execute(
-            """INSERT INTO impression_night_evidence
-               (profile_key, owner_key, turn_id, platform, incoming_message_id, delivered_at,
-                report_day, episode, perspective, topic, quote, reply_quote, outgoing_message_id)
-               SELECT profile_key, owner_key, turn_id, platform, incoming_message_id, delivered_at,
-                      report_day, episode, perspective, topic, quote, reply_quote, outgoing_message_id
-               FROM impression_night_evidence_legacy"""
+        _rebuild_legacy_table(
+            conn,
+            "impression_night_evidence",
+            _NIGHT_EVIDENCE_TABLE_SQL,
+            "profile_key, owner_key, turn_id, platform, incoming_message_id, delivered_at, "
+            "report_day, episode, perspective, topic, quote, reply_quote, outgoing_message_id",
         )
-        conn.execute("DROP TABLE impression_night_evidence_legacy")
     if has_legacy_personal_index:
         conn.execute(f"DROP INDEX IF EXISTS {legacy_personal_index}")
     conn.execute(_NIGHT_EVIDENCE_TIME_INDEX_SQL)
@@ -268,23 +676,38 @@ def _repair_night_recent_occurrence_days(conn: sqlite3.Connection) -> None:
             evidence = json.loads(raw_evidence)
         except json.JSONDecodeError:
             continue
-        if not isinstance(evidence, list) or len(evidence) != 2 or any(
-            not isinstance(item, dict) or item.get("perspective") != "relationship"
-            or not item.get("message_id") or not item.get("delivery_id")
-            for item in evidence
+        if (
+            not isinstance(evidence, list)
+            or len(evidence) != 2
+            or any(
+                not isinstance(item, dict)
+                or item.get("perspective") != "relationship"
+                or not item.get("message_id")
+                or not item.get("delivery_id")
+                for item in evidence
+            )
         ):
             continue
         try:
             dates = [
-                (date.fromisoformat(item.get("episode")), date.fromisoformat(item.get("sleep_day")))
+                (
+                    date.fromisoformat(item.get("episode")),
+                    date.fromisoformat(item.get("sleep_day")),
+                )
                 for item in evidence
             ]
         except (TypeError, ValueError):
             continue
         days = {sleep_day for _, sleep_day in dates}
-        if (len(days) != 2 or any((calendar_day - sleep_day).days not in (0, 1)
-                                 for calendar_day, sleep_day in dates)
-                or max(calendar_day for calendar_day, _ in dates).isoformat() != published_day):
+        if (
+            len(days) != 2
+            or any(
+                (calendar_day - sleep_day).days not in (0, 1)
+                for calendar_day, sleep_day in dates
+            )
+            or max(calendar_day for calendar_day, _ in dates).isoformat()
+            != published_day
+        ):
             continue
         corrected_day = max(days).isoformat()
         if corrected_day < published_day:
@@ -304,8 +727,9 @@ def open_readonly_database(path: Path | str) -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     try:
         conn.row_factory = sqlite3.Row
-        conn.executescript(CURRENT_SCHEMA_SQL)
-        _ensure_night_evidence_indexes(conn)
+        for statement in _schema()[0]:
+            conn.execute(statement)
+        conn.execute(_NIGHT_EVIDENCE_TIME_INDEX_SQL)
         conn.execute(f"PRAGMA user_version={CURRENT_SCHEMA_VERSION}")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA query_only=ON")
@@ -329,47 +753,19 @@ def _rebuild_commitments_status_check(conn: sqlite3.Connection) -> None:
     """).fetchone()
     if linked is not None:
         raise RuntimeError("commitments migration found an unexpected foreign key")
-    sequence = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='commitments'").fetchone()
-    conn.execute("""
-        CREATE TABLE commitments_replacement (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          owner_key TEXT NOT NULL CHECK(owner_key <> ''),
-          text TEXT NOT NULL CHECK(text <> ''),
-          masked_text TEXT NOT NULL DEFAULT '',
-          source_quote TEXT NOT NULL DEFAULT '',
-          turn_id TEXT NOT NULL DEFAULT '',
-          status TEXT NOT NULL CHECK(status IN ('pending', 'fulfilled', 'cancelled', 'archived_stale')) DEFAULT 'pending',
-          version INTEGER NOT NULL DEFAULT 1,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          fulfilled_at TEXT,
-          cancelled_at TEXT,
-          resolution_evidence TEXT NOT NULL DEFAULT '',
-          source_context TEXT NOT NULL DEFAULT '',
-          private_probe_turn TEXT NOT NULL DEFAULT '',
-          private_probe_at TEXT NOT NULL DEFAULT '',
-          deadline_at TEXT
-        )
-    """)
-    conn.execute("""
-        INSERT INTO commitments_replacement
-        (id, owner_key, text, masked_text, source_quote, turn_id, status, version,
-         created_at, updated_at, fulfilled_at, cancelled_at, resolution_evidence,
-         source_context, private_probe_turn, private_probe_at, deadline_at)
-        SELECT id, owner_key, text, masked_text, source_quote, turn_id, status, version,
-         created_at, updated_at, fulfilled_at, cancelled_at, resolution_evidence,
-         source_context, private_probe_turn, private_probe_at, deadline_at FROM commitments
-    """)
-    conn.execute("DROP TABLE commitments")
-    conn.execute("ALTER TABLE commitments_replacement RENAME TO commitments")
-    if sequence is not None:
-        cursor = conn.execute(
-            "UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='commitments'", (sequence[0],),
-        )
-        if not cursor.rowcount:
-            conn.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('commitments',?)", (sequence[0],))
-    conn.execute("CREATE INDEX idx_commitments_owner_status ON commitments(owner_key, status)")
-    conn.execute("CREATE INDEX idx_commitments_quote ON commitments(owner_key, source_quote)")
+    _rebuild_legacy_table(
+        conn,
+        "commitments",
+        _COMMITMENTS_TABLE_SQL,
+        "id, owner_key, text, masked_text, source_quote, turn_id, status, version, created_at, "
+        "updated_at, fulfilled_at, cancelled_at, resolution_evidence, source_context, "
+        "private_probe_turn, private_probe_at, deadline_at",
+        autoincrement=True,
+    )
+    for statement in _COMMITMENTS_INDEXES_SQL.strip().split(";"):
+        if statement.strip():
+            conn.execute(statement)
+
 
 _NIGHT_EVIDENCE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS impression_night_evidence (
@@ -424,10 +820,14 @@ _DAILY_CONTEXT_TABLE_SQL = """
 
 
 _NIGHT_HABIT_EVIDENCE_TABLE_SQL = (
-    _NIGHT_EVIDENCE_TABLE_SQL
-    .replace("impression_night_evidence", "impression_habit_evidence")
+    _NIGHT_EVIDENCE_TABLE_SQL.replace(
+        "impression_night_evidence", "impression_habit_evidence"
+    )
     .replace("IN ('personal','relationship')", "= 'habit'")
-    .replace("report_day TEXT NOT NULL,", "report_day TEXT NOT NULL, reported_at TEXT NOT NULL DEFAULT '',")
+    .replace(
+        "report_day TEXT NOT NULL,",
+        "report_day TEXT NOT NULL, reported_at TEXT NOT NULL DEFAULT '',",
+    )
 )
 
 _NIGHT_RECENT_TABLE_SQL = """
@@ -445,7 +845,37 @@ CREATE TABLE IF NOT EXISTS impression_night_recent (
 """
 
 
-CURRENT_SCHEMA_SQL = r"""
+_COMMITMENTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS commitments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_key TEXT NOT NULL CHECK(owner_key <> ''),
+  text TEXT NOT NULL CHECK(text <> ''),
+  masked_text TEXT NOT NULL DEFAULT '',
+  source_quote TEXT NOT NULL DEFAULT '',
+  turn_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK(status IN ('pending', 'fulfilled', 'cancelled', 'archived_stale')) DEFAULT 'pending',
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  fulfilled_at TEXT,
+  cancelled_at TEXT,
+  resolution_evidence TEXT NOT NULL DEFAULT '',
+  -- v5: canonical provenance JSON of the turn that made the promise. Empty = old private row.
+  source_context TEXT NOT NULL DEFAULT '',
+  private_probe_turn TEXT NOT NULL DEFAULT '',
+  private_probe_at TEXT NOT NULL DEFAULT '',
+  deadline_at TEXT
+);
+"""
+_COMMITMENTS_INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_commitments_owner_status
+  ON commitments(owner_key, status);
+CREATE INDEX IF NOT EXISTS idx_commitments_quote
+  ON commitments(owner_key, source_quote);
+"""
+
+CURRENT_SCHEMA_SQL = (
+    r"""
 CREATE TABLE IF NOT EXISTS public_aftertaste (
     profile_key TEXT PRIMARY KEY,
     turn_id TEXT NOT NULL,
@@ -500,7 +930,7 @@ CREATE TABLE IF NOT EXISTS events (
                   last_active_at TEXT NOT NULL DEFAULT '',
                   half_life_days REAL NOT NULL DEFAULT 14.0,
                   -- 曲线自己算出的 ttl_expire 的镜像。两者不一致＝显式参数或人工改期，
-                  -- 读侧据此走旧过期路径（判定见 curve.CURVE_TTL_NATURAL_SQL）。
+                  -- 读侧据此区分自然衰减与显式过期。
                   curve_ttl TEXT NOT NULL DEFAULT '',
                   original_fingerprint TEXT NOT NULL DEFAULT '',
                   -- Latest reviewed mention id, or -1 once this event has settled as a private meme.
@@ -519,7 +949,7 @@ CREATE TABLE IF NOT EXISTS events (
                   -- canonical JSON：kind/author_id/platform/ref/time/certainty/visibility）。
                   -- 旧行留空＝unknown，不批量猜填；它不是 USER 证言，也不由模型改。
                   source_context TEXT NOT NULL DEFAULT '',
-                  -- 已由**可信层显式审阅**的公开投影（host-only 写点 `set_public_excerpt`）。
+                  -- 已由**可信层显式审阅**的公开投影。
                   -- 空＝没有公开视图 ⇒ 公开检索看不见这一行；公开检索只返回这一列，不返回
                   -- raw/summary 或任何后台快照。
                   public_excerpt TEXT NOT NULL DEFAULT '',
@@ -699,7 +1129,9 @@ CREATE INDEX IF NOT EXISTS idx_events_self_attribution
                 -- B2（2026-10-05）当日上下文独立小表：不扩 events、不进召回/晋升/蒸馏。
                 -- 作用域与 events 不同：owner_key/profile_key 必须非空（缺一个就 fail-closed，
                 -- 绝不落到 events 允许的空 owner 共享桶）。同槽同时只允许一条 active（部分唯一索引）。
-""" + _DAILY_CONTEXT_TABLE_SQL + r"""
+"""
+    + _DAILY_CONTEXT_TABLE_SQL
+    + r"""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_daily_context_active_slot
                   ON daily_context(owner_key, profile_key, kind, slot) WHERE status='active';
                 CREATE INDEX IF NOT EXISTS idx_daily_context_scope
@@ -726,39 +1158,25 @@ CREATE TABLE IF NOT EXISTS impression_revisions (
     PRIMARY KEY(profile_key, owner_key, revision)
 );
 
-""" + _NIGHT_EVIDENCE_TABLE_SQL + _NIGHT_HABIT_EVIDENCE_TABLE_SQL + _NIGHT_RECENT_TABLE_SQL + (
-    _NIGHT_RECENT_TABLE_SQL.replace("impression_night_recent", "impression_habit_recent").replace(
-        "PRIMARY KEY(profile_key, owner_key)",
-        "superseded_revision INTEGER NOT NULL DEFAULT 0, superseded_text TEXT NOT NULL DEFAULT '', "
-        "PRIMARY KEY(profile_key, owner_key)",
+"""
+    + _NIGHT_EVIDENCE_TABLE_SQL
+    + _NIGHT_HABIT_EVIDENCE_TABLE_SQL
+    + _NIGHT_RECENT_TABLE_SQL
+    + (
+        _NIGHT_RECENT_TABLE_SQL.replace(
+            "impression_night_recent", "impression_habit_recent"
+        ).replace(
+            "PRIMARY KEY(profile_key, owner_key)",
+            "superseded_revision INTEGER NOT NULL DEFAULT 0, superseded_text TEXT NOT NULL DEFAULT '', "
+            "PRIMARY KEY(profile_key, owner_key)",
+        )
     )
-) + """
+    + """
 
-CREATE TABLE IF NOT EXISTS commitments (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  owner_key TEXT NOT NULL CHECK(owner_key <> ''),
-  text TEXT NOT NULL CHECK(text <> ''),
-  masked_text TEXT NOT NULL DEFAULT '',
-  source_quote TEXT NOT NULL DEFAULT '',
-  turn_id TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL CHECK(status IN ('pending', 'fulfilled', 'cancelled', 'archived_stale')) DEFAULT 'pending',
-  version INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  fulfilled_at TEXT,
-  cancelled_at TEXT,
-  resolution_evidence TEXT NOT NULL DEFAULT '',
-  -- v5: canonical provenance JSON of the turn that made the promise. Empty = old private row.
-  source_context TEXT NOT NULL DEFAULT '',
-  private_probe_turn TEXT NOT NULL DEFAULT '',
-  private_probe_at TEXT NOT NULL DEFAULT '',
-  deadline_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_commitments_owner_status
-  ON commitments(owner_key, status);
-CREATE INDEX IF NOT EXISTS idx_commitments_quote
-  ON commitments(owner_key, source_quote);
-
+"""
+    + _COMMITMENTS_TABLE_SQL
+    + _COMMITMENTS_INDEXES_SQL
+    + """
 CREATE TABLE IF NOT EXISTS video_watches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   bvid TEXT NOT NULL,
@@ -788,24 +1206,6 @@ CREATE INDEX IF NOT EXISTS idx_video_watches_owner ON video_watches(owner_key);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_video_watches_scope
     ON video_watches(platform, source_object_id, cid, owner_key, read_scope)
     WHERE source_object_id <> '';
-
-CREATE VIRTUAL TABLE IF NOT EXISTS video_fts
-  USING fts5(bvid, title, summary, analysis, content='video_watches', content_rowid='id');
-
-CREATE TRIGGER IF NOT EXISTS video_ai AFTER INSERT ON video_watches BEGIN
-  INSERT INTO video_fts(rowid, bvid, title, summary, analysis)
-    VALUES (new.id, new.bvid, new.title, new.summary, new.analysis);
-END;
-CREATE TRIGGER IF NOT EXISTS video_ad AFTER DELETE ON video_watches BEGIN
-  INSERT INTO video_fts(video_fts, rowid, bvid, title, summary, analysis)
-    VALUES ('delete', old.id, old.bvid, old.title, old.summary, old.analysis);
-END;
-CREATE TRIGGER IF NOT EXISTS video_au AFTER UPDATE ON video_watches BEGIN
-  INSERT INTO video_fts(video_fts, rowid, bvid, title, summary, analysis)
-    VALUES ('delete', old.id, old.bvid, old.title, old.summary, old.analysis);
-  INSERT INTO video_fts(rowid, bvid, title, summary, analysis)
-    VALUES (new.id, new.bvid, new.title, new.summary, new.analysis);
-END;
 
 CREATE TABLE IF NOT EXISTS memory_axis_mentions (
                   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -916,6 +1316,7 @@ CREATE TABLE IF NOT EXISTS memory_axis_mentions (
                 CREATE INDEX IF NOT EXISTS idx_source_materials_lookup
                   ON source_materials(owner_key, platform, source_object_id, material_kind);
 """
+)
 
 RECEIPT_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS session_reply_watermarks (
@@ -962,7 +1363,8 @@ CREATE TABLE IF NOT EXISTS memory_staging (
     route TEXT,
     result TEXT,
     error_code TEXT,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    review_ready_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_memory_staging_pending ON memory_staging(owner_key,status,delivered_at,id);
 """
@@ -990,7 +1392,12 @@ CREATE TABLE IF NOT EXISTS sleep_rhythm_state (
 );
 """
 
-CURRENT_SCHEMA_SQL += RECEIPT_SCHEMA_SQL + CRON_SETTLEMENT_SCHEMA_SQL + STAGING_SCHEMA_SQL + SLEEP_RHYTHM_SCHEMA_SQL
+CURRENT_SCHEMA_SQL += (
+    RECEIPT_SCHEMA_SQL
+    + CRON_SETTLEMENT_SCHEMA_SQL
+    + STAGING_SCHEMA_SQL
+    + SLEEP_RHYTHM_SCHEMA_SQL
+)
 
 # v4：维护者账号绑定（一人多平台账号的显式确认映射）。
 # 一行＝「某平台范围里的某个账号」已确认属于 `person_owner_key` 这个既有归属锚。

@@ -79,10 +79,10 @@
 
 | 模块 | 入口文件 | 负责什么 |
 |---|---|---|
-| 主入口与结算 | [`plugin_entry.py`](../plugins/sanae_mem/plugin_entry.py)、[`runtime/private_delivery_settler.py`](../plugins/sanae_mem/runtime/private_delivery_settler.py) | 插件注册、回合钩子、送达后五步统一结算 |
-| 记忆暂存与核真 | [`runtime/staging_window.py`](../plugins/sanae_mem/runtime/staging_window.py)、[`runtime/staging_settlement.py`](../plugins/sanae_mem/runtime/staging_settlement.py)、[`governance/staging_review.py`](../plugins/sanae_mem/governance/staging_review.py) | 30 分钟/10 轮原话窗、冷重启回溯、五路分流与逐字核真 |
+| 主入口与结算 | [`__init__.py`](../plugins/sanae_mem/__init__.py)、[`runtime/private_delivery_settler.py`](../plugins/sanae_mem/runtime/private_delivery_settler.py) | 插件注册与当轮装配，按真实送达回执结算各领域状态 |
+| 记忆暂存与核真 | [`runtime/staging_window.py`](../plugins/sanae_mem/runtime/staging_window.py)、[`governance/staging_review.py`](../plugins/sanae_mem/governance/staging_review.py) | 30 分钟/10 轮原话窗、冷重启回溯、五路分流与逐字核真 |
 | 生物钟与睡眠门禁 | [`infra/sleep_rhythm.py`](../plugins/sanae_mem/infra/sleep_rhythm.py)、[`runtime/sleep_policy.py`](../plugins/sanae_mem/runtime/sleep_policy.py) | 精力与睡眠债账本、白天三档休息、睡中暂存与连发叫醒 |
-| 后台旁路与夜记 | [`runtime/internal_wake.py`](../plugins/sanae_mem/runtime/internal_wake.py)、[`runtime/night_wake.py`](../plugins/sanae_mem/runtime/night_wake.py)、[`runtime/night_intent.py`](../plugins/sanae_mem/runtime/night_intent.py) | 统一底座、私下放空复看、公域隔离、睡后反刍与次日排程 |
-| 心境、印象与联想 | [`cognitive/state/mood_slot.py`](../plugins/sanae_mem/cognitive/state/mood_slot.py)、[`cognitive/impression.py`](../plugins/sanae_mem/cognitive/impression.py)、[`cognitive/state/bridge_recall.py`](../plugins/sanae_mem/cognitive/state/bridge_recall.py) | 六轴心境、第一人称心里话、四类醒来体感、慢变量印象与跨界联想 |
-| 遗忘、承诺、视频与梗 | [`storage/curve.py`](../plugins/sanae_mem/storage/curve.py)、[`domains/commitments.py`](../plugins/sanae_mem/domains/commitments.py)、[`domains/video_memory.py`](../plugins/sanae_mem/domains/video_memory.py)、[`domains/memes.py`](../plugins/sanae_mem/domains/memes.py) | 遗忘曲线与三阶坍缩、承诺 20 天自动归档、视频与梗库 |
+| 后台旁路与夜记 | [`runtime/internal_wake.py`](../plugins/sanae_mem/runtime/internal_wake.py)、[`runtime/sleep_policy.py`](../plugins/sanae_mem/runtime/sleep_policy.py) | 统一底座、私下放空复看、公域隔离、睡后反刍与次日排程 |
+| 心境、印象与联想 | [`cognitive/turn.py`](../plugins/sanae_mem/cognitive/turn.py)、[`cognitive/impression.py`](../plugins/sanae_mem/cognitive/impression.py)、[`cognitive/state/bridge_recall.py`](../plugins/sanae_mem/cognitive/state/bridge_recall.py) | 当轮收集心境和记忆视野，送达后结算六轴与心里话，保留四类醒来体感、慢印象和联想 |
+| 遗忘、承诺、视频与梗 | [`storage/event_store.py`](../plugins/sanae_mem/storage/event_store.py)、[`domains/commitments.py`](../plugins/sanae_mem/domains/commitments.py)、[`domains/video_memory.py`](../plugins/sanae_mem/domains/video_memory.py)、[`domains/memes.py`](../plugins/sanae_mem/domains/memes.py) | 遗忘曲线与三阶坍缩、承诺 20 天自动归档、视频与梗库 |
 | 公共底座 | [`infra/auxiliary.py`](../plugins/sanae_mem/infra/auxiliary.py)、[`infra/atomic_io.py`](../plugins/sanae_mem/infra/atomic_io.py)、[`infra/clock.py`](../plugins/sanae_mem/infra/clock.py)、[`infra/status_store.py`](../plugins/sanae_mem/infra/status_store.py) | 三槽位模型路由与兜底、原子写入、04:00 睡眠日、组件健康状态 |

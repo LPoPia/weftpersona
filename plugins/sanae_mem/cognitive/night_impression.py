@@ -2,23 +2,33 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from ..infra.auxiliary import TextReply, complete_simple, try_load_braced_json
 from ..infra.clock import shanghai_datetime, sleep_day_date, sleep_day_iso
+from ..storage.database import SqliteFacade
 from ..storage.impression_store import (
-    IMPRESSION_RECENT_TTL_DAYS, impression_recent_fragments, read_impression,
-)
-from ..storage.night_impression_store import (
-    NightEvidence, NightRecent, Perspective, SupersededRecent, expire_nightly_impression, find_night_reviews,
+    IMPRESSION_RECENT_TTL_DAYS,
+    NightEvidence,
+    NightRecent,
+    NightReview,
+    Perspective,
+    SupersededRecent,
+    impression_recent_fragments,
+    load_night_reviews,
+    read_impression,
     write_night_review,
 )
-from .daily_inputs import _assistant_quote_safe, _looks_secret, _normalize_input, delivered_user_input
+from .daily_inputs import (
+    _assistant_quote_safe,
+    _looks_secret,
+    _normalize_input,
+    delivered_user_input,
+)
+from .state.flash import StateFlashModel, request_state_flash
 
 
 def occurrence_report_time(occurred_at: str, delivered_at: float) -> datetime:
@@ -70,38 +80,71 @@ class NightEvidenceInput:
     original_user_message: str = ""
 
 
-def ground_night_evidence(raw: object, source: NightEvidenceInput) -> NightEvidence | None:
+def ground_night_evidence(
+    raw: object, source: NightEvidenceInput
+) -> NightEvidence | None:
     if not isinstance(raw, Mapping) or raw.get("perspective") != "personal":
         return None
     topic = raw.get("topic")
     if not isinstance(topic, str):
         return None
     topic = topic.strip()
-    if not 2 <= len(topic) <= 10 or len(topic.splitlines()) != 1 or _looks_secret(topic):
+    if (
+        not 2 <= len(topic) <= 10
+        or len(topic.splitlines()) != 1
+        or _looks_secret(topic)
+    ):
         return None
     return _ground_episode(raw, source, "personal", topic)
 
 
 def _ground_episode(
-    raw: Mapping[str, object], source: NightEvidenceInput, perspective: Perspective, topic: str,
+    raw: Mapping[str, object],
+    source: NightEvidenceInput,
+    perspective: Perspective,
+    topic: str,
 ) -> NightEvidence | None:
     quote, raw_episode = raw.get("quote"), raw.get("episode")
-    if not isinstance(quote, str) or not isinstance(raw_episode, str) or not source.incoming_message_id:
+    if (
+        not isinstance(quote, str)
+        or not isinstance(raw_episode, str)
+        or not source.incoming_message_id
+    ):
         return None
-    if not 2 <= len(quote) <= 100 or quote not in source.authored_text or not _assistant_quote_safe(quote):
+    if (
+        not 2 <= len(quote) <= 100
+        or quote not in source.authored_text
+        or not _assistant_quote_safe(quote)
+    ):
         return None
     try:
         episode = date.fromisoformat(raw_episode)
     except ValueError:
         return None
-    latest = sleep_day_date(source.reported_at) if perspective == "habit" else source.reported_at.date()
+    latest = (
+        sleep_day_date(source.reported_at)
+        if perspective == "habit"
+        else source.reported_at.date()
+    )
     if not latest - timedelta(days=IMPRESSION_RECENT_TTL_DAYS) <= episode <= latest:
         return None
     return NightEvidence(
-        source.profile_key, source.owner_key, source.turn_id, source.platform,
-        source.incoming_message_id, source.delivered_at, sleep_day_iso(source.reported_at), episode,
-        perspective, topic, quote, "", source.outgoing_message_id,
-        source.reported_at.isoformat(timespec="minutes") if perspective == "habit" else "",
+        source.profile_key,
+        source.owner_key,
+        source.turn_id,
+        source.platform,
+        source.incoming_message_id,
+        source.delivered_at,
+        sleep_day_iso(source.reported_at),
+        episode,
+        perspective,
+        topic,
+        quote,
+        "",
+        source.outgoing_message_id,
+        source.reported_at.isoformat(timespec="minutes")
+        if perspective == "habit"
+        else "",
     )
 
 
@@ -122,7 +165,9 @@ def habit_evidence_prompt(received: datetime) -> str:
     )
 
 
-def ground_habit_evidence(raw: object, source: NightEvidenceInput) -> NightEvidence | None:
+def ground_habit_evidence(
+    raw: object, source: NightEvidenceInput
+) -> NightEvidence | None:
     if not isinstance(raw, Mapping) or not source.outgoing_message_id:
         return None
     return _ground_episode(raw, source, "habit", "")
@@ -144,12 +189,17 @@ class GuardedExchangeChoices:
     reply: tuple[str, ...]
 
 
-def guarded_exchange_choices(source: NightEvidenceInput) -> GuardedExchangeChoices | None:
+def guarded_exchange_choices(
+    source: NightEvidenceInput,
+) -> GuardedExchangeChoices | None:
     def short_sentences(text: str, original: str) -> tuple[str, ...]:
         parts = re.split(r"(?<=[。！？!?])|(?<=\.)[ \t]+|[\r\n]+", text)
         return tuple(
-            sentence for part in parts if 2 <= len(sentence := part.strip()) <= 100
-            and sentence in original and _assistant_quote_safe(sentence)
+            sentence
+            for part in parts
+            if 2 <= len(sentence := part.strip()) <= 100
+            and sentence in original
+            and _assistant_quote_safe(sentence)
         )
 
     user = short_sentences(source.authored_text, source.original_user_message)
@@ -157,19 +207,38 @@ def guarded_exchange_choices(source: NightEvidenceInput) -> GuardedExchangeChoic
     return GuardedExchangeChoices(source, user, reply) if user and reply else None
 
 
-def guarded_exchange_evidence(raw: object, choices: GuardedExchangeChoices) -> NightEvidence | None:
+def guarded_exchange_evidence(
+    raw: object, choices: GuardedExchangeChoices
+) -> NightEvidence | None:
     source = choices.source
-    if not isinstance(raw, Mapping) or not source.incoming_message_id or not source.outgoing_message_id:
+    if (
+        not isinstance(raw, Mapping)
+        or not source.incoming_message_id
+        or not source.outgoing_message_id
+    ):
         return None
     user_index, reply_index = raw.get("user_index"), raw.get("reply_index")
-    if (type(user_index) is not int or type(reply_index) is not int
-            or not 1 <= user_index <= len(choices.user) or not 1 <= reply_index <= len(choices.reply)):
+    if (
+        type(user_index) is not int
+        or type(reply_index) is not int
+        or not 1 <= user_index <= len(choices.user)
+        or not 1 <= reply_index <= len(choices.reply)
+    ):
         return None
     return NightEvidence(
-        source.profile_key, source.owner_key, source.turn_id, source.platform,
-        source.incoming_message_id, source.delivered_at, sleep_day_iso(source.reported_at),
-        source.reported_at.date(), "relationship", "", choices.user[user_index - 1],
-        choices.reply[reply_index - 1], source.outgoing_message_id,
+        source.profile_key,
+        source.owner_key,
+        source.turn_id,
+        source.platform,
+        source.incoming_message_id,
+        source.delivered_at,
+        sleep_day_iso(source.reported_at),
+        source.reported_at.date(),
+        "relationship",
+        "",
+        choices.user[user_index - 1],
+        choices.reply[reply_index - 1],
+        source.outgoing_message_id,
     )
 
 
@@ -195,8 +264,8 @@ NIGHT_REVIEW_SYSTEM_PROMPT = (
     "关系材料须能从当事人原话看出实际对我发生了什么，不把旁人经历、玩笑、普通分歧、旧事转述算进去。"
     "不写任何人称、身份、原话、建议或近况标题。只保留动作本身，删去人名、日期、时段、时长、任务、物件和只出现一次的细节，"
     "即使两次提到相似的物件或时段，它们也不是这个反复动作的近况。"
-    "输出 JSON 对象 {\"recent\":\"半句\",\"pair_id\":搭配号,\"new_evidence_id\":新证编号,\"other_evidence_id\":对照证编号}"
-    "或 {\"recent\":null}。"
+    '输出 JSON 对象 {"recent":"半句","pair_id":搭配号,"new_evidence_id":新证编号,"other_evidence_id":对照证编号}'
+    '或 {"recent":null}。'
 )
 
 
@@ -211,109 +280,161 @@ HABIT_REVIEW_SYSTEM_PROMPT = (
     "用这个共同动作和旧近况逐条比较。若旧句只记录同一个普通习惯的旧方向，"
     "就选该条编号 superseded，旧习惯不必在这两天后从此彻底消失。"
     "若原句夹带独立事实、是当事人明确陈述的具体事实或讲的是别的习惯，就保留原句。没有可替换旧句则填 null。"
-    "输出 JSON 对象 {\"recent\":\"半句\",\"pair_id\":搭配号,\"new_evidence_id\":新证号,"
-    "\"other_evidence_id\":对照证号,\"superseded\":旧近况编号或null} 或 {\"recent\":null}。"
+    '输出 JSON 对象 {"recent":"半句","pair_id":搭配号,"new_evidence_id":新证号,'
+    '"other_evidence_id":对照证号,"superseded":旧近况编号或null} 或 {"recent":null}。'
 )
 
 
-def refresh_nightly_recent(directory: Path, profile_key: str, close: datetime, model: object) -> bool:
+def refresh_nightly_recent(
+    sqlite: SqliteFacade,
+    directory: Path,
+    profile_key: str,
+    close: datetime,
+    model: StateFlashModel | None,
+) -> bool:
     failed = False
     for habit in (False, True):
-        if not _refresh_recent(directory, profile_key, close, model, habit=habit):
-            failed = True
+        for review in load_night_reviews(sqlite, profile_key, close, habit=habit):
+            if not _review_recent(sqlite, directory, close, model, review):
+                failed = True
     return not failed
 
 
-def _refresh_recent(
-    directory: Path, profile_key: str, close: datetime, model: object, *, habit: bool,
+def _review_recent(
+    sqlite: SqliteFacade,
+    directory: Path,
+    close: datetime,
+    model: StateFlashModel | None,
+    review: NightReview,
 ) -> bool:
-    expire_nightly_impression(directory, profile_key, close, habit=habit)
-    failed = False
-    for review in find_night_reviews(directory, profile_key, close, habit=habit):
-        by_day: dict[tuple[str, str], list[NightEvidence]] = {}
-        for item in review.candidates:
-            by_day.setdefault((item.perspective, item.occurrence_day), []).append(item)
-        groups = dict(enumerate(by_day.values(), 1))
-        fresh = {
-            group_id: tuple(index for index, item in enumerate(items, 1)
-                            if item.delivered_at > review.reviewed_through)
-            for group_id, items in groups.items()
-        }
-        pairs = dict(enumerate(
-            ((new_day, other_day) for new_day, indexes in fresh.items() if indexes
-             for other_day, items in groups.items()
-             if other_day != new_day and items[0].perspective == groups[new_day][0].perspective
-             and (not habit or abs((items[0].episode - groups[new_day][0].episode).days) == 1)),
+    habit = review.habit
+    by_day: dict[tuple[str, str], list[NightEvidence]] = {}
+    for item in review.candidates:
+        by_day.setdefault((item.perspective, item.occurrence_day), []).append(item)
+    groups = dict(enumerate(by_day.values(), 1))
+    fresh = {
+        group_id: tuple(
+            index
+            for index, item in enumerate(items, 1)
+            if item.delivered_at > review.reviewed_through
+        )
+        for group_id, items in groups.items()
+    }
+    pairs = dict(
+        enumerate(
+            (
+                (new_day, other_day)
+                for new_day, indexes in fresh.items()
+                if indexes
+                for other_day, items in groups.items()
+                if other_day != new_day
+                and items[0].perspective == groups[new_day][0].perspective
+                and (
+                    not habit
+                    or abs((items[0].episode - groups[new_day][0].episode).days) == 1
+                )
+            ),
             1,
-        ))
-        if not pairs:
-            continue
-        body = {
-            "待核对的当事人证据": [
-                {"日期组号": group_id, "实际发生日": items[0].occurrence_day, "视角": items[0].perspective,
-                 "证据": [
-                     {"证据号": index, "新材料": index in fresh[group_id], "参考主题": item.topic,
-                      "当事人原话": item.quote, "我的已送达回应": item.reply_quote,
-                      **({"发言时间": item.reported_at} if habit else {})}
-                     for index, item in enumerate(items, 1)
-                 ]}
-                for group_id, items in groups.items()
-            ],
-            "可选日期搭配": [
-                {"搭配号": pair_id, "新证日期组号": new_day, "对照日期组号": other_day,
-                 "新证可选编号": fresh[new_day]}
-                for pair_id, (new_day, other_day) in pairs.items()
-            ],
-        }
-        previous = read_impression(
-            (directory, profile_key, review.owner_key), now=close.timestamp(),
-        ) if habit else None
-        fragments = impression_recent_fragments(previous.recent) if previous is not None and previous.speaker else ()
-        previous_fragments = {index: fragment for index, fragment in enumerate(fragments, 1)
-                              if fragments.count(fragment) == 1}
-        if previous_fragments:
-            body["可被更替的已有近况"] = [
-                {"近况号": index, "短句": fragment} for index, fragment in previous_fragments.items()
-            ]
-        response = complete_simple(
-            model,
-            [
-                {"role": "system", "content": HABIT_REVIEW_SYSTEM_PROMPT if habit else NIGHT_REVIEW_SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(body, ensure_ascii=False)},
-            ],
-            temperature=0.0, max_tokens=120, timeout=20,
-            purpose="nightly_habit_recent" if habit else "nightly_impression_recent",
-            failure_message="nightly impression Flash unavailable",
         )
-        decoded = try_load_braced_json(response.text) if isinstance(response, TextReply) else (
-            try_load_braced_json(response) if isinstance(response, str) else response
+    )
+    if not pairs:
+        return True
+    body = {
+        "待核对的当事人证据": [
+            {
+                "日期组号": group_id,
+                "实际发生日": items[0].occurrence_day,
+                "视角": items[0].perspective,
+                "证据": [
+                    {
+                        "证据号": index,
+                        "新材料": index in fresh[group_id],
+                        "参考主题": item.topic,
+                        "当事人原话": item.quote,
+                        "我的已送达回应": item.reply_quote,
+                        **({"发言时间": item.reported_at} if habit else {}),
+                    }
+                    for index, item in enumerate(items, 1)
+                ],
+            }
+            for group_id, items in groups.items()
+        ],
+        "可选日期搭配": [
+            {
+                "搭配号": pair_id,
+                "新证日期组号": new_day,
+                "对照日期组号": other_day,
+                "新证可选编号": fresh[new_day],
+            }
+            for pair_id, (new_day, other_day) in pairs.items()
+        ],
+    }
+    previous = (
+        read_impression(
+            (directory, review.profile_key, review.owner_key),
+            now=close.timestamp(),
         )
-        if not isinstance(decoded, Mapping) or "recent" not in decoded:
-            failed = True
-            continue
-        if decoded["recent"] is None:
-            write_night_review(directory, review, None, close)
-            continue
-        raw_clause = decoded["recent"]
-        clause = raw_clause.strip().rstrip("。") if isinstance(raw_clause, str) else ""
-        if not 4 <= len(clause) <= 16 or not clause.isalpha() or _looks_secret(clause):
-            failed = True
-            continue
-        pair_id = decoded.get("pair_id")
-        if type(pair_id) is not int or pair_id not in pairs:
-            failed = True
-            continue
-        new_day, other_day = pairs[pair_id]
-        new_id, other_id = decoded.get("new_evidence_id"), decoded.get("other_evidence_id")
-        if (type(new_id) is not int or new_id not in fresh[new_day] or type(other_id) is not int
-                or not 1 <= other_id <= len(groups[other_day])):
-            failed = True
-            continue
-        selected = (groups[new_day][new_id - 1], groups[other_day][other_id - 1])
-        old_index = decoded.get("superseded")
-        superseded = (
-            SupersededRecent(previous.revision, previous_fragments[old_index])
-            if previous is not None and type(old_index) is int and old_index in previous_fragments else None
-        )
-        write_night_review(directory, review, NightRecent(clause, selected, superseded), close)
-    return not failed
+        if habit
+        else None
+    )
+    fragments = (
+        impression_recent_fragments(previous.recent)
+        if previous is not None and previous.speaker
+        else ()
+    )
+    previous_fragments = {
+        index: fragment
+        for index, fragment in enumerate(fragments, 1)
+        if fragments.count(fragment) == 1
+    }
+    if previous_fragments:
+        body["可被更替的已有近况"] = [
+            {"近况号": index, "短句": fragment}
+            for index, fragment in previous_fragments.items()
+        ]
+    decoded = request_state_flash(
+        model,
+        system_prompt=HABIT_REVIEW_SYSTEM_PROMPT
+        if habit
+        else NIGHT_REVIEW_SYSTEM_PROMPT,
+        payload=body,
+        max_tokens=120,
+        timeout=20,
+        purpose="nightly_habit_recent" if habit else "nightly_impression_recent",
+        failure_message="nightly impression Flash unavailable",
+    ).fields
+    if "recent" not in decoded:
+        return False
+    if decoded["recent"] is None:
+        write_night_review(sqlite, review, None, close)
+        return True
+    raw_clause = decoded["recent"]
+    clause = raw_clause.strip().rstrip("。") if isinstance(raw_clause, str) else ""
+    if not 4 <= len(clause) <= 16 or not clause.isalpha() or _looks_secret(clause):
+        return False
+    pair_id = decoded.get("pair_id")
+    if type(pair_id) is not int or pair_id not in pairs:
+        return False
+    new_day, other_day = pairs[pair_id]
+    new_id, other_id = (
+        decoded.get("new_evidence_id"),
+        decoded.get("other_evidence_id"),
+    )
+    if (
+        type(new_id) is not int
+        or new_id not in fresh[new_day]
+        or type(other_id) is not int
+        or not 1 <= other_id <= len(groups[other_day])
+    ):
+        return False
+    selected = (groups[new_day][new_id - 1], groups[other_day][other_id - 1])
+    old_index = decoded.get("superseded")
+    superseded = (
+        SupersededRecent(previous.revision, previous_fragments[old_index])
+        if previous is not None
+        and type(old_index) is int
+        and old_index in previous_fragments
+        else None
+    )
+    write_night_review(sqlite, review, NightRecent(clause, selected, superseded), close)
+    return True

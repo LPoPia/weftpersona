@@ -5,13 +5,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..infra import auxiliary
-from .source_context import SELF_SUBJECT, is_self_scope
 from ..infra.auxiliary import _load_braced_json
 from ..infra.source_descriptors import is_non_conversation_source
 from ..infra.textutil import _owner_key
+from .source_context import SELF_SUBJECT, is_self_scope
 
 SHARED_TOPIC_LABEL = "〔之前跟别人（注意：不是当前对话者！）聊过的话题〕"
-
 SHARED_VIEW_MAX_CHARS = 160
 
 SHARED_VIEW_STATUS_COMPONENT = "shared_view_projection"
@@ -36,19 +35,22 @@ SHARED_VIEW_SYSTEM = (
     "3. 一条消息同时含公共内容和私事时，只保留实际讨论过的公共部分；没有实际公共内容就输出空串。"
     "不要为了凑出视图而补写原文没有讨论过的公共知识，不推测，不照抄原句。\n"
     "4. 视图是话题，不是这件事的进展或安排：不要写谁答应、谁打算、什么时候去做什么。\n"
-    "5. 如果整条事件只是纯私事、没有可跨人复用的公共主题，输出 {\"shared_view\":\"\"}。\n"
+    '5. 如果整条事件只是纯私事、没有可跨人复用的公共主题，输出 {"shared_view":""}。\n'
     "6. 拿不准就输出空串；空串永远比泄露私事安全。"
 )
 
 
-def should_project(*, owner_key: str, experience_subject: str,
-                   fact_subject: str, read_scope: Any) -> bool:
+def should_project(
+    *, owner_key: str, experience_subject: str, fact_subject: str, read_scope: Any
+) -> bool:
     """Only owner-bound rows that are not already a safe self experience."""
     if not str(owner_key or ""):
         return False
-    if (str(experience_subject or "") == SELF_SUBJECT
-            and str(fact_subject or "") == SELF_SUBJECT
-            and is_self_scope(read_scope)):
+    if (
+        str(experience_subject or "") == SELF_SUBJECT
+        and str(fact_subject or "") == SELF_SUBJECT
+        and is_self_scope(read_scope)
+    ):
         return False
     return True
 
@@ -108,11 +110,15 @@ def decode_shared_view(raw: Any, *, source_text: str = "") -> SharedViewProjecti
     if len(normalized_value) >= 8 and normalized_value in normalized_source:
         return SharedViewProjection(PROJECTED_FAILED, error="validate_rejected_echo")
     if "owner:" in value or "参与者-" in value:
-        return SharedViewProjection(PROJECTED_FAILED, error="validate_rejected_identity")
+        return SharedViewProjection(
+            PROJECTED_FAILED, error="validate_rejected_identity"
+        )
     return SharedViewProjection(PROJECTED_PUBLIC, view=value)
 
 
-def project_shared_view(llm: Any, text: str, *, timeout: float = 8.0) -> SharedViewProjection:
+def project_shared_view(
+    llm: Any, text: str, *, timeout: float = 8.0
+) -> SharedViewProjection:
     """Return the real outcome of one projection call.
 
     ``auxiliary.complete_simple`` reports an unavailable slot, a timeout and a
@@ -128,8 +134,11 @@ def project_shared_view(llm: Any, text: str, *, timeout: float = 8.0) -> SharedV
         return SharedViewProjection(PROJECTED_FAILED, error="call_unavailable")
     try:
         result = auxiliary.complete_simple(
-            llm, build_messages(source),
-            temperature=0.0, max_tokens=120, timeout=timeout,
+            llm,
+            build_messages(source),
+            temperature=0.0,
+            max_tokens=120,
+            timeout=timeout,
             purpose="shared_view_projection",
             failure_message="shared view projection skipped",
         )

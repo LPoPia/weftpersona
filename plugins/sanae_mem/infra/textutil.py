@@ -8,12 +8,12 @@ import os
 import re
 import struct
 import threading
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
-from .chat_scope import _owner_key as _owner_key, current_chat_scope
+from .chat_scope import _owner_key as _owner_key
+from .chat_scope import current_chat_scope
 from .contracts import ViveMindError
 from .status_store import report_component_failure
 
@@ -47,24 +47,100 @@ _SCHEDULE_TTL_DAYS = 7
 _DEFAULT_EVENT_TTL_DAYS = 14
 
 _GAP_INJECT_MAX_CHARS = 100
-_TRUST_WORDS = ("记住", "别忘了", "明天记得", "帮我", "我要", "想买", "打算", "考", "背单词")
+_TRUST_WORDS = (
+    "记住",
+    "别忘了",
+    "明天记得",
+    "帮我",
+    "我要",
+    "想买",
+    "打算",
+    "考",
+    "背单词",
+)
 _EMOTION_WORDS = ("烦", "累", "崩溃", "焦虑", "开心", "难过", "失眠")
-_RELATION_WORDS = ("内心", "走进", "珍视", "庇护", "重要的人", "珍惜", "深处", "信任", "依靠")
+_RELATION_WORDS = (
+    "内心",
+    "走进",
+    "珍视",
+    "庇护",
+    "重要的人",
+    "珍惜",
+    "深处",
+    "信任",
+    "依靠",
+)
 _IMPORTANT_WORDS = ("面试", "考试", "大日子", "重要", "庇护", "约定")
 _COMMAND_PREFIXES = ("查一下", "搜索", "运行")
-_EXPLICIT_PAST_WORDS = ("上次", "之前", "那天", "那个", "还记得吗", "还记得", "我说过", "提过")
-_TRIVIAL_MESSAGES = ("你好", "您好", "嗨", "哈喽", "在吗", "早", "早安", "晚安", "嗯", "嗯嗯", "哦", "好", "好的")
-_BUSY_WORDS = ("忙", "工作", "开会", "加班", "赶工", "赶时间", "没空", "先处理", "晚点聊")
-_TECH_WORDS = ("代码", "函数", "接口", "数据库", "服务器", "部署", "Python", "JavaScript", "API", "Git")
+_EXPLICIT_PAST_WORDS = (
+    "上次",
+    "之前",
+    "那天",
+    "那个",
+    "还记得吗",
+    "还记得",
+    "我说过",
+    "提过",
+)
+_TRIVIAL_MESSAGES = (
+    "你好",
+    "您好",
+    "嗨",
+    "哈喽",
+    "在吗",
+    "早",
+    "早安",
+    "晚安",
+    "嗯",
+    "嗯嗯",
+    "哦",
+    "好",
+    "好的",
+)
+_BUSY_WORDS = (
+    "忙",
+    "工作",
+    "开会",
+    "加班",
+    "赶工",
+    "赶时间",
+    "没空",
+    "先处理",
+    "晚点聊",
+)
+_TECH_WORDS = (
+    "代码",
+    "函数",
+    "接口",
+    "数据库",
+    "服务器",
+    "部署",
+    "Python",
+    "JavaScript",
+    "API",
+    "Git",
+)
 _SCHEDULE_WORDS = ("明天", "后天", "下周", "到时候", "日程", "预约", "面试", "考试")
 _PROMOTION_WORDS = ("记住", "别忘", "约好了", "很重要", "我最")
 _CONFLICT_WORDS = ("吵架", "争吵", "冲突", "闹矛盾", "分手", "绝交")
 _IMPACT_WORDS = ("崩溃", "非常", "特别", "极其", "严重", "影响", "后果", "失去", "再也")
 _DISTILL_TOPICS = {"关系", "身份", "偏好"}
 _SYSTEM_META_WORDS = (
-    "系统提示", "提示词", "工具调用", "数据库记录", "服务器状态", "服务器部署",
-    "部署完成", "运维任务", "日志输出", "报错信息", "API调用", "token用量",
-    "上下文窗口", "cron任务", "插件配置",
+    "系统提示",
+    "提示词",
+    "工具调用",
+    "数据库记录",
+    "服务器状态",
+    "服务器部署",
+    "部署完成",
+    "运维任务",
+    "日志输出",
+    "报错信息",
+    "API调用",
+    "token用量",
+    "上下文窗口",
+    "cron任务",
+    "插件配置",
 )
 _TOPIC_WORDS = {
     "关系": _RELATION_WORDS,
@@ -83,8 +159,14 @@ _META_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _META_EXCLUDE_WORDS = (
-    "记忆系统", "事件流", "蒸馏", "蒸馏层",
-    "插件", "情绪模块", "记忆温度", "增添情绪",
+    "记忆系统",
+    "事件流",
+    "蒸馏",
+    "蒸馏层",
+    "插件",
+    "情绪模块",
+    "记忆温度",
+    "增添情绪",
     "影响后续言行",
 )
 
@@ -98,24 +180,70 @@ _TOOL_WHISPER_HEAD_RE = re.compile(
     r"^(?:先)?(?:获取|查询|读取|调取|取)(?:一下)?(?:当前|现在|系统)?(?:的)?(?:时间|日期|时间戳)(?=[，,。！!；;\s]|$)"
 )
 _ONEOFF_QUERY_MARKERS = (
-    "的价格", "多少钱", "什么价格", "价格多少", "收费标准", "哪个好", "哪个划算", "值不值得", "性价比", "贵不贵",
+    "的价格",
+    "多少钱",
+    "什么价格",
+    "价格多少",
+    "收费标准",
+    "哪个好",
+    "哪个划算",
+    "值不值得",
+    "性价比",
+    "贵不贵",
 )
 _ONEOFF_QUERY_HEAD_RE = re.compile(
     r"^(?:帮我|请|麻烦|替我)?(?:对比|比较|比一比|查一下|查查|看看|看下|搜一下|算一下|问一下)"
 )
 _ENTRUST_WORDS = ("记住", "记得", "别忘了", "记一下", "记下", "要记", "记着")
 _SELFFOOTNOTE_RECORD_RE = re.compile(r"(?:留档|记档|存档|留底|备案|记录在案)")
-_SELFFOOTNOTE_MODAL_RE = re.compile(r"(?:必须|一定|切记|每次|一律|很重要|重要|无论如何)")
-_SELFFOOTNOTE_DEICTIC_RE = re.compile(r"(?:^(?:毕竟|反正|总之)?\s*(?:这种|这类|这些|这点|这事|这件事)|(?:这种|这类|这些|这点|这事|这件事)[^，。]{0,8}(?:重要|必须|一定|留档|存档))")
+_SELFFOOTNOTE_MODAL_RE = re.compile(
+    r"(?:必须|一定|切记|每次|一律|很重要|重要|无论如何)"
+)
+_SELFFOOTNOTE_DEICTIC_RE = re.compile(
+    r"(?:^(?:毕竟|反正|总之)?\s*(?:这种|这类|这些|这点|这事|这件事)|(?:这种|这类|这些|这点|这事|这件事)[^，。]{0,8}(?:重要|必须|一定|留档|存档))"
+)
 
 _APPRAISE_CONFLICT_WORDS = {
     1: ("不太同意", "有点不对", "别这样", "先停一下"),
     2: ("不同意", "不对", "凭什么", "质疑", "反驳", "你错了", "骗我"),
     3: ("闭嘴", "滚", "废物", "恶心", "讨厌你", "背叛", "绝交", "分手"),
 }
-_APPRAISE_NEGATIVE_WORDS = ("烦", "累", "崩溃", "焦虑", "难过", "失望", "生气", "想哭", "讨厌", "痛苦", "绝望")
-_APPRAISE_POSITIVE_WORDS = ("开心", "高兴", "喜欢", "信任", "珍惜", "安心", "幸福", "谢谢", "爱你")
-_APPRAISE_STRONG_AFFECT_WORDS = ("崩溃", "绝望", "气死", "痛苦", "太开心", "爱死", "好幸福", "非常", "特别", "极其")
+_APPRAISE_NEGATIVE_WORDS = (
+    "烦",
+    "累",
+    "崩溃",
+    "焦虑",
+    "难过",
+    "失望",
+    "生气",
+    "想哭",
+    "讨厌",
+    "痛苦",
+    "绝望",
+)
+_APPRAISE_POSITIVE_WORDS = (
+    "开心",
+    "高兴",
+    "喜欢",
+    "信任",
+    "珍惜",
+    "安心",
+    "幸福",
+    "谢谢",
+    "爱你",
+)
+_APPRAISE_STRONG_AFFECT_WORDS = (
+    "崩溃",
+    "绝望",
+    "气死",
+    "痛苦",
+    "太开心",
+    "爱死",
+    "好幸福",
+    "非常",
+    "特别",
+    "极其",
+)
 
 
 def _has_system_meta(text: str) -> bool:
@@ -135,9 +263,13 @@ def _is_oneoff_query(text: str) -> bool:
 
 
 def _is_self_footnote(text: str, *, relax_deictic: bool) -> bool:
-    if any(word in text for word in _ENTRUST_WORDS) or any(word in text for word in _EMOTION_WORDS):
+    if any(word in text for word in _ENTRUST_WORDS) or any(
+        word in text for word in _EMOTION_WORDS
+    ):
         return False
-    if not (_SELFFOOTNOTE_RECORD_RE.search(text) and _SELFFOOTNOTE_MODAL_RE.search(text)):
+    if not (
+        _SELFFOOTNOTE_RECORD_RE.search(text) and _SELFFOOTNOTE_MODAL_RE.search(text)
+    ):
         return False
     return relax_deictic or bool(_SELFFOOTNOTE_DEICTIC_RE.search(text))
 
@@ -178,10 +310,21 @@ def _tokens(text: str) -> List[str]:
     return parts
 
 
+def event_topic(text: str) -> str:
+    for topic, words in _TOPIC_WORDS.items():
+        if any(word in text for word in words):
+            return topic
+    return "其他"
+
+
 def event_keywords(text: str) -> str:
     values: List[str] = []
-    for word in _TRUST_WORDS + _EMOTION_WORDS + _RELATION_WORDS + _IMPORTANT_WORDS + tuple(
-        item for group in _TOPIC_WORDS.values() for item in group
+    for word in (
+        _TRUST_WORDS
+        + _EMOTION_WORDS
+        + _RELATION_WORDS
+        + _IMPORTANT_WORDS
+        + tuple(item for group in _TOPIC_WORDS.values() for item in group)
     ):
         if word in text and word not in values:
             values.append(word)
@@ -190,7 +333,7 @@ def event_keywords(text: str) -> str:
 
 
 # BGE 的检索前缀只加在问句侧，文档侧不加。
-EmbedDirLike = Optional[Union[str, os.PathLike[str]]]
+EmbedDirLike = str | os.PathLike[str]
 
 
 @dataclass(frozen=True)
@@ -202,138 +345,63 @@ class _EmbedRuntime:
     inputs: Tuple[str, ...]
 
 
-@dataclass(frozen=True)
-class EmbedSlotSnapshot:
-    dir: str
-    session: Any = None
-    failed: bool = False
-    warned: bool = False
-
-
 @dataclass
 class _EmbedSlot:
-    dir: str
     lock: threading.RLock = field(default_factory=threading.RLock)
-    session: Any = None
-    tokenizer: Any = None
-    numpy: Any = None
-    inputs: Tuple[str, ...] = ()
-    failed: bool = False
-    warned: bool = False
+    runtime: _EmbedRuntime | None = None
     load_error: str = ""
-
-    def runtime(self) -> Optional[_EmbedRuntime]:
-        if self.session is None:
-            return None
-        return _EmbedRuntime(
-            dir=self.dir,
-            session=self.session,
-            tokenizer=self.tokenizer,
-            numpy=self.numpy,
-            inputs=self.inputs,
-        )
-
-    def snapshot(self) -> EmbedSlotSnapshot:
-        return EmbedSlotSnapshot(
-            dir=self.dir,
-            session=self.session,
-            failed=self.failed,
-            warned=self.warned,
-        )
 
 
 _EMBED_LOCK = threading.RLock()
 _EMBED_SLOTS: Dict[str, _EmbedSlot] = {}
 _EMBED_ADDED_SITE_DIRS: set[str] = set()
-_ACTIVE_EMBED_DIR: ContextVar[Optional[str]] = ContextVar("sanae_mem_active_embed_dir", default=None)
-_DEFAULT_EMBED_DIR: str = ""
 
 
 def _normalize_embed_dir(data_dir: EmbedDirLike) -> str:
-    if data_dir is None:
-        return ""
     raw = os.fspath(data_dir)
-    if not raw:
-        return ""
-    return str(Path(raw).expanduser().resolve())
-
-
-def _resolve_embed_dir(data_dir: EmbedDirLike = None) -> str:
-    if data_dir is not None:
-        return _normalize_embed_dir(data_dir)
-    scoped = _ACTIVE_EMBED_DIR.get()
-    if scoped is not None:
-        return scoped
-    with _EMBED_LOCK:
-        return _DEFAULT_EMBED_DIR
+    return str(Path(raw).expanduser().resolve()) if raw else ""
 
 
 def _get_or_create_embed_slot(norm_dir: str) -> _EmbedSlot:
     with _EMBED_LOCK:
         slot = _EMBED_SLOTS.get(norm_dir)
         if slot is None:
-            slot = _EmbedSlot(dir=norm_dir)
+            slot = _EmbedSlot()
             _EMBED_SLOTS[norm_dir] = slot
         return slot
 
 
-def _configure_embedding(data_dir: EmbedDirLike) -> None:
-    global _DEFAULT_EMBED_DIR
-    norm_dir = _normalize_embed_dir(data_dir)
-    _ACTIVE_EMBED_DIR.set(norm_dir)
-    with _EMBED_LOCK:
-        _DEFAULT_EMBED_DIR = norm_dir
-        if norm_dir and norm_dir not in _EMBED_SLOTS:
-            _EMBED_SLOTS[norm_dir] = _EmbedSlot(dir=norm_dir)
-
-
-def get_embedding_state(data_dir: EmbedDirLike = None) -> EmbedSlotSnapshot:
-    norm_dir = _resolve_embed_dir(data_dir)
-    if not norm_dir:
-        return EmbedSlotSnapshot(dir="")
-    with _EMBED_LOCK:
-        slot = _EMBED_SLOTS.get(norm_dir)
-    if slot is None:
-        return EmbedSlotSnapshot(dir=norm_dir)
-    with slot.lock:
-        return slot.snapshot()
-
-
-def reset_embedding_state(data_dir: EmbedDirLike = None) -> None:
-    global _DEFAULT_EMBED_DIR
+def reset_embedding_state(data_dir: EmbedDirLike | None = None) -> None:
     if data_dir is None:
         with _EMBED_LOCK:
             _EMBED_SLOTS.clear()
             _EMBED_ADDED_SITE_DIRS.clear()
-            _DEFAULT_EMBED_DIR = ""
-        _ACTIVE_EMBED_DIR.set(None)
         return
     norm_dir = _normalize_embed_dir(data_dir)
     if not norm_dir:
-        _ACTIVE_EMBED_DIR.set(None)
         return
     with _EMBED_LOCK:
         _EMBED_SLOTS.pop(norm_dir, None)
-        if _DEFAULT_EMBED_DIR == norm_dir:
-            _DEFAULT_EMBED_DIR = ""
         prefix = norm_dir + os.sep
         _EMBED_ADDED_SITE_DIRS.difference_update(
-            {path for path in _EMBED_ADDED_SITE_DIRS if path == norm_dir or path.startswith(prefix)}
+            {
+                path
+                for path in _EMBED_ADDED_SITE_DIRS
+                if path == norm_dir or path.startswith(prefix)
+            }
         )
-    if _ACTIVE_EMBED_DIR.get() == norm_dir:
-        _ACTIVE_EMBED_DIR.set(None)
 
 
-def _embed_site_packages(data_dir: Union[str, os.PathLike[str]]) -> None:
+def _embed_site_packages(directory: str) -> None:
     import site as _site
     import sys as _sys
 
-    norm_dir = _normalize_embed_dir(data_dir)
-    if not norm_dir:
-        return
-    base = Path(norm_dir) / "venv"
+    base = Path(directory) / "venv"
     candidates = [
-        base / sub / f"python{_sys.version_info.major}.{_sys.version_info.minor}" / "site-packages"
+        base
+        / sub
+        / f"python{_sys.version_info.major}.{_sys.version_info.minor}"
+        / "site-packages"
         for sub in ("lib", "lib64")
     ]
     with _EMBED_LOCK:
@@ -350,67 +418,67 @@ def _embed_site_packages(data_dir: Union[str, os.PathLike[str]]) -> None:
             importlib.invalidate_caches()
 
 
-def _load_embedder(data_dir: EmbedDirLike = None) -> Optional[_EmbedRuntime]:
-    norm_dir = _resolve_embed_dir(data_dir)
-    if not norm_dir:
-        return None
-    slot = _get_or_create_embed_slot(norm_dir)
+def _load_embedder(directory: str) -> _EmbedRuntime | None:
+    slot = _get_or_create_embed_slot(directory)
     with slot.lock:
-        if slot.failed:
-            return None
-        existing = slot.runtime()
-        if existing is not None:
-            return existing
+        if slot.load_error or slot.runtime is not None:
+            return slot.runtime
         try:
-            model_dir = Path(slot.dir) / _EMBED_MODEL_SUBDIR
+            model_dir = Path(directory) / _EMBED_MODEL_SUBDIR
             model_path = model_dir / "model.onnx"
             tokenizer_path = model_dir / "tokenizer.json"
             if not (model_path.is_file() and tokenizer_path.is_file()):
-                slot.failed = True
                 slot.load_error = "model_missing"
-                if not slot.warned:
-                    slot.warned = True
-                    logger.warning(
-                        "sanae_mem: 本地语义模型文件缺失，跳过语义检索（dir=%s, model=%s）",
-                        slot.dir,
-                        _EMBED_MODEL_SUBDIR,
-                    )
+                logger.warning(
+                    "sanae_mem: 本地语义模型文件缺失，跳过语义检索（dir=%s, model=%s）",
+                    directory,
+                    _EMBED_MODEL_SUBDIR,
+                )
                 return None
-            _embed_site_packages(slot.dir)
+            _embed_site_packages(directory)
             _np = importlib.import_module("numpy")
             _ort = importlib.import_module("onnxruntime")
             _Tokenizer = importlib.import_module("tokenizers").Tokenizer
 
             options = _ort.SessionOptions()
             options.intra_op_num_threads = 2
-            options.graph_optimization_level = _ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            options.graph_optimization_level = (
+                _ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            )
             session = _ort.InferenceSession(
-                str(model_path), sess_options=options, providers=["CPUExecutionProvider"]
+                str(model_path),
+                sess_options=options,
+                providers=["CPUExecutionProvider"],
             )
             tokenizer = _Tokenizer.from_file(str(tokenizer_path))
             tokenizer.enable_truncation(max_length=_EMBED_MAX_TOKENS)
             tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
-            slot.session = session
-            slot.tokenizer = tokenizer
-            slot.numpy = _np
-            slot.inputs = tuple(item.name for item in session.get_inputs())
-            logger.info("sanae_mem: 本地语义模型已加载（dir=%s, model=%s）", slot.dir, _EMBED_MODEL_SUBDIR)
-            return slot.runtime()
+            runtime = _EmbedRuntime(
+                directory,
+                session,
+                tokenizer,
+                _np,
+                tuple(item.name for item in session.get_inputs()),
+            )
+            logger.info(
+                "sanae_mem: 本地语义模型已加载（dir=%s, model=%s）",
+                directory,
+                _EMBED_MODEL_SUBDIR,
+            )
+            slot.runtime = runtime
+            return runtime
         except Exception as exc:
-            slot.failed = True
             slot.load_error = type(exc).__name__
-            if not slot.warned:
-                slot.warned = True
-                logger.warning(
-                    "sanae_mem: 本地语义模型不可用，跳过语义检索（dir=%s, err=%s）",
-                    slot.dir,
-                    type(exc).__name__,
-                )
+            logger.warning(
+                "sanae_mem: 本地语义模型不可用，跳过语义检索（dir=%s, err=%s）",
+                directory,
+                slot.load_error,
+            )
             return None
 
 
-def _onnx_embed(texts: List[str], *, data_dir: EmbedDirLike = None) -> Optional[List[List[float]]]:
-    runtime = _load_embedder(data_dir)
+def _onnx_embed(texts: List[str], *, directory: str) -> Optional[List[List[float]]]:
+    runtime = _load_embedder(directory)
     if runtime is None:
         return None
     if not texts:
@@ -438,46 +506,46 @@ def _onnx_embed(texts: List[str], *, data_dir: EmbedDirLike = None) -> Optional[
             runtime.dir,
             type(exc).__name__,
         )
-        _report_embedding_failure(runtime.dir, stage="inference", error=type(exc).__name__)
+        _report_embedding_failure(
+            runtime.dir, stage="inference", error=type(exc).__name__
+        )
         return None
-
-
-def _embedding_is_real(data_dir: EmbedDirLike = None) -> bool:
-    return _load_embedder(data_dir) is not None
 
 
 def _embed_text(
     text: str,
     *,
     query: bool = False,
-    data_dir: EmbedDirLike = None,
+    data_dir: EmbedDirLike,
 ) -> Tuple[List[float], bool]:
+    directory = _normalize_embed_dir(data_dir)
+    if not directory:
+        return [], False
     payload = [(_EMBED_QUERY_PREFIX + text) if query else text]
-    if data_dir is None:
-        vectors = _onnx_embed(payload)
-    else:
-        vectors = _onnx_embed(payload, data_dir=data_dir)
+    vectors = _onnx_embed(payload, directory=directory)
     if vectors and vectors[0]:
         return vectors[0], True
-    norm_dir = _resolve_embed_dir(data_dir)
-    if norm_dir:
-        slot = _get_or_create_embed_slot(norm_dir)
-        if slot.load_error:
-            _report_embedding_failure(norm_dir, stage="load", error=slot.load_error)
+    slot = _get_or_create_embed_slot(directory)
+    if slot.load_error:
+        _report_embedding_failure(directory, stage="load", error=slot.load_error)
     return [], False
 
 
 def _report_embedding_failure(directory: str, *, stage: str, error: str) -> None:
     report_component_failure(
-        Path(directory), "embedding", stage=stage, error=error, session_id=current_chat_scope().session_id,
+        Path(directory),
+        "embedding",
+        stage=stage,
+        error=error,
+        session_id=current_chat_scope().session_id,
     )
 
 
-def _embed(text: str, *, data_dir: EmbedDirLike = None) -> List[float]:
+def _embed(text: str, *, data_dir: EmbedDirLike) -> List[float]:
     return _embed_text(text, data_dir=data_dir)[0]
 
 
-def _embed_query(text: str, *, data_dir: EmbedDirLike = None) -> List[float]:
+def _embed_query(text: str, *, data_dir: EmbedDirLike) -> List[float]:
     return _embed_text(text, query=True, data_dir=data_dir)[0]
 
 
@@ -528,7 +596,8 @@ def _home_env_conflict():
     if primary and override and _norm_home(primary) != _norm_home(override):
         raise HermesHomeConflict(
             "%s=%s 与 %s=%s 指向不同路径；根目录不唯一时拒绝启动，"
-            "请让两者指向同一目录，或清掉其中之一。" % (HOME_ENV, primary, HOME_OVERRIDE_ENV, override)
+            "请让两者指向同一目录，或清掉其中之一。"
+            % (HOME_ENV, primary, HOME_OVERRIDE_ENV, override)
         )
     return primary, override
 
@@ -538,32 +607,24 @@ def hermes_home(explicit: Any = None) -> str:
     primary, override = _home_env_conflict()
     if explicit:
         return os.path.abspath(os.path.expanduser(str(explicit)))
+    process_default = primary or override
     try:
         from . import host_bridge as _hb
-        pinned = _hb._hermes_home_override.get()
-        if pinned is not None:
-            return os.path.abspath(os.path.expanduser(str(pinned)))
-        active = _hb.get_host_runtime_home()
-        if str(active) != str(_hb.get_process_hermes_home()):
-            return os.path.abspath(os.path.expanduser(str(active)))
+
+        home = _hb.get_hermes_home(process_default=process_default)
+        return os.path.abspath(os.path.expanduser(str(home)))
     except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
-        logger.warning("sanae_mem: hermes_home bridge lookup failed (%s)", type(exc).__name__)
-    return os.path.abspath(os.path.expanduser(primary or override or str(Path.home() / ".hermes")))
+        logger.warning(
+            "sanae_mem: hermes_home bridge lookup failed (%s)", type(exc).__name__
+        )
+    return os.path.abspath(
+        os.path.expanduser(process_default or str(Path.home() / ".hermes"))
+    )
 
 
-def provider_home(provider: Any) -> str:
-    """取 provider 实例已解析的根（宿主显式路径的手里那份）。
-
-    `initialize()` 把结果存进 `_hermes_home`；未初始化（直接构造的测试对象）
-    才回落到同一解析器。混入类与钩子都走这里，保证与 provider 同源。
-    """
-    stored = getattr(provider, "_hermes_home", "")
-    if stored:
-        return str(stored)
-    return hermes_home()
-
-
-def record_home_resolution(explicit: Any = None, resolved: Any = None, *, log_dir: Any = None) -> str:
+def record_home_resolution(
+    explicit: Any = None, resolved: Any = None, *, log_dir: Any = None
+) -> str:
     """把"这次根目录从哪来、解析成什么"记一行（每进程一次，只有路径没有正文）。
 
     观察面不是必需的：留痕失败一律吞掉，绝不影响启动。
@@ -576,8 +637,15 @@ def record_home_resolution(explicit: Any = None, resolved: Any = None, *, log_di
         home = str(resolved) if resolved else hermes_home(explicit)
         primary = _env_home(HOME_ENV)
         override = _env_home(HOME_OVERRIDE_ENV)
-        source = ("explicit" if explicit else HOME_ENV if primary else
-                  HOME_OVERRIDE_ENV if override else "home-default")
+        source = (
+            "explicit"
+            if explicit
+            else HOME_ENV
+            if primary
+            else HOME_OVERRIDE_ENV
+            if override
+            else "home-default"
+        )
         line = "at=%s source=%s resolved=%s %s=%s %s=%s\n" % (
             datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
             source,
@@ -593,7 +661,10 @@ def record_home_resolution(explicit: Any = None, resolved: Any = None, *, log_di
             handle.write(line)
         return line
     except (OSError, ValueError, RuntimeError, TypeError) as exc:
-        logger.warning("sanae_mem: home resolution diagnostic write failed (%s)", type(exc).__name__)
+        logger.warning(
+            "sanae_mem: home resolution diagnostic write failed (%s)",
+            type(exc).__name__,
+        )
         return ""
 
 
@@ -628,7 +699,9 @@ def is_compaction_summary_text(text: str) -> bool:
         if tail.startswith(COMPACTION_SUMMARY_PREFIXES):
             return True
     if "<interaction_summary>" in lowered or (
-        "<summary>" in lowered and "</summary>" in lowered and _COMPACTION_XML_RE.search(stripped)
+        "<summary>" in lowered
+        and "</summary>" in lowered
+        and _COMPACTION_XML_RE.search(stripped)
     ):
         return True
     return False

@@ -1,0 +1,30 @@
+diff --git a/bilibili_public/_compat.py b/bilibili_public/_compat.py
+index b42b797e4a48899a1421bbbe791068fa03530d1c..a02637841cd8ca9ce4b55bf10152d807fc9d0a76 100644
+--- a/bilibili_public/_compat.py
++++ b/bilibili_public/_compat.py
+@@ -143,7 +143,21 @@ def trusted_personal_action(ctx, session_id, task_id):
+         return False
+     if (envelope is None or not envelope.verified or envelope.cancelled or not envelope.is_runnable
+-            or envelope.activity_class != "action" or envelope.session_id != session_id
+-            or envelope.profile != getattr(ctx, "profile_name", None)):
++            or envelope.activity_class != "action" or envelope.profile != ctx.profile_name
++            or not envelope.job_id or not envelope.execution_id
++            or task_id != f"cron:{envelope.job_id}:{envelope.execution_id}"):
+         return False
+-    return bool(envelope.job_id and envelope.execution_id
+-                and task_id == f"cron:{envelope.job_id}:{envelope.execution_id}")
++    if envelope.session_id == session_id:
++        return True
++    # A trusted private fork can share its parent's provider session for cache affinity.
++    # The scheduled tool authority still comes from the actual occurrence and host task id.
++    try:
++        from hermes_host_contracts import is_detached_turn
++    except ModuleNotFoundError as exc:
++        if exc.name != "hermes_host_contracts":
++            raise
++        return False
++    except ImportError as exc:
++        if exc.name == "hermes_host_contracts" and "is_detached_turn" in str(exc):
++            return False
++        raise
++    return is_detached_turn() is True

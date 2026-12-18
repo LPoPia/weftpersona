@@ -5,24 +5,49 @@ from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 _SOURCE_KEYS = (
-    "kind", "author_id", "platform", "ref", "time", "certainty", "visibility",
+    "kind",
+    "author_id",
+    "platform",
+    "ref",
+    "time",
+    "certainty",
+    "visibility",
     # Appended platform facts. Old JSON without them decodes as unknown ("") and is not rewritten.
-    "scope_id", "profile", "occurred_at",
+    "scope_id",
+    "profile",
+    "occurred_at",
     # v5 group scope: the chat/thread the utterance really happened in, plus the locator of the
     # original utterance when this speaker is only relaying someone else. Still empty for private
     # rows and never guessed from prose.
-    "chat_id", "thread_id", "parent_chat_id", "thread_visibility", "session_key",
+    "chat_id",
+    "thread_id",
+    "parent_chat_id",
+    "thread_visibility",
+    "session_key",
     "paraphrase_ref",
     # The scene and reply facts an off-turn group worker needs; missing JSON stays unknown.
-    "chat_type", "reply_to_message_id", "synthetic_reply_thread",
+    "chat_type",
+    "reply_to_message_id",
+    "synthetic_reply_thread",
     # A record distilled from one real delivery receipt states how it was produced and which
     # outbound reply it belongs to; a row written straight from a turn keeps these empty.
-    "processing", "processing_version", "delivery_ref", "commitment_id",
-    "source_plugin", "source_object_id", "material_kind", "processing_type",
+    "processing",
+    "processing_version",
+    "delivery_ref",
+    "commitment_id",
+    "source_plugin",
+    "source_object_id",
+    "material_kind",
+    "processing_type",
 )
 
 # The processing metadata a model-distilled group record must keep from its producer.
-PROCESSING_SOURCE_KEYS = ("processing", "processing_version", "delivery_ref", "commitment_id")
+PROCESSING_SOURCE_KEYS = (
+    "processing",
+    "processing_version",
+    "delivery_ref",
+    "commitment_id",
+)
 
 SELF_SUBJECT = "sanae"
 GROUP_OWNER_PREFIX = "group:"
@@ -79,35 +104,22 @@ def public_source_view(record: Optional[Mapping[str, object]]) -> Dict[str, str]
 
 def source_view(record: Optional[Mapping[str, object]]) -> Dict[str, str]:
     """注入／检索面携带的结构来源：缺来源时**明确未知**（不冒充满分来源）。"""
-    source = record if isinstance(record, Mapping) else {}
-    return {
-        "kind": str(source.get("kind") or "unknown"),
-        "author_id": str(source.get("author_id") or ""),
-        "platform": str(source.get("platform") or ""),
-        "ref": str(source.get("ref") or ""),
-        "time": str(source.get("time") or ""),
-        "certainty": str(source.get("certainty") or "unverified"),
-        "visibility": str(source.get("visibility") or "private"),
-        "scope_id": str(source.get("scope_id") or ""),
-        "profile": str(source.get("profile") or ""),
-        "occurred_at": str(source.get("occurred_at") or ""),
-        "chat_id": str(source.get("chat_id") or ""),
-        "thread_id": str(source.get("thread_id") or ""),
-        "parent_chat_id": str(source.get("parent_chat_id") or ""),
-        "thread_visibility": str(source.get("thread_visibility") or ""),
-        "session_key": str(source.get("session_key") or ""),
-        "paraphrase_ref": str(source.get("paraphrase_ref") or ""),
-        "chat_type": str(source.get("chat_type") or ""),
-        "reply_to_message_id": str(source.get("reply_to_message_id") or ""),
-        "synthetic_reply_thread": str(source.get("synthetic_reply_thread") or ""),
-        "processing": str(source.get("processing") or ""),
-        "processing_version": str(source.get("processing_version") or ""),
-        "delivery_ref": str(source.get("delivery_ref") or ""),
-        "commitment_id": str(source.get("commitment_id") or ""),
-        **{key: str(source[key]) for key in
-           ("source_plugin", "source_object_id", "material_kind", "processing_type")
-           if source.get(key)},
-    }
+    source = _project(record) or dict.fromkeys(_SOURCE_KEYS, "")
+    for field, default in (
+        ("kind", "unknown"),
+        ("certainty", "unverified"),
+        ("visibility", "private"),
+    ):
+        source[field] = source[field] or default
+    for field in (
+        "source_plugin",
+        "source_object_id",
+        "material_kind",
+        "processing_type",
+    ):
+        if not source[field]:
+            del source[field]
+    return source
 
 
 def _project(value: object) -> Optional[Dict[str, str]]:

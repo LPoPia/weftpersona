@@ -1,4 +1,5 @@
 name: sanae_mem
+kind: standalone
 version: dev
 description: "Local SQLite and Chroma memory provider with gated recall and compaction."
 hooks: []

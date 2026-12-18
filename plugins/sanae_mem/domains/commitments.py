@@ -2,26 +2,37 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import sqlite3
-import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
-from ..governance.group_scope import GroupGrant, exclude_group_rows, is_group_owner
 from ..cognitive.state.contracts import PrivateCue
-from ..governance.source_context import PROCESSING_SOURCE_KEYS, parse_source, source_json
+from ..config_schema import DEFAULT_PERSONA_NAME
+from ..governance.group_scope import GroupGrant, exclude_group_rows, is_group_owner
+from ..governance.source_context import (
+    PROCESSING_SOURCE_KEYS,
+    parse_source,
+    source_json,
+)
 from ..infra import auxiliary
+from ..infra.atomic_io import _append_fsynced_jsonl
 from ..infra.clock import shanghai_datetime, sleep_day_date
-from ..infra.defaults import DEFAULT_PERSONA_NAME
-from ..storage.sqlite_facade import SqliteFacade
+from ..infra.contracts import thaw_json
+from ..storage.database import owner_predicate
 
 if TYPE_CHECKING:
-    from ..governance.llm_guard import AuxiliaryModel
-    from ..infra.status_store import StatusStore
+    from ..runtime.provider import Runtime
 
 logger = logging.getLogger(__name__)
 
@@ -33,45 +44,60 @@ COMMITMENT_ARCHIVE_NAME = "commitments-archived.jsonl"
 PRIVATE_PROBE_AGE = timedelta(days=6)
 PRIVATE_PROBE_ARCHIVE_AGE = timedelta(days=14)
 
-_COMMITMENT_ARCHIVE_LOCKS_GUARD = threading.Lock()
-_COMMITMENT_ARCHIVE_LOCKS: Dict[str, threading.Lock] = {}
-
-
-def _archive_lock_key(archive_path: Path) -> str:
-    raw = os.path.abspath(os.fspath(archive_path))
-    if raw.startswith("\\\\?\\UNC\\"):
-        raw = "\\\\" + raw[8:]
-    elif raw.startswith("\\\\?\\"):
-        raw = raw[4:]
-    return os.path.normcase(os.path.normpath(raw))
-
-
-def _commitment_archive_lock(archive_path: Path) -> threading.Lock:
-    key = _archive_lock_key(archive_path)
-    with _COMMITMENT_ARCHIVE_LOCKS_GUARD:
-        lock = _COMMITMENT_ARCHIVE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _COMMITMENT_ARCHIVE_LOCKS[key] = lock
-        return lock
-
+_TOOL_FAILURE_FLAGS = {"is_error": True, "ok": False, "success": False, "failed": True}
+_TOOL_ERROR_KEYS = ("error", "errors", "exception", "traceback")
+_TOOL_STATE_KEYS = ("status", "state")
+_TOOL_OUTCOME_KEYS = (*_TOOL_FAILURE_FLAGS, *_TOOL_ERROR_KEYS, *_TOOL_STATE_KEYS)
 _TOOL_TEXT_KEYS = ("content", "output", "result", "data", "message", "text")
-_TOOL_FAILURE_STATES = frozenset({
-    "error", "failed", "failure", "false", "denied", "timeout", "timed_out",
-    "cancelled", "canceled", "aborted", "rejected", "unavailable", "blocked",
-    "not_found", "no_results",
-})
-_TOOL_UNFINISHED_STATES = frozenset({
-    "pending", "queued", "staged", "accepted", "running", "in_progress",
-    "processing", "started", "submitted", "partial", "incomplete", "not_started",
-    "waiting",
-})
+_TOOL_FAILURE_STATES = frozenset(
+    {
+        "error",
+        "failed",
+        "failure",
+        "false",
+        "denied",
+        "timeout",
+        "timed_out",
+        "cancelled",
+        "canceled",
+        "aborted",
+        "rejected",
+        "unavailable",
+        "blocked",
+        "not_found",
+        "no_results",
+    }
+)
+_TOOL_UNFINISHED_STATES = frozenset(
+    {
+        "pending",
+        "queued",
+        "staged",
+        "accepted",
+        "running",
+        "in_progress",
+        "processing",
+        "started",
+        "submitted",
+        "partial",
+        "incomplete",
+        "not_started",
+        "waiting",
+    }
+)
 _TOOL_ERROR_PREFIXES = ("Error:", "Exception:", "Traceback", "Failed", "error:")
-_RECEIPT_KEYS = frozenset({
-    "ok", "success", "failed", "is_error", "error", "errors", "exception",
-    "traceback", "status", "state", "message", "detail", "details", "code",
-    "reason", "retryable", *_TOOL_TEXT_KEYS,
-})
+_RECEIPT_KEYS = frozenset(
+    {
+        *_TOOL_OUTCOME_KEYS,
+        "message",
+        "detail",
+        "details",
+        "code",
+        "reason",
+        "retryable",
+        *_TOOL_TEXT_KEYS,
+    }
+)
 
 
 def _coerce_now(value: datetime | str | int | float | None) -> datetime:
@@ -97,11 +123,51 @@ def _quote_in_text(quote: str, text: str) -> bool:
     return bool(q) and q in t
 
 
-def _user_quote_evidence(user_text: str, user_quote: str) -> tuple:
-    quote = re.sub(r"\s+", " ", str(user_quote or "")).strip()
-    if not quote or not _quote_in_text(quote, user_text):
-        return False, "quote_not_in_current_user_text"
-    return True, ""
+class _RejectedProposal(ValueError):
+    """The proposed change lacks the required evidence for this turn."""
+
+
+def _verified_deadline(item: Mapping, source: str) -> datetime | None:
+    raw = str(item.get("deadline_at") or "").strip()
+    quote = str(item.get("deadline_quote") or "").strip()
+    if not raw and not quote:
+        return None
+    if not raw or not quote or quote not in source:
+        raise _RejectedProposal
+    try:
+        return shanghai_datetime(datetime.fromisoformat(raw))
+    except ValueError as exc:
+        raise _RejectedProposal from exc
+
+
+def _resolution_evidence(
+    cid: int,
+    action: str,
+    user_text: str,
+    quote: str,
+    tool_ref: str,
+    usable: Mapping[str, dict],
+    rejected: Mapping[str, dict],
+) -> str:
+    if action == "fulfilled" and tool_ref:
+        tool = usable.get(tool_ref)
+        if tool is not None:
+            return f"tool_result:{tool_ref}:{tool['summary'][:120]}"
+        reason = rejected[tool_ref]["reason"] if tool_ref in rejected else "unknown"
+        logger.warning(
+            "sanae_mem: rejected fulfillment tool result %s (%s) for %d",
+            tool_ref,
+            reason,
+            cid,
+        )
+
+    if _quote_in_text(quote, user_text):
+        basis = "user_cancellation" if action == "cancelled" else "user_confirmation"
+        return f"{basis}:{quote[:120]}"
+    logger.warning(
+        "sanae_mem: rejected %s for %d (quote_not_in_current_user_text)", action, cid
+    )
+    raise _RejectedProposal
 
 
 def _contains_identity_token(summary: str, token: str) -> bool:
@@ -121,9 +187,15 @@ def _contains_identity_token(summary: str, token: str) -> bool:
 _QUOTED_SPAN = re.compile(r"[「『“‘\"']([^」』”’\"']{2,})[」』”’\"']")
 
 
-def _safe_masked_text(value: Any, *, owner_key: str, source_quote: str = "",
-                      text: str = "", partner_name: str = "",
-                      identity_tokens: Sequence[str] = ()) -> str:
+def _safe_masked_text(
+    value: Any,
+    *,
+    owner_key: str,
+    source_quote: str = "",
+    text: str = "",
+    partner_name: str = "",
+    identity_tokens: Sequence[str] = (),
+) -> str:
     summary = re.sub(r"\s+", " ", str(value or "")).strip()
     if not summary:
         return ""
@@ -154,27 +226,14 @@ def _embedded_json(value: str) -> Any:
         return None
 
 
-def _is_receipt_dict(value: Any) -> bool:
-    return (
-        isinstance(value, dict)
-        and bool(value)
-        and all(str(key) in _RECEIPT_KEYS for key in value)
-    )
-
-
-def _receipt_failure(receipt: Dict[str, Any]) -> str:
-    if receipt.get("is_error") is True:
-        return "is_error=true"
-    if receipt.get("ok") is False:
-        return "ok=false"
-    if receipt.get("success") is False:
-        return "success=false"
-    if receipt.get("failed") is True:
-        return "failed=true"
-    for key in ("error", "errors", "exception", "traceback"):
+def _receipt_failure(receipt: Mapping[str, Any]) -> str:
+    for key, failure in _TOOL_FAILURE_FLAGS.items():
+        if receipt.get(key) is failure:
+            return f"{key}={'true' if failure else 'false'}"
+    for key in _TOOL_ERROR_KEYS:
         if receipt.get(key) not in (None, "", False, [], {}):
             return key
-    for key in ("status", "state"):
+    for key in _TOOL_STATE_KEYS:
         status = receipt.get(key)
         if isinstance(status, str):
             token = status.strip().lower()
@@ -193,149 +252,97 @@ def _error_text(text: str) -> str:
     return ""
 
 
-def _tool_failure_reason(value: Any) -> str:
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return ""
-        parsed = _embedded_json(text)
-        if isinstance(parsed, dict):
-            return _tool_failure_reason(parsed)
-        return _error_text(text)
+def extract_delivered_tool_results(
+    messages: Sequence[Mapping[str, Any]], *, turn_id: str
+) -> tuple[dict[str, Any], ...]:
+    start = next(
+        (
+            index + 1
+            for index in range(len(messages) - 1, -1, -1)
+            if messages[index].get("role") == "user"
+        ),
+        0,
+    )
+    results = []
+    for message in messages[start:]:
+        if message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        if isinstance(content, (list, tuple)):
+            content = " ".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, Mapping)
+                and part.get("type") in {"text", "input_text"}
+            )
+        if not content:
+            continue
+        results.append(
+            {
+                "name": str(message.get("name") or message.get("tool_name") or ""),
+                "tool_call_id": str(
+                    message.get("tool_call_id") or message.get("call_id") or ""
+                ),
+                "content": str(content),
+                "turn_id": str(message.get("turn_id") or turn_id),
+                **{
+                    key: thaw_json(message[key])
+                    for key in _TOOL_OUTCOME_KEYS
+                    if key in message
+                },
+            }
+        )
+    return tuple(results)
 
-    if not isinstance(value, dict):
-        return ""
-    reason = _receipt_failure(value)
-    if reason:
+
+def _tool_failure_reason(receipt: Mapping[str, Any], text: str) -> str:
+    if reason := _receipt_failure(receipt):
         return reason
+    parsed = _embedded_json(text)
+    if isinstance(parsed, dict):
+        reason = _receipt_failure(parsed) if parsed.keys() <= _RECEIPT_KEYS else ""
+    else:
+        reason = _error_text(text)
+    return f"content.{reason}" if reason else ""
 
-    for key in _TOOL_TEXT_KEYS:
-        if key not in value:
+
+def _usable_tool_evidence(
+    tool_results: Sequence[Mapping[str, Any]], turn_id: str
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    usable = []
+    rejected = []
+    for index, receipt in enumerate(tool_results):
+        ref = str(receipt.get("tool_call_id") or "").strip() or f"tool-{index}"
+        name = str(receipt.get("name") or "").strip()
+        stamp = str(receipt.get("turn_id") or "").strip()
+        text = str(receipt["content"]).strip()
+        reason = _tool_failure_reason(receipt, text)
+        if not reason and stamp and turn_id and stamp != turn_id:
+            reason = f"stale_turn={stamp}"
+        if reason or not text:
+            rejected.append(
+                {"tool_call_id": ref, "name": name, "reason": reason or "empty"}
+            )
             continue
-        child = value[key]
-        if isinstance(child, str):
-            text = child.strip()
-            parsed = _embedded_json(text)
-            if isinstance(parsed, dict):
-                if not _is_receipt_dict(parsed):
-                    continue
-                reason = _receipt_failure(parsed)
-            else:
-                reason = _error_text(text)
-            if reason:
-                return f"{key}.{reason}"
-        elif isinstance(child, dict) and _is_receipt_dict(child):
-            reason = _receipt_failure(child)
-            if reason:
-                return f"{key}.{reason}"
-    return ""
-
-
-def _tool_receipt_fields(value: Any) -> Dict[str, Any]:
-    if not isinstance(value, dict):
-        return {}
-    fields: Dict[str, Any] = {}
-    for key in ("ok", "success", "status", "state", "is_error", "error"):
-        if key not in value:
-            continue
-        item = value[key]
-        if item in (None, ""):
-            continue
-        fields[key] = item[:120] if isinstance(item, str) else item
-    return fields
-
-
-def _tool_text(value: Any) -> str:
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, dict):
-        for key in _TOOL_TEXT_KEYS:
-            child = value.get(key)
-            if isinstance(child, str) and child.strip():
-                return child.strip()
-            if isinstance(child, (dict, list)) and child:
-                return json.dumps(child, ensure_ascii=False, default=str)
-        body = {
-            key: item for key, item in value.items()
-            if key not in ("name", "tool_name", "tool_call_id", "call_id", "turn_id")
-        }
-        return json.dumps(body or value, ensure_ascii=False, default=str)
-    if value is None:
-        return ""
-    return json.dumps(value, ensure_ascii=False, default=str)
-
-
-def _usable_tool_evidence(tool_results: Sequence[object], turn_id: str) -> tuple:
-    usable: List[Dict[str, Any]] = []
-    rejected: List[Dict[str, str]] = []
-    for index, tr in enumerate(tool_results or ()):
-        if isinstance(tr, dict):
-            ref = str(tr.get("tool_call_id") or tr.get("call_id") or "").strip()
-            name = str(tr.get("name") or tr.get("tool_name") or "").strip()
-            stamp = str(tr.get("turn_id") or "").strip()
-        else:
-            ref = name = stamp = ""
-        ref = ref or f"tool-{index}"
-
-        reason = _tool_failure_reason(tr)
-        if reason:
-            rejected.append({"tool_call_id": ref, "name": name, "reason": reason})
-            continue
-        if stamp and turn_id and stamp != turn_id:
-            rejected.append({
-                "tool_call_id": ref, "name": name,
-                "reason": f"stale_turn={stamp}",
-            })
-            continue
-        text = _tool_text(tr)
-        if not text:
-            rejected.append({"tool_call_id": ref, "name": name, "reason": "empty"})
-            continue
-        usable.append({
-            "tool_call_id": ref,
-            "name": name,
-            "receipt": _tool_receipt_fields(tr),
-            "summary": text[:1200],
-        })
+        usable.append(
+            {
+                "tool_call_id": ref,
+                "name": name,
+                "receipt": {
+                    key: item[:120] if isinstance(item, str) else item
+                    for key in ("ok", "success", "status", "state", "is_error", "error")
+                    if (item := receipt.get(key)) not in (None, "")
+                },
+                "summary": text[:1200],
+            }
+        )
     return usable, rejected
-
-
-@dataclass(frozen=True)
-class CommitmentContext:
-    home: Path
-    session_id: str
-    platform: str
-    partner_name: str
-    persona_name: str
-    identity_tokens: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class CommitmentGroup:
-    active: bool
-    grant: GroupGrant | None
-
-
-@dataclass(frozen=True)
-class CommitmentPrompt:
-    system: str
-    user: str
 
 
 @dataclass(frozen=True)
 class CommitmentTurnResult:
     error: str = ""
     rejected: bool = False
-
-
-class FulfillmentWriter(Protocol):
-    def __call__(
-        self, text: str, session_id: str, *, importance: float, owner_key: str,
-        source: str, source_context: Mapping[str, str], experience_subject: str,
-        fact_subject: str, involved_owner_keys: str, read_scope: str,
-        fulfillment_commitment_id: int | None = None,
-        defer_post_commit: list[Callable[[], None]] | None = None,
-    ) -> int | None: ...
 
 
 def commitment_system_prompt(persona_name: str) -> str:
@@ -410,58 +417,79 @@ def _structured_mentioned_author_ids(message: str, platform: str) -> frozenset[s
 
 
 class Commitments:
-    def __init__(
-        self, sqlite: SqliteFacade, *,
-        current_context: Callable[[], CommitmentContext],
-        current_group: Callable[[], CommitmentGroup],
-        read_owner_keys: Callable[[str], Sequence[str]],
-        write_fulfillment: FulfillmentWriter,
-        status: StatusStore,
-        current_model: Callable[[], AuxiliaryModel | None],
-    ) -> None:
-        self._sqlite = sqlite
-        self._current_context = current_context
-        self._current_group = current_group
-        self._read_owner_keys = read_owner_keys
-        self._write_fulfillment = write_fulfillment
-        self._status = status
-        self._current_model = current_model
+    def __init__(self, runtime: Runtime) -> None:
+        self._runtime = runtime
+        self._sqlite = runtime.sqlite
+
+    def _private_mask(self, value: str, *, owner: str, text: str, quote: str) -> str:
+        scope = self._runtime
+        identity = scope.memory_identity
+        raw_identity = scope.config.get("memory_identity")
+        aliases = (
+            tuple(
+                str(raw_identity.get(key) or "").strip()
+                for key in ("user_id", "user_id_alt")
+            )
+            if isinstance(raw_identity, dict)
+            else ()
+        )
+        return _safe_masked_text(
+            value,
+            owner_key=owner,
+            text=text,
+            source_quote=quote,
+            partner_name=scope.settings.persona.partner_name,
+            identity_tokens=(
+                scope.owner_key,
+                scope.daily_owner_key,
+                identity.user_id,
+                identity.user_id_alt,
+                *aliases,
+            ),
+        )
 
     def _has_failure(self) -> bool:
-        components = self._status.read().get("components")
-        status = components.get(COMMITMENT_STATUS_COMPONENT) if isinstance(components, dict) else None
+        components = self._runtime.status_store.read().get("components")
+        status = (
+            components.get(COMMITMENT_STATUS_COMPONENT)
+            if isinstance(components, dict)
+            else None
+        )
         return isinstance(status, dict) and status.get("ok") is False
 
-    def _write_status(self, *, ok: bool, stage: str, error: str = "", pending: int | None = None) -> None:
-        self._status.write_maintenance(
-            COMMITMENT_STATUS_COMPONENT, ok=ok, stage=stage, error=error, details={"pending": pending},
+    def _write_status(
+        self, *, ok: bool, stage: str, error: str = "", pending: int | None = None
+    ) -> None:
+        self._runtime.status_store.write_maintenance(
+            COMMITMENT_STATUS_COMPONENT,
+            ok=ok,
+            stage=stage,
+            error=error,
+            details={"pending": pending},
         )
 
-    def _complete(self, prompt: CommitmentPrompt) -> str | None:
-        llm = self._current_model()
-        if llm is None:
-            return None
-        raw = auxiliary.complete_simple(
-            llm, [{"role": "system", "content": prompt.system}, {"role": "user", "content": prompt.user}],
-            temperature=0.0, max_tokens=600, timeout=25.0,
-            failure_message="commitments auxiliary update failed",
+    def _resolution_scope(
+        self,
+        owner_key: str,
+        *,
+        private_only: bool = False,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[GroupGrant | None, tuple[str, ...]]:
+        active, grant = self._runtime.group_access(conn)
+        if active:
+            return grant, grant.resolution_owners if grant and not private_only else ()
+        return None, tuple(
+            key
+            for key in self._runtime.event_store.read_owner_keys_for(owner_key)
+            if not is_group_owner(key)
         )
-        return (raw if isinstance(raw, str) else raw.text) if raw else None
 
-    @staticmethod
-    def _commitment_owner_clause(owners: Tuple[str, ...], column: str = "owner_key") -> tuple[str, list[str]]:
-        """``AND`` clause matching exactly these owners; no owner matches nothing at all."""
-        if not owners:
-            return ("0", [])
-        if len(owners) == 1:
-            return (f"{column}=?", [owners[0]])
-        return (f"{column} IN ({','.join('?' for _ in owners)})", list(owners))
-
-    def _commitment_resolution_owners(self, owner_key: str) -> Sequence[str]:
-        group = self._current_group()
-        if group.active:
-            return group.grant.resolution_owners if group.grant is not None else ()
-        return tuple(key for key in self._read_owner_keys(owner_key) if not is_group_owner(key))
+    def _pending_rows(self, scope: tuple[str, list[str]]) -> list[sqlite3.Row]:
+        clause, params = scope
+        return self._sqlite.fetchall(
+            f"SELECT * FROM commitments WHERE status='pending' AND {clause} ORDER BY id",
+            params,
+        )
 
     def record_commitment(
         self,
@@ -500,52 +528,52 @@ class Commitments:
             return None
         text = text.strip()
 
-        group = self._current_group()
-        if group.active:
-            grant = group.grant
-            if grant is None or not grant.write_owner:
-                return None
-            owner_key = grant.write_owner
-            # Only the live grant supplies scene facts. A delivery receipt can add processing metadata.
-            source = dict(grant.source)
-            provided = parse_source(source_context) or {}
-            source.update({key: provided.get(key) or "" for key in PROCESSING_SOURCE_KEYS})
-            source_context = source_json(source)
-        elif is_group_owner(owner_key):
-            return None
-
         source_quote = str(source_quote or "").strip()
         turn_id = str(turn_id or "").strip()
         now_iso = _coerce_now(now).isoformat()
-        context = self._current_context()
-        masked = _safe_masked_text(
-            masked_text, owner_key=owner_key, source_quote=source_quote,
-            text=text, partner_name=context.partner_name,
-            identity_tokens=context.identity_tokens,
-        ) or DEFAULT_MASKED_OCCUPATION
-
         with self._sqlite.transaction() as conn:
-            if source_quote:
-                if turn_id.startswith("legacy_"):
-                    existing = conn.execute(
-                        "SELECT id FROM commitments WHERE owner_key = ? AND source_quote = ? LIMIT 1",
-                        (owner_key, source_quote),
-                    ).fetchone()
-                else:
-                    existing = conn.execute(
-                        "SELECT id FROM commitments WHERE owner_key = ? AND source_quote = ? "
-                        "AND turn_id = ? LIMIT 1",
-                        (owner_key, source_quote, turn_id),
-                    ).fetchone()
-                if existing is not None:
-                    return int(existing["id"])
-
-            existing_text = conn.execute(
-                "SELECT id FROM commitments WHERE owner_key = ? AND text = ? AND status = 'pending' LIMIT 1",
-                (owner_key, text),
-            ).fetchone()
-            if existing_text is not None:
-                return int(existing_text["id"])
+            active, grant = self._runtime.group_access()
+            if active:
+                if grant is None or not grant.write_owner:
+                    return None
+                owner_key = grant.write_owner
+                processing = parse_source(source_context) or {}
+                source_context = source_json(
+                    {
+                        **grant.source,
+                        **{
+                            key: processing.get(key) or ""
+                            for key in PROCESSING_SOURCE_KEYS
+                        },
+                    }
+                )
+            elif is_group_owner(owner_key):
+                return None
+            masked = (
+                self._private_mask(
+                    masked_text, owner=owner_key, text=text, quote=source_quote
+                )
+                or DEFAULT_MASKED_OCCUPATION
+            )
+            existing = conn.execute(
+                """SELECT COALESCE(
+                    (SELECT id FROM commitments
+                      WHERE owner_key=? AND ?<>'' AND source_quote=? AND (? OR turn_id=?) LIMIT 1),
+                    (SELECT id FROM commitments
+                      WHERE owner_key=? AND text=? AND status='pending' LIMIT 1)
+                )""",
+                (
+                    owner_key,
+                    source_quote,
+                    source_quote,
+                    turn_id.startswith("legacy_"),
+                    turn_id,
+                    owner_key,
+                    text,
+                ),
+            ).fetchone()[0]
+            if existing is not None:
+                return int(existing)
 
             cursor = conn.execute(
                 """
@@ -554,16 +582,31 @@ class Commitments:
                     version, created_at, updated_at, source_context, deadline_at
                 ) VALUES (?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?)
                 """,
-                (owner_key, text, masked, source_quote, turn_id, now_iso, now_iso,
-                 str(source_context or ""),
-                 deadline_at.isoformat() if deadline_at else ("" if deadline_checked else None)),
+                (
+                    owner_key,
+                    text,
+                    masked,
+                    source_quote,
+                    turn_id,
+                    now_iso,
+                    now_iso,
+                    str(source_context or ""),
+                    deadline_at.isoformat()
+                    if deadline_at
+                    else ("" if deadline_checked else None),
+                ),
             )
             assert cursor.lastrowid is not None
             return int(cursor.lastrowid)
 
     def render_pending_commitments(
-        self, current_owner: str, *, authored_user_message: str = "", platform: str = "",
+        self,
+        current_owner: str,
+        *,
+        authored_user_message: str = "",
+        platform: str = "",
         is_maintainer: bool = False,
+        group_grant: GroupGrant | None = None,
     ) -> str:
         """Render pending commitments: full for current_owner, generic masked for all others.
 
@@ -575,61 +618,63 @@ class Commitments:
             return ""
 
         current_owner = str(current_owner or "").strip()
-        query = ("SELECT id, owner_key, text, masked_text, source_quote, source_context, updated_at FROM commitments "
-                 "WHERE status = 'pending'")
-        params: List[Any] = []
-        group = self._current_group()
-        if group.active:
-            granted = group.grant.read_owners if group.grant is not None else ()
-            keys = ([key for key in self._read_owner_keys(current_owner) if key in granted]
-                    if current_owner else list(granted))
-            clause, clause_params = self._commitment_owner_clause(tuple(keys))
-            query += " AND " + clause
-            params.extend(clause_params)
+        group_active, grant = (
+            (True, group_grant)
+            if group_grant is not None
+            else self._runtime.group_access()
+        )
+        read_owners = (
+            set(self._runtime.event_store.read_owner_keys_for(current_owner))
+            if current_owner
+            else set()
+        )
+        if group_active:
+            granted = grant.read_owners if grant else ()
+            scope = owner_predicate(
+                [key for key in granted if not current_owner or key in read_owners]
+            )
         else:
-            query += " AND " + exclude_group_rows()
-        query += " ORDER BY id ASC"
-
-        rows = self._sqlite.fetchall(query, params)
+            scope = (exclude_group_rows(), [])
+        rows = self._pending_rows(scope)
 
         if not rows:
             return ""
 
-        read_owners = set(self._read_owner_keys(current_owner)) if current_owner else set()
         lines = []
-        context = self._current_context()
-        mentioned_author_ids = _structured_mentioned_author_ids(authored_user_message, platform)
+        mentioned_author_ids = _structured_mentioned_author_ids(
+            authored_user_message, platform
+        )
         now = datetime.now().astimezone()
         for row in rows:
-            if group.active:
-                # Every row here already belongs to this scene's grant.
-                t = str(row["text"] or "").strip()
-                lines.append(t if t.startswith("- ") else f"- {t}")
-                continue
             row_owner = str(row["owner_key"] or "").strip()
-            if current_owner and row_owner in read_owners:
-                t = str(row["text"] or "").strip()
-                lines.append(t if t.startswith("- ") else f"- {t}")
+            if group_active or row_owner in read_owners:
+                text = str(row["text"] or "").strip()
+                lines.append(text if text.startswith("- ") else f"- {text}")
             else:
                 try:
                     updated_at = datetime.fromisoformat(str(row["updated_at"]))
                 except ValueError:
                     continue
-                stale = sleep_day_date(updated_at) <= sleep_day_date(now) - PRIVATE_PROBE_ARCHIVE_AGE
+                stale = (
+                    sleep_day_date(updated_at)
+                    <= sleep_day_date(now) - PRIVATE_PROBE_ARCHIVE_AGE
+                )
                 if stale:
                     source = parse_source(row["source_context"]) or {}
                     author = str(source.get("author_id") or "").strip()
                     source_platform = str(source.get("platform") or "").strip().lower()
                     if not (
-                        is_maintainer and author and source_platform == platform.lower()
+                        is_maintainer
+                        and author
+                        and source_platform == platform.lower()
                         and author in mentioned_author_ids
                     ):
                         continue
-                safe = _safe_masked_text(
-                    row["masked_text"], owner_key=row_owner,
-                    source_quote=str(row["source_quote"] or ""),
-                    text=str(row["text"] or ""), partner_name=context.partner_name,
-                    identity_tokens=context.identity_tokens,
+                safe = self._private_mask(
+                    row["masked_text"],
+                    owner=row_owner,
+                    quote=str(row["source_quote"] or ""),
+                    text=str(row["text"] or ""),
                 )
                 if safe and safe != DEFAULT_MASKED_OCCUPATION:
                     lines.append(f"- {DEFAULT_MASKED_OCCUPATION}（{safe}）")
@@ -640,16 +685,13 @@ class Commitments:
             return ""
         return "[我答应过还没办完的事]\n" + "\n".join(lines)
 
-
-    def private_probe_candidates(self, *, current_owner: str, now: datetime) -> tuple[PrivateCue, ...]:
-        owners = self._commitment_resolution_owners(current_owner)
-        if not owners or self._current_group().active:
+    def private_probe_candidates(
+        self, *, current_owner: str, now: datetime
+    ) -> tuple[PrivateCue, ...]:
+        _, owners = self._resolution_scope(current_owner, private_only=True)
+        if not owners:
             return ()
-        clause, params = self._commitment_owner_clause(tuple(owners))
-        rows = self._sqlite.fetchall(
-            f"SELECT * FROM commitments WHERE status='pending' AND {clause} ORDER BY id",
-            params,
-        )
+        rows = self._pending_rows(owner_predicate(owners))
         cutoff = sleep_day_date(now) - PRIVATE_PROBE_AGE
         cues: list[PrivateCue] = []
         for row in rows:
@@ -661,84 +703,114 @@ class Commitments:
             except ValueError:
                 continue
             if sleep_day_date(updated_at) <= cutoff:
-                cues.append(PrivateCue(
-                    kind="commitment", entry_id=int(row["id"]), version=int(row["version"]),
-                    owner_key=str(row["owner_key"]), text=str(row["text"]),
-                ))
+                cues.append(
+                    PrivateCue(
+                        kind="commitment",
+                        entry_id=int(row["id"]),
+                        version=int(row["version"]),
+                        owner_key=str(row["owner_key"]),
+                        text=str(row["text"]),
+                    )
+                )
         return tuple(cues)
 
-    def consume_private_probe(self, cue: PrivateCue, *, current_owner: str, turn_id: str,
-                              delivered_at: datetime) -> bool:
-        if cue.kind != "commitment" or cue.owner_key not in self._commitment_resolution_owners(current_owner):
+    def consume_private_probe(
+        self,
+        cue: PrivateCue,
+        *,
+        current_owner: str,
+        turn_id: str,
+        delivered_at: datetime,
+    ) -> bool:
+        if cue.kind != "commitment":
             return False
         with self._sqlite.transaction() as conn:
+            _, owners = self._resolution_scope(current_owner, conn=conn)
+            if cue.owner_key not in owners:
+                return False
             row = conn.execute(
                 "UPDATE commitments SET private_probe_turn=?, private_probe_at=? "
                 "WHERE id=? AND owner_key=? AND version=? AND status='pending' "
                 "AND private_probe_turn=''",
-                (turn_id, delivered_at.isoformat(), cue.entry_id, cue.owner_key, cue.version),
+                (
+                    turn_id,
+                    delivered_at.isoformat(),
+                    cue.entry_id,
+                    cue.owner_key,
+                    cue.version,
+                ),
             )
             return row.rowcount == 1
 
     def archive_stale_commitments(self, *, owner_key: str, now: datetime) -> int:
-        if not self._sqlite.is_open or self._current_group().active:
+        if not self._sqlite.is_open:
             return 0
-        owners = tuple(key for key in self._read_owner_keys(owner_key) if not is_group_owner(key))
+        _, owners = self._resolution_scope(owner_key, private_only=True)
         if not owners:
             return 0
-        clause, params = self._commitment_owner_clause(owners)
-        archive_path = self._commitment_archive_path()
         archived = 0
-        with _commitment_archive_lock(archive_path):
-            rows = self._sqlite.fetchall(
-                f"SELECT * FROM commitments WHERE status='pending' AND {clause} ORDER BY id", params,
-            )
-            for row in rows:
+        owner_filter = owner_predicate(owners)
+        rows = self._pending_rows(owner_filter)
+        for row in rows:
+            try:
+                updated_at = shanghai_datetime(
+                    datetime.fromisoformat(str(row["updated_at"]))
+                )
+                probe_at = shanghai_datetime(
+                    datetime.fromisoformat(str(row["private_probe_at"]))
+                )
+            except (ValueError, KeyError, TypeError):
+                continue
+            if (
+                not row["private_probe_turn"]
+                or sleep_day_date(updated_at) > sleep_day_date(now) - PRIVATE_PROBE_AGE
+            ):
+                continue
+            if sleep_day_date(
+                max(probe_at, updated_at) + PRIVATE_PROBE_ARCHIVE_AGE
+            ) > sleep_day_date(now):
+                continue
+            deadline_raw = row["deadline_at"]
+            if deadline_raw is None:
+                # Migrated rows have no evidence that their original text lacks a deadline.
+                continue
+            if deadline_raw:
                 try:
-                    updated_at = shanghai_datetime(datetime.fromisoformat(str(row["updated_at"])))
-                    probe_at = shanghai_datetime(datetime.fromisoformat(str(row["private_probe_at"])))
-                except (ValueError, KeyError, TypeError):
+                    due_at = shanghai_datetime(
+                        datetime.fromisoformat(str(deadline_raw))
+                    )
+                except ValueError:
                     continue
-                if not row["private_probe_turn"] or sleep_day_date(updated_at) > sleep_day_date(now) - PRIVATE_PROBE_AGE:
+                if due_at > shanghai_datetime(now):
                     continue
-                if sleep_day_date(max(probe_at, updated_at) + PRIVATE_PROBE_ARCHIVE_AGE) > sleep_day_date(now):
-                    continue
-                deadline_raw = row["deadline_at"]
-                if deadline_raw is None:
-                    # Migrated rows have no evidence that their original text lacks a deadline.
-                    continue
-                if deadline_raw:
-                    try:
-                        due_at = shanghai_datetime(datetime.fromisoformat(str(deadline_raw)))
-                    except ValueError:
-                        continue
-                    if due_at > shanghai_datetime(now):
-                        continue
-                if self._archive_stale_row(row, archive_path, now):
-                    archived += 1
+            resolved, _ = self._resolve_pending(
+                int(row["id"]),
+                "archived_stale",
+                "stale_after_private_probe",
+                int(row["version"]),
+                now_iso=now.isoformat(),
+                owner_key=owner_key,
+            )
+            archived += int(resolved)
         return archived
 
-    def _archive_stale_row(self, row: sqlite3.Row, archive_path: Path, now: datetime) -> bool:
-        return self._archive_and_resolve(
-            row, archive_path, action="archived_stale", evidence="stale_after_private_probe",
-            now_iso=now.isoformat(),
+    def group_delivery_candidates(self, group: GroupGrant) -> list[dict[str, Any]]:
+        return self._delivery_candidates(
+            tuple(
+                owner for owner in group.resolution_owners if owner in group.read_owners
+            )
         )
 
-    def update_commitments_after_delivery(
-        self,
-        user_text: str,
-        assistant_text: str,
-        *,
-        owner_key: str,
-        turn_id: str,
-        tool_results: Sequence[object] = (),
-    ) -> bool:
-        """Add or resolve commitments using this delivered turn only."""
-        result = self.settle_delivered_turn(
-            user_text, assistant_text, owner_key=owner_key, turn_id=turn_id,
-            tool_results=tool_results,
-        )
-        return not result.error and not result.rejected
+    def _delivery_candidates(self, owners: Sequence[str]) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": int(row["id"]),
+                "text": str(row["text"]),
+                "quote": str(row["source_quote"]),
+                "version": int(row["version"]),
+            }
+            for row in self._pending_rows(owner_predicate(owners))
+        ]
 
     def settle_delivered_turn(
         self,
@@ -747,9 +819,10 @@ class Commitments:
         *,
         owner_key: str,
         turn_id: str,
-        tool_results: Sequence[object],
+        tool_results: Sequence[Mapping[str, Any]],
         delivered_at: float | None = None,
         authored_user_message: str | None = None,
+        require_pending: bool = False,
     ) -> CommitmentTurnResult:
         """Use this delivered turn to propose changes and apply them against current versions."""
         if not isinstance(owner_key, str) or not owner_key.strip():
@@ -763,38 +836,38 @@ class Commitments:
         turn_id = str(turn_id or "").strip()
 
         # Older accounts of this person may still own the pending row.
-        read_owners = self._commitment_resolution_owners(owner_key)
+        _, read_owners = self._resolution_scope(owner_key)
         if not read_owners:
             return CommitmentTurnResult(rejected=True)
-        pending_rows = self._sqlite.fetchall(
-            """
-            SELECT id, text, source_quote, version
-              FROM commitments
-             WHERE owner_key IN (%s) AND status = 'pending'
-             ORDER BY id ASC
-            """ % ",".join("?" for _ in read_owners),
-            tuple(read_owners),
-        )
-        pending_items = [
-            {"id": int(r["id"]), "text": str(r["text"]), "quote": str(r["source_quote"]), "version": int(r["version"])}
-            for r in pending_rows
-        ]
+        pending_items = self._delivery_candidates(read_owners)
+        if require_pending and not pending_items:
+            return CommitmentTurnResult()
+        usable_tools, rejected_tools = _usable_tool_evidence(tool_results, turn_id)
         extracted, failure = self._call_commitments_llm(
-            user_text=user_text, assistant_text=assistant_text,
-            pending_items=pending_items, tool_results=tool_results, turn_id=turn_id,
+            user_text=user_text,
+            assistant_text=assistant_text,
+            pending_items=pending_items,
+            usable_tools=usable_tools,
+            rejected_tools=rejected_tools,
         )
         if extracted is None:
-            self._write_status(ok=False, stage=failure, error=failure, pending=len(pending_items))
-            logger.warning("sanae_mem: commitments %s on delivered turn %s", failure, turn_id)
+            self._write_status(
+                ok=False, stage=failure, error=failure, pending=len(pending_items)
+            )
+            logger.warning(
+                "sanae_mem: commitments %s on delivered turn %s", failure, turn_id
+            )
             return CommitmentTurnResult(error=failure)
-        versions = tuple((int(row["id"]), int(row["version"])) for row in pending_rows)
-        new_commitments = extracted.get("new_commitments") or ()
-        resolutions = extracted.get("resolutions") or ()
-
         result = self._apply_commitment_updates(
-            owner_key, turn_id, assistant_text=assistant_text, user_text=user_text,
-            tool_results=tool_results, new_commitments=new_commitments, resolutions=resolutions,
-            versions=versions,
+            owner_key,
+            turn_id,
+            assistant_text=assistant_text,
+            user_text=user_text,
+            usable_by_ref={item["tool_call_id"]: item for item in usable_tools},
+            rejected_by_ref={item["tool_call_id"]: item for item in rejected_tools},
+            new_commitments=extracted.get("new_commitments") or (),
+            resolutions=extracted.get("resolutions") or (),
+            versions={item["id"]: item["version"] for item in pending_items},
             delivered_at=delivered_at,
             authored_user_message=authored_user_message,
         )
@@ -808,17 +881,24 @@ class Commitments:
         user_text: str,
         assistant_text: str,
         pending_items: List[Dict[str, Any]],
-        tool_results: Sequence[object],
-        turn_id: str,
+        usable_tools: list[dict],
+        rejected_tools: list[dict],
     ) -> tuple[Optional[Dict[str, Any]], str]:
-        usable_tools, rejected_tools = _usable_tool_evidence(tool_results, turn_id)
-        tools_str = json.dumps(
-            {"successful": usable_tools, "not_usable": rejected_tools},
-            ensure_ascii=False,
-        ) if (usable_tools or rejected_tools) else "无"
-        pending_str = json.dumps(pending_items, ensure_ascii=False) if pending_items else "无"
+        tools_str = (
+            json.dumps(
+                {"successful": usable_tools, "not_usable": rejected_tools},
+                ensure_ascii=False,
+            )
+            if (usable_tools or rejected_tools)
+            else "无"
+        )
+        pending_str = (
+            json.dumps(pending_items, ensure_ascii=False) if pending_items else "无"
+        )
 
-        persona_name = self._current_context().persona_name.strip() or DEFAULT_PERSONA_NAME
+        persona_name = (
+            self._runtime.settings.persona.name.strip() or DEFAULT_PERSONA_NAME
+        )
         system_prompt = commitment_system_prompt(persona_name)
 
         user_prompt = (
@@ -828,10 +908,20 @@ class Commitments:
             f"【当前该用户名下尚未办完的待办承诺】\n{pending_str}\n"
         )
 
-        raw = self._complete(CommitmentPrompt(system=system_prompt, user=user_prompt))
-        if raw is None:
+        raw = auxiliary.complete_simple(
+            self._runtime.runtime_llm(),
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.0,
+            max_tokens=600,
+            timeout=25.0,
+            failure_message="commitments auxiliary update failed",
+        )
+        if not raw:
             return None, "auxiliary_unavailable"
-        parsed = parse_aux_json(raw)
+        parsed = parse_aux_json(raw if isinstance(raw, str) else raw.text)
         return parsed, "" if parsed is not None else "invalid_json"
 
     def _apply_commitment_updates(
@@ -841,21 +931,21 @@ class Commitments:
         *,
         assistant_text: str,
         user_text: str,
-        tool_results: Sequence[object],
+        usable_by_ref: Mapping[str, dict],
+        rejected_by_ref: Mapping[str, dict],
         new_commitments: Sequence[object],
         resolutions: Sequence[object],
-        versions: tuple[tuple[int, int], ...],
-        delivered_at: float | None = None,
-        authored_user_message: str | None = None,
+        versions: Mapping[int, int],
+        delivered_at: float | None,
+        authored_user_message: str | None,
     ) -> CommitmentTurnResult:
-        version_map = dict(versions)
-        usable_tools, rejected_tools = _usable_tool_evidence(tool_results, turn_id)
-        usable_by_ref = {item["tool_call_id"]: item for item in usable_tools}
-        rejected_by_ref = {item["tool_call_id"]: item for item in rejected_tools}
-
         occurred_dt = _coerce_now(None)
         now_iso = occurred_dt.isoformat()
-        progress_at = _coerce_now(delivered_at).isoformat() if delivered_at is not None else now_iso
+        progress_at = (
+            _coerce_now(delivered_at).isoformat()
+            if delivered_at is not None
+            else now_iso
+        )
         failure = ""
         had_rejected = False
 
@@ -863,134 +953,60 @@ class Commitments:
             if not isinstance(res, Mapping):
                 had_rejected = True
                 continue
-            cid = res.get("id")
-            action = res.get("action")
+            cid, action = res.get("id"), res.get("action")
+            if (
+                not isinstance(cid, int)
+                or cid not in versions
+                or action not in ("fulfilled", "cancelled", "progress")
+            ):
+                had_rejected = True
+                continue
             evidence = str(res.get("evidence") or "").strip()
-            tool_ref = str(res.get("tool_call_id") or "").strip()
-            user_quote = str(res.get("user_quote") or evidence).strip()
-            if not isinstance(cid, int) or action not in ("fulfilled", "cancelled", "progress"):
-                had_rejected = True
-                continue
-            expected_ver = version_map.get(cid)
-            if expected_ver is None:
-                had_rejected = True
-                continue
-
-            if action == "progress":
-                if authored_user_message is None:
-                    continue
-                if not user_quote or user_quote not in authored_user_message:
-                    had_rejected = True
-                    continue
-                deadline_raw = str(res.get("deadline_at") or "").strip()
-                deadline_quote = str(res.get("deadline_quote") or "").strip()
-                deadline_value: str | None = None
-                if deadline_raw or deadline_quote:
-                    if not deadline_raw or not deadline_quote or deadline_quote not in authored_user_message:
-                        had_rejected = True
+            quote = str(res.get("user_quote") or evidence).strip()
+            try:
+                if action == "progress":
+                    if authored_user_message is None:
                         continue
-                    try:
-                        parsed_deadline = shanghai_datetime(datetime.fromisoformat(deadline_raw))
-                    except ValueError:
-                        had_rejected = True
-                        continue
-                    deadline_value = parsed_deadline.isoformat()
-                owner_clause, owner_params = self._commitment_owner_clause(
-                    tuple(self._commitment_resolution_owners(owner_key)))
-                try:
-                    with self._sqlite.transaction() as conn:
-                        conn.execute(
-                            "UPDATE commitments SET updated_at=?, version=version+1, "
-                            "deadline_at=COALESCE(?, deadline_at) "
-                            "WHERE id=? AND version=? AND status='pending' "
-                            f"AND {owner_clause} AND julianday(updated_at)<julianday(?)",
-                            (progress_at, deadline_value, cid, expected_ver, *owner_params, progress_at),
-                        )
-                except sqlite3.Error as exc:
-                    logger.warning("sanae_mem: commitment progress write failed (%s)", type(exc).__name__)
-                    failure = failure or "resolve_failed"
-                continue
-
-            valid_resolution = False
-            verified_evidence = ""
-
-            if action == "cancelled":
-                quote_ok, quote_reason = _user_quote_evidence(
-                    user_text, user_quote)
-                if not quote_ok:
-                    logger.warning(
-                        "sanae_mem: rejected cancellation quote for %d (%s)",
-                        cid, quote_reason)
-                else:
-                    valid_resolution = True
-                    verified_evidence = f"user_cancellation:{user_quote[:120]}"
-
-            elif action == "fulfilled":
-                if tool_ref:
-                    tool = usable_by_ref.get(tool_ref)
-                    if tool is not None:
-                        valid_resolution = True
-                        verified_evidence = f"tool_result:{tool_ref}:{tool['summary'][:120]}"
-                    else:
-                        rejected = rejected_by_ref.get(tool_ref)
-                        if rejected is not None:
-                            logger.warning(
-                                "sanae_mem: rejected fulfillment citing unusable tool result %s (%s) for %d",
-                                tool_ref, rejected["reason"], cid)
-                        else:
-                            logger.warning(
-                                "sanae_mem: rejected fulfillment citing unknown tool result %s for %d",
-                                tool_ref, cid)
-
-                if not valid_resolution and user_quote:
-                    quote_ok, quote_reason = _user_quote_evidence(
-                        user_text, user_quote)
-                    if quote_ok:
-                        valid_resolution = True
-                        verified_evidence = f"user_confirmation:{user_quote[:120]}"
-                    else:
-                        logger.warning(
-                            "sanae_mem: rejected fulfillment quote for %d (%s)",
-                            cid, quote_reason)
-
-                if not valid_resolution:
-                    logger.warning("sanae_mem: rejected fulfillment without valid evidence for %d", cid)
-
-            if not valid_resolution:
-                had_rejected = True
-                continue
-
-            owner_clause, owner_params = self._commitment_owner_clause(
-                tuple(self._commitment_resolution_owners(owner_key)))
-            archive_path = self._commitment_archive_path()
-            with _commitment_archive_lock(archive_path):
-                row = self._sqlite.fetchone(
-                    f"SELECT * FROM commitments WHERE id = ? AND status = 'pending' AND {owner_clause}",
-                    (cid, *owner_params),
-                )
-                if row is None or int(row["version"]) != expected_ver:
-                    continue
-                try:
-                    self._archive_and_resolve(
-                        row, archive_path, action=action,
-                        evidence=verified_evidence or evidence, now_iso=now_iso,
-                        fulfillment_owner=owner_key,
+                    self._record_progress(
+                        owner_key,
+                        cid,
+                        versions[cid],
+                        progress_at,
+                        res,
+                        quote,
+                        authored_user_message,
                     )
-                except _FulfillmentWriteError as exc:
-                    logger.warning("sanae_mem: commitment %d fulfillment event failed (%s)", cid, exc)
-                    failure = failure or "event_write_failed"
-                except OSError as exc:
-                    logger.error(
-                        "sanae_mem: commitment %d archive failed; kept pending (%s)",
-                        cid, type(exc).__name__)
-                    failure = failure or "archive_failed"
                     continue
-                except sqlite3.Error as exc:
-                    logger.error(
-                        "sanae_mem: commitment %d resolve failed (%s)",
-                        cid, type(exc).__name__)
-                    failure = failure or "resolve_failed"
-                    continue
+                basis = _resolution_evidence(
+                    cid,
+                    action,
+                    user_text,
+                    quote,
+                    str(res.get("tool_call_id") or "").strip(),
+                    usable_by_ref,
+                    rejected_by_ref,
+                )
+            except _RejectedProposal:
+                had_rejected = True
+                continue
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "sanae_mem: commitment progress write failed (%s)",
+                    type(exc).__name__,
+                )
+                failure = failure or "resolve_failed"
+                continue
+
+            _, reason = self._resolve_pending(
+                cid,
+                action,
+                basis,
+                versions[cid],
+                now_iso=now_iso,
+                owner_key=owner_key,
+            )
+            if reason != "not_resolved":
+                failure = failure or reason
 
         for nc in new_commitments:
             if not isinstance(nc, Mapping):
@@ -998,33 +1014,31 @@ class Commitments:
                 continue
             text = str(nc.get("text") or "").strip()
             quote = str(nc.get("quote") or "").strip()
-            deadline_raw = str(nc.get("deadline_at") or "").strip()
-            deadline_quote = str(nc.get("deadline_quote") or "").strip()
-            deadline_checked = "deadline_at" in nc and "deadline_quote" in nc
             if not quote or quote not in assistant_text:
-                logger.warning("sanae_mem: rejected commitment with fabricated or missing quote: %r", quote)
+                logger.warning(
+                    "sanae_mem: rejected commitment with fabricated or missing quote: %r",
+                    quote,
+                )
                 had_rejected = True
                 continue
             if not text:
                 had_rejected = True
                 continue
-            deadline_at = None
-            if deadline_raw or deadline_quote:
-                if (not deadline_raw or not deadline_quote
-                        or deadline_quote not in (user_text + "\n" + assistant_text)):
-                    had_rejected = True
-                    continue
-                try:
-                    deadline_at = shanghai_datetime(datetime.fromisoformat(deadline_raw))
-                except ValueError:
-                    had_rejected = True
-                    continue
+            try:
+                deadline_at = _verified_deadline(nc, user_text + "\n" + assistant_text)
+            except _RejectedProposal:
+                had_rejected = True
+                continue
             try:
                 recorded_id = self.record_commitment(
-                    owner_key, text, source_quote=quote, turn_id=turn_id,
-                    now=occurred_dt, masked_text=str(nc.get("masked_text") or ""),
+                    owner_key,
+                    text,
+                    source_quote=quote,
+                    turn_id=turn_id,
+                    now=occurred_dt,
+                    masked_text=str(nc.get("masked_text") or ""),
                     deadline_at=deadline_at,
-                    deadline_checked=deadline_checked,
+                    deadline_checked="deadline_at" in nc and "deadline_quote" in nc,
                 )
             except (sqlite3.Error, OSError) as exc:
                 logger.error(
@@ -1037,228 +1051,236 @@ class Commitments:
                 had_rejected = True
 
         if failure:
-            stage = ("archive" if failure == "archive_failed"
-                     else "event" if failure == "event_write_failed"
-                     else "record" if failure == "record_failed"
-                     else "resolve")
+            stage = {
+                "archive_failed": "archive",
+                "event_write_failed": "event",
+                "record_failed": "record",
+                "resolve_failed": "resolve",
+            }[failure]
             self._write_status(ok=False, stage=stage, error=failure)
             return CommitmentTurnResult(error=failure, rejected=had_rejected)
         return CommitmentTurnResult(rejected=had_rejected)
 
-    def _archive_and_resolve(
-        self, row: sqlite3.Row, archive_path: Path, *, action: str, evidence: str, now_iso: str,
-        fulfillment_owner: str = "", fulfillment_source: Mapping[str, str] | None = None,
-    ) -> bool:
-        from ..infra.atomic_io import _append_fsynced_jsonl
-
-        column = {"fulfilled": "fulfilled_at", "cancelled": "cancelled_at"}.get(action)
-        status = "archived_stale" if action == "archived_stale" else action
-        timestamp_update = f", {column} = ?" if column else ""
-        update_values = (status, now_iso, *((now_iso,) if column else ()), evidence,
-                         row["id"], row["version"], row["owner_key"])
-        post_commit: list[Callable[[], None]] = []
+    def _record_progress(
+        self,
+        owner_key: str,
+        cid: int,
+        version: int,
+        progress_at: str,
+        proposal: Mapping,
+        quote: str,
+        authored_message: str,
+    ) -> None:
+        if not quote or quote not in authored_message:
+            raise _RejectedProposal
+        deadline = _verified_deadline(proposal, authored_message)
         with self._sqlite.transaction() as conn:
-            cursor = conn.execute(
-                f"""
-                UPDATE commitments
-                   SET status = ?, version = version + 1, updated_at = ?{timestamp_update},
-                       resolution_evidence = ?
-                 WHERE id = ? AND version = ? AND status = 'pending' AND owner_key = ?
-                """,
-                update_values,
+            _, owners = self._resolution_scope(owner_key, conn=conn)
+            owner_clause, owner_params = owner_predicate(owners)
+            conn.execute(
+                "UPDATE commitments SET updated_at=?, version=version+1, "
+                "deadline_at=COALESCE(?, deadline_at) "
+                "WHERE id=? AND version=? AND status='pending' "
+                f"AND {owner_clause} AND julianday(updated_at)<julianday(?)",
+                (
+                    progress_at,
+                    deadline.isoformat() if deadline else None,
+                    cid,
+                    version,
+                    *owner_params,
+                    progress_at,
+                ),
             )
-            if not cursor.rowcount:
-                return False
-            if action == "fulfilled" and fulfillment_owner:
-                row_owner = str(row["owner_key"])
-                try:
-                    event_id = self.record_fulfillment_event(
-                        row_owner if is_group_owner(row_owner) else fulfillment_owner,
-                        str(row["text"] or ""), int(row["id"]),
-                        fulfillment_source=fulfillment_source, defer_post_commit=post_commit,
-                    )
-                except (OSError, sqlite3.Error) as exc:
-                    raise _FulfillmentWriteError(type(exc).__name__) from exc
-                if event_id is None:
-                    raise _FulfillmentWriteError("missing_event")
-            reason = ("stale_after_private_probe" if action == "archived_stale" else
-                      "commitment_cancelled" if action == "cancelled" else "commitment_fulfilled")
-            entry = {
-                **dict(row),
-                "archived_at": datetime.now().astimezone().isoformat(),
-                "archive_reason": reason,
-                "resolution": {"action": action, "evidence": str(evidence or "")[:200]},
-            }
-            _append_fsynced_jsonl(archive_path, (json.dumps(entry, ensure_ascii=False, default=str),))
-        for action_after_commit in post_commit:
-            action_after_commit()
-        return True
 
-    def _commitment_archive_path(self) -> Path:
-        return self._current_context().home / "memory-archive" / COMMITMENT_ARCHIVE_NAME
-
-    def record_fulfillment_event(
-        self, owner_key: str, text: str, commitment_id: int, *,
+    def _resolve_pending(
+        self,
+        commitment_id: int,
+        action: str,
+        evidence: str,
+        expected_version: int,
+        *,
+        now_iso: str,
+        owner_key: str = "",
         fulfillment_source: Mapping[str, str] | None = None,
-        defer_post_commit: list[Callable[[], None]] | None = None,
+    ) -> tuple[bool, str]:
+        column, archive_reason = {
+            "fulfilled": ("fulfilled_at", "commitment_fulfilled"),
+            "cancelled": ("cancelled_at", "commitment_cancelled"),
+            "archived_stale": ("", "stale_after_private_probe"),
+        }[action]
+        timestamp_update = f", {column}=?" if column else ""
+        post_commit: list[Callable[[], None]] = []
+        try:
+            # One writer owns both the version checked in SQLite and the archive append.
+            with self._sqlite.transaction() as conn:
+                grant, owners = self._resolution_scope(
+                    owner_key, private_only=action == "archived_stale", conn=conn
+                )
+                owner_clause, params = owner_predicate(owners)
+                row = conn.execute(
+                    f"""SELECT * FROM commitments WHERE id=? AND version=?
+                         AND status='pending' AND {owner_clause}""",
+                    (commitment_id, expected_version, *params),
+                ).fetchone()
+                if row is None:
+                    return False, "not_resolved"
+                changed = conn.execute(
+                    f"UPDATE commitments SET status=?, version=version+1, updated_at=?{timestamp_update}, "
+                    "resolution_evidence=? WHERE id=? AND status='pending' AND owner_key=? AND version=?",
+                    (
+                        action,
+                        now_iso,
+                        *((now_iso,) if column else ()),
+                        evidence,
+                        commitment_id,
+                        row["owner_key"],
+                        row["version"],
+                    ),
+                )
+                if changed.rowcount != 1:
+                    return False, "not_resolved"
+                if action == "fulfilled":
+                    row_owner = str(row["owner_key"])
+                    fulfillment_owner = (
+                        row_owner
+                        if not owner_key or is_group_owner(row_owner)
+                        else owner_key
+                    )
+                    try:
+                        event = self._record_fulfillment(
+                            fulfillment_owner,
+                            str(row["text"] or ""),
+                            commitment_id,
+                            grant=grant,
+                            fulfillment_source=fulfillment_source,
+                            defer_post_commit=post_commit,
+                        )
+                    except (OSError, sqlite3.Error) as exc:
+                        raise _FulfillmentWriteError(type(exc).__name__) from exc
+                    if event is None:
+                        raise _FulfillmentWriteError("missing_event")
+                entry = {
+                    **dict(row),
+                    "archived_at": datetime.now().astimezone().isoformat(),
+                    "archive_reason": archive_reason,
+                    "resolution": {
+                        "action": action,
+                        "evidence": str(evidence or "")[:200],
+                    },
+                }
+                archive = (
+                    self._runtime.home / "memory-archive" / COMMITMENT_ARCHIVE_NAME
+                )
+                _append_fsynced_jsonl(
+                    archive, (json.dumps(entry, ensure_ascii=False, default=str),)
+                )
+        except _FulfillmentWriteError as exc:
+            logger.warning(
+                "sanae_mem: commitment %d fulfillment event failed (%s)",
+                commitment_id,
+                exc,
+            )
+            return False, "event_write_failed"
+        except OSError as exc:
+            if action == "archived_stale":
+                raise
+            logger.error(
+                "sanae_mem: commitment %d archive failed; kept pending (%s)",
+                commitment_id,
+                type(exc).__name__,
+            )
+            return False, "archive_failed"
+        except sqlite3.Error as exc:
+            if not owner_key or action == "archived_stale":
+                raise
+            logger.error(
+                "sanae_mem: commitment %d resolve failed (%s)",
+                commitment_id,
+                type(exc).__name__,
+            )
+            return False, "resolve_failed"
+        for apply in post_commit:
+            apply()
+        return True, ""
+
+    def _record_fulfillment(
+        self,
+        owner_key: str,
+        text: str,
+        commitment_id: int,
+        *,
+        grant: GroupGrant | None,
+        fulfillment_source: Mapping[str, str] | None = None,
+        defer_post_commit: list[Callable[[], None]],
     ) -> Optional[int]:
         from ..governance.source_context import SELF_SUBJECT, self_attribution
 
-        context = self._current_context()
+        scope_binding = self._runtime
         content = f"我已兑现此前答应的事：{text}"
-        if is_group_owner(owner_key):
-            # A group promise's completion belongs to that scene's own events row; it is never
-            # filed as a private "self" event. The row keeps the promise's own owner: an
-            # inherited thread closes the exact promise it filed while its audience was
-            # ``unknown`` and records the completion under that same exact owner, so nothing is
-            # pushed into the shared parent row. A narrow thread's parent promise is not in its
-            # resolution owners and writes nothing here.
-            grant = self._current_group().grant
-            owner = str(owner_key)
-            if grant is None or owner not in grant.resolution_owners:
+        commitment_ref = f"commitment-fulfilled:{int(commitment_id)}"
+        group_commitment = int(commitment_id) if is_group_owner(owner_key) else None
+        if group_commitment is not None:
+            if grant is None or owner_key not in grant.resolution_owners:
                 return None
-            source = dict(grant.source if fulfillment_source is None else fulfillment_source)
-            if fulfillment_source is None:
-                source["ref"] = f"commitment-fulfilled:{int(commitment_id)}"
-            source["commitment_id"] = str(int(commitment_id))
-            involved = (json.dumps([grant.person_key], ensure_ascii=False)
-                        if grant.person_key else "")
-            return self._write_fulfillment(
-                content, context.session_id,
-                importance=0.6, owner_key=owner, source="explicit",
-                source_context=source,
-                experience_subject=SELF_SUBJECT,
-                fact_subject=f"owner:{grant.person_key}" if grant.person_key else "",
-                involved_owner_keys=involved,
-                read_scope=json.dumps({"kind": "group", "owner": owner},
-                                      ensure_ascii=False, sort_keys=True),
-                fulfillment_commitment_id=int(commitment_id),
-                defer_post_commit=defer_post_commit,
+            source = dict(
+                grant.source if fulfillment_source is None else fulfillment_source
             )
-        subject, fact_subject, involved, scope = self_attribution(owner_key)
-        return self._write_fulfillment(
-            content, context.session_id,
-            importance=0.6, owner_key=owner_key, source="explicit",
-            source_context={
+            if fulfillment_source is None:
+                source["ref"] = commitment_ref
+            source["commitment_id"] = str(group_commitment)
+            subject = SELF_SUBJECT
+            person = grant.person_key
+            fact_subject = f"owner:{person}" if person else ""
+            involved = json.dumps([person], ensure_ascii=False) if person else ""
+            scope = json.dumps(
+                {"kind": "group", "owner": owner_key},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        else:
+            subject, fact_subject, involved, scope = self_attribution(owner_key)
+            source = {
                 "kind": "self",
-                "platform": context.platform,
+                "platform": scope_binding.platform,
                 "visibility": "private",
                 "certainty": "observed",
-                "ref": f"commitment-fulfilled:{int(commitment_id)}",
-            },
-            experience_subject=subject, fact_subject=fact_subject,
-            involved_owner_keys=involved, read_scope=scope,
+                "ref": commitment_ref,
+            }
+        return self._runtime.ingest.write_event(
+            content,
+            scope_binding.session_id,
+            importance=0.6,
+            owner_key=owner_key,
+            source="explicit",
+            source_context=source,
+            experience_subject=subject,
+            fact_subject=fact_subject,
+            involved_owner_keys=involved,
+            read_scope=scope,
+            fulfillment_commitment_id=group_commitment,
             defer_post_commit=defer_post_commit,
         )
-
-    def list_commitments(
-        self,
-        owner_key: Optional[str] = None,
-        status: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        """List promises this call may see.
-
-        A group turn is limited to the owners its current grant allows (an explicit owner never
-        widens it); a private entry's SQL never includes a ``group:`` promise at all.
-        """
-        if not self._sqlite.is_open:
-            return []
-        query = "SELECT * FROM commitments WHERE 1=1"
-        params: List[Any] = []
-        group = self._current_group()
-        if group.active:
-            granted = group.grant.read_owners if group.grant is not None else ()
-            keys = [key for key in self._read_owner_keys(owner_key) if key in granted] \
-                if owner_key else list(granted)
-            clause, clause_params = self._commitment_owner_clause(tuple(keys))
-            query += " AND " + clause
-            params.extend(clause_params)
-            owner_key = None
-        else:
-            query += " AND " + exclude_group_rows()
-        if owner_key:
-            # The bound person's older accounts keep their rows; the reader may see them.
-            keys = self._read_owner_keys(owner_key)
-            if len(keys) > 1:
-                query += " AND owner_key IN (%s)" % ",".join("?" for _ in keys)
-                params.extend(keys)
-            else:
-                query += " AND owner_key = ?"
-                params.append(keys[0] if keys else owner_key.strip())
-        if status:
-            query += " AND status = ?"
-            params.append(status.strip())
-        query += " ORDER BY id ASC"
-
-        rows = self._sqlite.fetchall(query, params)
-        return [dict(r) for r in rows]
 
     def resolve_commitment_with_reason(
         self,
         commitment_id: int,
         action: str,
-        evidence: str = "",
-        expected_version: Optional[int] = None,
-        *, fulfillment_source: Mapping[str, str] | None = None,
-    ) -> Tuple[bool, str]:
-        """Resolve a commitment explicitly with CAS, returning ``(resolved, reason)``.
-
-        In a group turn only the owners the live grant derives for resolution may be resolved
-        with CAS (an inherited thread may close the exact promise it wrote while its audience was
-        ``unknown``; a narrow thread never closes the parent's shared promise). A private entry
-        never resolves a group promise.
-        """
+        evidence: str,
+        expected_version: int,
+        *,
+        fulfillment_source: Mapping[str, str],
+    ) -> tuple[bool, str]:
+        """Settle the snapshot of a promise under the current group's resolution grant."""
         if not self._sqlite.is_open or action not in ("fulfilled", "cancelled"):
             return False, "not_resolved"
-        group = self._current_group()
-        if group.active:
-            owners = group.grant.resolution_owners if group.grant is not None else ()
-            owner_clause, owner_params = self._commitment_owner_clause(owners)
-        else:
-            owner_clause, owner_params = exclude_group_rows(), []
-        now_iso = datetime.now().astimezone().isoformat()
-        archive_path = self._commitment_archive_path()
-        with _commitment_archive_lock(archive_path):
-            row = self._sqlite.fetchone(
-                f"SELECT * FROM commitments WHERE id = ? AND {owner_clause}",
-                (commitment_id, *owner_params),
-            )
-            if row is None or row["status"] != "pending":
-                return False, "not_resolved"
-            cur_ver = int(row["version"])
-            if expected_version is not None and cur_ver != expected_version:
-                return False, "not_resolved"
-
-            try:
-                resolved = self._archive_and_resolve(
-                    row, archive_path, action=action, evidence=evidence, now_iso=now_iso,
-                    fulfillment_owner=str(row["owner_key"]) if fulfillment_source is not None else "",
-                    fulfillment_source=fulfillment_source,
-                )
-            except _FulfillmentWriteError as exc:
-                logger.warning("sanae_mem: commitment %d fulfillment event failed (%s)", commitment_id, exc)
-                return False, "event_write_failed"
-            except OSError as exc:
-                logger.error(
-                    "sanae_mem: commitment %d archive failed; kept pending (%s)",
-                    commitment_id, type(exc).__name__)
-                self._write_status(ok=False, stage="archive", error="archive_failed")
-                return False, "archive_failed"
-
-            return resolved, "" if resolved else "not_resolved"
-
-    def resolve_commitment(
-        self,
-        commitment_id: int,
-        action: str,
-        evidence: str = "",
-        expected_version: Optional[int] = None,
-    ) -> bool:
-        """Resolve a commitment explicitly with CAS."""
-        resolved, _ = self.resolve_commitment_with_reason(
+        resolved, reason = self._resolve_pending(
             commitment_id,
             action,
-            evidence=evidence,
-            expected_version=expected_version,
+            evidence,
+            expected_version,
+            now_iso=datetime.now().astimezone().isoformat(),
+            fulfillment_source=fulfillment_source,
         )
-        return resolved
+        if reason == "archive_failed":
+            self._write_status(ok=False, stage="archive", error=reason)
+        return resolved, reason

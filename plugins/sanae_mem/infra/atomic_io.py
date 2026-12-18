@@ -7,7 +7,7 @@ import tempfile
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 
 @contextmanager
@@ -37,39 +37,46 @@ def fsync_directory(path: Path) -> None:
                 os.close(fd)
 
 
+@contextmanager
+def atomic_output(target: Path) -> Iterator[Path]:
+    """Publish the completed file beside its target and persist the directory entry."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}-")
+    temporary = Path(name)
+    try:
+        try:
+            yield temporary
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        for attempt in range(8 if os.name == "nt" else 1):
+            try:
+                os.replace(temporary, target)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+        fsync_directory(target.parent)
+    finally:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     target = path.resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
     try:
         previous = target.stat()
     except FileNotFoundError:
         previous = None
-    fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}-")
-    temporary = Path(name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+    with atomic_output(target) as temporary:
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
-            handle.flush()
             if previous is not None:
                 if os.name == "posix":
                     with suppress(PermissionError):
                         os.fchown(handle.fileno(), previous.st_uid, previous.st_gid)
                 os.chmod(temporary, stat.S_IMODE(previous.st_mode))
-            os.fsync(handle.fileno())
-        if os.name == "nt":
-            for attempt in range(8):
-                try:
-                    os.replace(temporary, target)
-                    break
-                except PermissionError:
-                    if attempt == 7:
-                        raise
-                    time.sleep(0.01 * (attempt + 1))
-        else:
-            os.replace(temporary, target)
-        fsync_directory(target.parent)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def atomic_json_write(path: Path, data: dict) -> None:

@@ -3,82 +3,171 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+import re
 import sqlite3
 import uuid
-
-from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, List, Mapping, Optional, Protocol, TypedDict
-
-from .curve import (
-    CURVE_COUNTED_VIAS, CURVE_MIN_GAP, CURVE_WAKE_VIAS,
-    bounded_half_life, strengthened_half_life, terminal_ttl,
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    TypedDict,
 )
-from .sqlite_facade import SqliteFacade
-from ..infra.source_descriptors import private_peer_route
-from ..infra.event_fields import exclude_group_rows, is_group_owner, parse_source, source_identity
-from ..infra.textutil import _fingerprint, _pack_vector, _tokens
-from ..infra.host_bridge import get_hermes_home
+
+from ..governance.group_scope import GroupAccess, GroupGrant
+from ..infra.atomic_io import _append_fsynced_jsonl
 from ..infra.chat_scope import current_chat_scope, in_public_interaction, is_system_turn
+from ..infra.clock import shanghai_datetime
+from ..infra.event_fields import (
+    exclude_group_rows,
+    is_group_owner,
+    parse_source,
+)
+from ..infra.host_bridge import get_hermes_home
+from ..infra.textutil import (
+    _candidate_text,
+    _embed,
+    _fingerprint,
+    _pack_vector,
+    event_keywords,
+)
+from .database import owner_predicate
+from .event_recall import GIST_FADED_NOTICE as GIST_FADED_NOTICE
+from .event_recall import HISTORICAL_LIMIT_NOTICE as HISTORICAL_LIMIT_NOTICE
+from .event_recall import (
+    SUMMARY_SOURCE_DISTILLED,
+    SUMMARY_SOURCE_GIST_FADED,
+    EventRecall,
+)
+from .event_recall import SUMMARY_SOURCE_HISTORICAL as SUMMARY_SOURCE_HISTORICAL
+from .event_recall import SUMMARY_SOURCE_ORIGINAL as SUMMARY_SOURCE_ORIGINAL
+from .event_recall import gist_provenance as gist_provenance
+from .event_vectors import (
+    EventVectorIndex,
+    VectorCollection,
+)
+from .event_vectors import chroma_backend_errors as chroma_backend_errors
+from .event_vectors import is_chroma_backend_failure as is_chroma_backend_failure
 
-SUMMARY_SOURCE_HISTORICAL = "historical_summary_only"
-SUMMARY_SOURCE_DISTILLED = "distilled"
-SUMMARY_SOURCE_ORIGINAL = "original"
-SUMMARY_SOURCE_GIST_FADED = "gist_faded"
-GIST_FADED_NOTICE = "（大概印象，具体原话记不清了）"
+if TYPE_CHECKING:
+    from ..governance.turn_authority import TurnAuthority
+    from ..runtime.provider import Runtime
 
-_VISIBLE_TTL = """(ttl_expire IS NULL OR julianday(?) < CASE
-    WHEN ttl_expire=curve_ttl THEN MAX(julianday(ttl_expire),
-        julianday(COALESCE(NULLIF(last_active_at,''),NULLIF(updated_at,''),created_at))
-        + half_life_days * log2(MAX(0.15,importance)/0.15))
-    ELSE julianday(ttl_expire) END)"""
+logger = logging.getLogger(__name__)
 
+CURVE_BASE_DAYS = 6.0
+CURVE_GROWTH_EXPONENT = 0.7
+CURVE_TTL_SPAN = 2.0
+CURVE_MIN_GAP = timedelta(hours=12)
+CURVE_COUNTED_VIAS = frozenset({"chat", "explicit_past"})
 
-def gist_provenance(item: dict, bits: list[str], *, compact: bool = False) -> str:
-    if item.get("tier") == "dormant":
-        return "〔" + "，".join(["久远记忆｜被他提醒才想起来的大概印象", *bits]) + "〕"
-    if item.get("summary_source") == SUMMARY_SOURCE_GIST_FADED:
-        separator = "｜" if compact and bits else "，"
-        return "〔我记着的大概印象" + separator + "，".join([*bits, "具体原话记不清了"]) + "〕"
-    return ""
+HALF_LIFE_MIN_DAYS = 9.0
+HALF_LIFE_MAX_LONG_DAYS = 120.0
+HALF_LIFE_MAX_SHORT_DAYS = 60.0
+SHORT_TIERS = frozenset({"short", "pending"})
 
 
-HISTORICAL_LIMIT_NOTICE = "（历史概括，原话未单独留存）"
+def half_life_ceiling(tier: Optional[str]) -> float:
+    """该层级允许的半衰期上界（短期/待定及未设层级均按短期 60，其余长期层为 120）。"""
+    normalized = str(tier or "").strip() or "short"
+    return (
+        HALF_LIFE_MAX_SHORT_DAYS
+        if normalized in SHORT_TIERS
+        else HALF_LIFE_MAX_LONG_DAYS
+    )
+
+
+def bounded_half_life(value: float, tier: Optional[str]) -> float:
+    return max(HALF_LIFE_MIN_DAYS, min(float(value or 0.0), half_life_ceiling(tier)))
+
+
+def initial_half_life(base_days: float, importance: float, affect: int = 0) -> float:
+    """S0 = d_base * (1 + 2.5*importance) * (1 + 0.5*affect_norm)。"""
+    affect_norm = min(1.0, max(0.0, float(affect or 0) / 3.0))
+    value = (
+        float(base_days) * (1.0 + 2.5 * float(importance)) * (1.0 + 0.5 * affect_norm)
+    )
+    return max(1.0, value)
+
+
+def strengthened_half_life(half_life_days: float, recall_count: int) -> float:
+    """从存量 S_{n-1} 推到 S_n = S0 * (1+n)^0.7，不需要另存 S0。"""
+    previous = max(0, int(recall_count or 0))
+    current = float(half_life_days or 0.0)
+    if current <= 0:
+        current = initial_half_life(CURVE_BASE_DAYS, 0.5)
+    base = current / ((1.0 + previous) ** CURVE_GROWTH_EXPONENT)
+    return base * ((1.0 + previous + 1) ** CURVE_GROWTH_EXPONENT)
+
+
+def terminal_ttl(now: datetime, half_life_days: float) -> datetime:
+    return now + timedelta(days=CURVE_TTL_SPAN * max(0.0, float(half_life_days or 0.0)))
+
 
 _PERMANENT_TIERS = ("long", "important", "distilled")
+_CURVE_READ_COLUMNS = "tier, recall_count, half_life_days, last_active_at, updated_at, created_at, ttl_expire"
 
 
-class GroundedOccurrence(TypedDict):
+_CURVE_VIVID_FLOOR = 0.35
+_CURVE_DORMANT_FLOOR = 0.15
+_CURVE_DORMANT_IMPORTANCE = 0.6
+_CURVE_DEFAULT_HALF_LIFE_DAYS = 14.0
+
+
+_ARCHIVE_PROVENANCE = (
+    "source_context",
+    "owner_key",
+    "experience_subject",
+    "fact_subject",
+    "involved_owner_keys",
+    "read_scope",
+    "shared_view",
+)
+_ARCHIVE_COLUMNS = ", ".join(_ARCHIVE_PROVENANCE)
+_OCCURRENCE_ARCHIVE_COLUMNS = (
+    "event_id AS id, raw, observed_at, source_snapshot, source_snapshot_sha256"
+)
+_HAS_GROUNDED_EVIDENCE = "events.id IN (SELECT event_id FROM recognition_evidence)"
+
+
+_DISTILLABLE = """blacklist=0 AND distilled_at IS NULL
+    AND (tier='short' OR (tier IN ('long','important') AND length(raw)>150))
+    AND COALESCE(summary_source,'') NOT IN ('gist_faded', 'distilled')
+    AND expired_at IS NULL AND (ttl_expire IS NULL OR ttl_expire>?)"""
+
+
+class EventDraft(TypedDict):
+    ts: str
     raw: str
-    version: str
+    summary: str
+    summary_source: str
+    keywords: str
+    importance: float
+    confidence: float
+    topic: str
+    ttl_expire: str
+    created_at: str
+    vec: bytes | None
+    session_id: str
+    a_conflict: int
+    affect: int
+    owner_key: str
     source_snapshot: str
     source_snapshot_sha256: str
-    owner_key: str
     source_context: str
-
-
-class EventScope(Protocol):
-    @property
-    def session_id(self) -> str: ...
-    @property
-    def agent_context(self) -> str: ...
-    @property
-    def hermes_home(self) -> str: ...
-    @property
-    def owner_key(self) -> str: ...
-    @property
-    def read_owner_keys(self) -> tuple[str, ...]: ...
-    def private_chat_owner(self) -> str: ...
-    def group_scene_active(self) -> bool: ...
-    def group_read_owners(self) -> list[str]: ...
-    def group_write_owner_key(self) -> str: ...
-    def group_maintenance_owners(self) -> list[str]: ...
-    def group_resolution_owners(self) -> tuple[str, ...]: ...
-
-
-_SHORT_EVENT_IMPORTANCE = 0.5
-_SHORT_EVENT_TTL_DAYS = 14
+    experience_subject: str
+    fact_subject: str
+    involved_owner_keys: str
+    read_scope: str
+    last_active_at: str
+    half_life_days: float
+    curve_ttl: str
+    original_fingerprint: str
 
 
 def insert_event_columns(conn: sqlite3.Connection, values: Mapping[str, Any]) -> int:
@@ -86,15 +175,20 @@ def insert_event_columns(conn: sqlite3.Connection, values: Mapping[str, Any]) ->
     columns = ", ".join(values)
     placeholders = ", ".join("?" for _ in values)
     cursor = conn.execute(
-        f"INSERT INTO events ({columns}) VALUES ({placeholders})", tuple(values.values()),
+        f"INSERT INTO events ({columns}) VALUES ({placeholders})",
+        tuple(values.values()),
     )
     assert cursor.lastrowid is not None
     return int(cursor.lastrowid)
 
 
 def _insert_event_occurrence(
-    conn: sqlite3.Connection, event_id: int, raw: str, observed_at: str,
-    snapshot: str = "", snapshot_sha: str = "",
+    conn: sqlite3.Connection,
+    event_id: int,
+    raw: str,
+    observed_at: str,
+    snapshot: str = "",
+    snapshot_sha: str = "",
 ) -> None:
     conn.execute(
         "INSERT INTO event_occurrences"
@@ -103,986 +197,1288 @@ def _insert_event_occurrence(
     )
 
 
-def _preserve_first_event_occurrence(
-    conn: sqlite3.Connection, event_id: int, previous: sqlite3.Row,
-) -> None:
-    if not conn.execute("SELECT 1 FROM event_occurrences WHERE event_id=? LIMIT 1", (event_id,)).fetchone():
-        _insert_event_occurrence(
-            conn, event_id, previous["raw"], previous["created_at"],
-            previous["source_snapshot"], previous["source_snapshot_sha256"],
-        )
+def latest_event_review(
+    conn: sqlite3.Connection, event_id: int
+) -> Optional[sqlite3.Row]:
+    """Select the true chronologically latest review across mixed ISO timezone offsets."""
+    rows = conn.execute(
+        """SELECT r.rowid, r.*, t.covered_sha256 FROM event_reviews AS r
+           LEFT JOIN recognition_review_targets AS t USING (review_sha256) WHERE r.event_id=?""",
+        (int(event_id),),
+    ).fetchall()
+    if not rows:
+        return None
+
+    def _sort_key(row: sqlite3.Row) -> tuple[float, int]:
+        raw_at = str(row["reviewed_at"] or "").strip()
+        try:
+            ts = shanghai_datetime(datetime.fromisoformat(raw_at)).timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            ts = float("-inf")
+        return (ts, int(row["rowid"]))
+
+    return max(rows, key=_sort_key)
 
 
 class EventStore:
-        """Event rows and occurrences on the shared SQLite facade with per-call authority."""
+    """Event rows and occurrences on the shared SQLite facade with per-call authority."""
 
-        def __init__(self, sqlite: SqliteFacade, *, scope: EventScope) -> None:
-            self._sqlite = sqlite
-            self._scope = scope
+    def __init__(self, runtime: Runtime) -> None:
+        self._runtime = runtime
+        self._sqlite = runtime.sqlite
+        self._vectors = EventVectorIndex(runtime)
+        self._recall = EventRecall(runtime, self._vectors)
 
-        def _cron_maintenance_authorized(self) -> bool:
-            """True only for a trusted local/cron maintenance runtime in its own HOME."""
-            if self._scope.agent_context != "cron":
-                return False
-            if in_public_interaction() or current_chat_scope().visibility != "local":
-                return False
-            configured_home = self._scope.hermes_home
-            if configured_home:
-                try:
-                    if Path(get_hermes_home()).resolve() != Path(configured_home).resolve():
-                        return False
-                except (OSError, ValueError, RuntimeError, TypeError) as exc:
-                    logger.warning("sanae_mem: cron maintenance home check failed (%s)", type(exc).__name__)
+    @staticmethod
+    def backup_paths(data_dir: Path) -> list[str]:
+        return [str(data_dir / name) for name in ("sanae.db", "chroma", "memes")]
+
+    def _cron_maintenance_authorized(self) -> bool:
+        """True only for a trusted local/cron maintenance runtime in its own HOME."""
+        if self._runtime.agent_context != "cron":
+            return False
+        if in_public_interaction() or current_chat_scope().visibility != "local":
+            return False
+        configured_home = self._runtime.home
+        if configured_home:
+            try:
+                if Path(get_hermes_home()).resolve() != Path(configured_home).resolve():
                     return False
-            return True
+            except (OSError, ValueError, RuntimeError, TypeError) as exc:
+                logger.warning(
+                    "sanae_mem: cron maintenance home check failed (%s)",
+                    type(exc).__name__,
+                )
+                return False
+        return True
 
-        def private_owner_write_clause(self) -> Optional[tuple[str, list[str]]]:
-            """Scope private lifecycle updates (asked/reset/promote) to actual private ownership.
+    def private_owner_write_clause(self) -> Optional[tuple[str, list[str]]]:
+        """Scope private lifecycle updates (asked/reset/promote) to actual private ownership.
 
-            Never touches group rows; returns ``None`` when this turn holds no private authority.
-            """
-            if self._scope.group_scene_active() or in_public_interaction():
-                return None
-            agent_context = self._scope.agent_context
-            owner_key = self._scope.owner_key
-            if agent_context == "primary":
-                scope = current_chat_scope()
-                if scope.visibility == "private" and not self._scope.private_chat_owner():
-                    return None
-                owners = [
-                    key for key in self.read_owner_keys_for()
-                    if key and not is_group_owner(key)
-                ]
-                if not owners:
-                    return None
-                if len(owners) == 1:
-                    return (f"owner_key=? AND {exclude_group_rows()}", [owners[0]])
-                marks = ",".join("?" for _ in owners)
-                return (f"owner_key IN ({marks}) AND {exclude_group_rows()}", owners)
-            if agent_context == "cron":
-                if not self._cron_maintenance_authorized():
-                    return None
-                if owner_key:
-                    if is_group_owner(owner_key):
-                        return None
-                    return (f"owner_key=? AND {exclude_group_rows()}", [owner_key])
-                return (exclude_group_rows(), [])
+        Never touches group rows; returns ``None`` when this turn holds no private authority.
+        """
+        if self._runtime.group_scene_active() or in_public_interaction():
             return None
+        agent_context = self._runtime.agent_context
+        owner_key = self._runtime.owner_key
+        if agent_context == "primary":
+            scope = current_chat_scope()
+            if scope.visibility == "private" and not self._runtime.private_chat_owner():
+                return None
+            owners = [
+                key
+                for key in self.read_owner_keys_for()
+                if key and not is_group_owner(key)
+            ]
+            if not owners:
+                return None
+            clause, params = owner_predicate(owners)
+            return f"({clause}) AND {exclude_group_rows()}", params
+        if agent_context == "cron":
+            if not self._cron_maintenance_authorized():
+                return None
+            if owner_key:
+                if is_group_owner(owner_key):
+                    return None
+                return (f"owner_key=? AND {exclude_group_rows()}", [owner_key])
+            return (exclude_group_rows(), [])
+        return None
 
-        def mark_asked(self, ids: List[int], via: str = "", session_id: str = "") -> int:
-            assert self._sqlite.is_open
-            if not ids:
-                return 0
-            scope = self.private_owner_write_clause()
-            if scope is None:
-                return 0
-            scope_clause, scope_params = scope
-            now = datetime.now().astimezone().isoformat()
-            session_digest = (
-                hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()[:16] if session_id else ""
+    def mark_asked(self, ids: List[int], via: str = "", session_id: str = "") -> int:
+        if not ids:
+            return 0
+        scope = self.private_owner_write_clause()
+        if scope is None:
+            return 0
+        scope_clause, scope_params = scope
+        now = datetime.now().astimezone().isoformat()
+        session_digest = (
+            hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()[:16]
+            if session_id
+            else ""
+        )
+        placeholders = ",".join("?" for _ in ids)
+        with self._sqlite.transaction() as conn:
+            cursor = conn.execute(
+                f"UPDATE events SET asked=1, asked_at=?, asked_via=?, asked_session=? "
+                f"WHERE id IN ({placeholders}) AND {scope_clause}",
+                [now, str(via or ""), session_digest, *ids, *scope_params],
             )
-            placeholders = ",".join("?" for _ in ids)
-            with self._sqlite.transaction() as conn:
+        return max(0, int(cursor.rowcount))
+
+    @staticmethod
+    def _asked_at_before_date(value: Any, before_date: str, local_tz: Any) -> bool:
+        raw = str(value or "").strip()
+        if not raw:
+            return True
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError:
+            return True
+        if parsed.tzinfo is not None and local_tz is not None:
+            parsed = parsed.astimezone(local_tz)
+        return parsed.date().isoformat() < before_date
+
+    def reset_asked_all(self, *, before_date: Optional[str] = None) -> int | None:
+        scope = self.private_owner_write_clause()
+        if scope is None:
+            return None
+        scope_clause, scope_params = scope
+        with self._sqlite.transaction() as conn:
+            if before_date is None:
                 cursor = conn.execute(
-                    f"UPDATE events SET asked=1, asked_at=?, asked_via=?, asked_session=? "
-                    f"WHERE id IN ({placeholders}) AND {scope_clause}",
-                    [now, str(via or ""), session_digest, *ids, *scope_params],
-                )
-            return max(0, int(cursor.rowcount))
-
-        @staticmethod
-        def _asked_at_before_date(value: Any, before_date: str, local_tz: Any) -> bool:
-            raw = str(value or "").strip()
-            if not raw:
-                return True
-            try:
-                parsed = datetime.fromisoformat(raw)
-            except ValueError:
-                return True
-            if parsed.tzinfo is not None and local_tz is not None:
-                parsed = parsed.astimezone(local_tz)
-            return parsed.date().isoformat() < before_date
-
-        def reset_asked_all(self, *, before_date: Optional[str] = None) -> int:
-            assert self._sqlite.is_open
-            scope = self.private_owner_write_clause()
-            if scope is None:
-                return 0
-            scope_clause, scope_params = scope
-            with self._sqlite.transaction() as conn:
-                if before_date is None:
-                    cursor = conn.execute(
-                        f"UPDATE events SET asked=0, asked_via='', asked_session='' WHERE {scope_clause}",
-                        scope_params,
-                    )
-                    return max(0, int(cursor.rowcount))
-                rows = conn.execute(
-                    f"SELECT id, asked_at FROM events WHERE asked=1 AND {scope_clause}",
+                    f"UPDATE events SET asked=0, asked_via='', asked_session='' WHERE {scope_clause}",
                     scope_params,
-                ).fetchall()
-                local_tz = datetime.now().astimezone().tzinfo
-                stale_ids = [
-                    int(row["id"]) for row in rows
-                    if self._asked_at_before_date(row["asked_at"], before_date, local_tz)
-                ]
-                if not stale_ids:
-                    return 0
-                updated = 0
-                for start in range(0, len(stale_ids), 500):
-                    batch = stale_ids[start:start + 500]
-                    marks = ",".join("?" for _ in batch)
-                    cursor = conn.execute(
-                        f"UPDATE events SET asked=0, asked_via='', asked_session='' "
-                        f"WHERE id IN ({marks}) AND {scope_clause}",
-                        [*batch, *scope_params],
-                    )
-                    updated += max(0, int(cursor.rowcount))
-                return updated
-
-        def reinforce_on_recall(self, ids: List[int], via: str = "",
-                               now: Optional[datetime] = None, session_id: str = "") -> int:
-            """跨日有效提取强化（间隔效应）：被真正聊起一次，就把这条记忆拉长一点。
-
-            只有 `curve.CURVE_COUNTED_VIAS`（私聊联想 chat／明确追问 explicit_past）且距上次
-            活跃满 12 小时才累加一次 `recall_count`：同一晚反复追问不算间隔重提，隔夜自动塞入的
-            `gap`／`scheduled` 线索也不算用户主动想起。`tool_search` 同样不刷分。
-
-            职责边界：
-            **绝不改 `tier` 或 `promoted_*`**：长期晋升只走记忆主轴的三条真实通道
-            （完整送达后的跨睡眠日再提及、inner_state 实际 CAS 后的强震动、她亲手珍藏），
-            检索次数本身不再是一条晋升通道。`dormant` 行只读，不在这里被唤醒。公开回合、
-            非 primary 上下文，以及不属于当前 owner 的行一律不写。
-            """
-            assert self._sqlite.is_open
-            if not ids or str(via or "") not in CURVE_WAKE_VIAS:
-                return 0
-            if (self._scope.agent_context != "primary" or is_system_turn(session_id)
-                    or is_system_turn(self._scope.session_id)):
-                return 0
-            if in_public_interaction():
-                return 0
-            current = self._as_local_time(now)
-            unique = sorted({int(item) for item in ids
-                             if isinstance(item, int) and not isinstance(item, bool)})
-            if not unique:
-                return 0
-            placeholders = ",".join("?" for _ in unique)
-            reinforced = 0
-            with self._sqlite.transaction() as conn:
-                scope_clause, scope_params = self.read_scope_clause(self._scope.owner_key)
-                rows = conn.execute(
-                    f"SELECT id,tier,recall_count,half_life_days,last_active_at,updated_at,created_at,ttl_expire "
-                    f"FROM events WHERE id IN ({placeholders}) AND blacklist=0 AND {scope_clause}",
-                    [*unique, *scope_params],
-                ).fetchall()
-                for row in rows:
-                    tier = str(row["tier"] or "")
-                    if tier == "dormant" or via not in CURVE_COUNTED_VIAS:
-                        continue
-                    if tier in ("short", "pending") and row["ttl_expire"] is None:
-                        continue
-                    if current - self._row_last_active(row) < CURVE_MIN_GAP:
-                        continue
-                    count = int(row["recall_count"] or 0) + 1
-                    half_life = bounded_half_life(
-                        strengthened_half_life(row["half_life_days"], row["recall_count"]),
-                        tier,
-                    )
-                    expire = (None if tier in _PERMANENT_TIERS
-                              else terminal_ttl(current, half_life).isoformat())
-                    conn.execute(
-                        "UPDATE events SET recall_count=?, half_life_days=?, last_active_at=?, "
-                        "ttl_expire=?, curve_ttl=?, expired_at=NULL WHERE id=?",
-                        (count, half_life, current.isoformat(), expire, expire or "",
-                         int(row["id"])),
-                    )
-                    reinforced += 1
-            return reinforced
-
-        @staticmethod
-        def _as_local_time(value: Any) -> datetime:
-            current = value
-            if isinstance(value, str) and value:
-                try:
-                    current = datetime.fromisoformat(value)
-                except ValueError:
-                    current = None
-            if not isinstance(current, datetime):
-                current = datetime.now().astimezone()
-            return current if current.tzinfo else current.replace(
-                tzinfo=datetime.now().astimezone().tzinfo)
-
-        @classmethod
-        def _row_last_active(cls, row: sqlite3.Row) -> datetime:
-            anchor = str(row["last_active_at"] or "") or str(row["updated_at"] or row["created_at"] or "")
-            return cls._as_local_time(anchor)
-
-        def _group_scope_clause(self, column: str = "owner_key") -> tuple[str, list[str]]:
-            """Owner-less reads: only the group owners this scene was granted, nothing wider.
-
-            A private/public reader names no ``group:`` owner and gets ``[]`` here, so it can
-            neither read a group row nor have a group row read on its behalf. A managed group turn
-            without a grant (switched off, unknown domain) reads no row at all — not the private
-            rows it could otherwise reach by an empty owner.
-            """
-            granted = self._scope.group_read_owners()
-            owners = [str(owner) for owner in (granted or ()) if owner]
-            if not owners:
-                return ("0", []) if self._scope.group_scene_active() else (exclude_group_rows(column), [])
-            placeholders = ",".join("?" for _ in owners)
-            return (f"{column} IN ({placeholders})", owners)
-
-        def group_write_clause(self, column: str = "owner_key") -> tuple[str, list[str]]:
-            """Rows this context may change the body of: the one write owner, never the read set.
-
-            A thread that may *read* its parent group must not push its own raw text into the
-            shared parent row, so this clause names ``_group_write_owner_key()`` only. A group
-            turn with no grant writes nothing; a background maintenance pass may write only the
-            groups the current config still enables.
-            """
-            owner = self._scope.group_write_owner_key()
-            if owner:
-                return (f"{column}=?", [str(owner)])
-            if self._scope.group_scene_active():
-                return ("0", [])
-            return self.group_maintenance_clause(column)
-
-        def group_maintenance_clause(self, column: str = "owner_key") -> tuple[str, list[str]]:
-            """Background rows: a disabled group is neither updated nor deleted."""
-            owners = [str(owner) for owner in (self._scope.group_maintenance_owners() or ()) if owner]
-            if not owners:
-                return (exclude_group_rows(column), [])
-            placeholders = ",".join("?" for _ in owners)
-            return (f"({exclude_group_rows(column)} OR {column} IN ({placeholders}))", owners)
-
-        def read_owner_keys_for(self, owner_key: Optional[str] = None) -> list[str]:
-            """Readable owners for this query: the bound private owner plus its legacy accounts.
-
-            The union only widens the *reader*: every row keeps its own owner and source facts.
-            """
-            owner = str(self._scope.owner_key if owner_key is None else owner_key or "")
-            if not owner:
-                return []
-            if owner != str(self._scope.owner_key or ""):
-                return [owner]
-            history = (str(key) for key in self._scope.read_owner_keys)
-            return sorted({owner, *(key for key in history if key)})
-
-        def read_scope_clause(self, owner_key: Optional[str] = None) -> tuple[str, list[str]]:
-            keys = self.read_owner_keys_for(owner_key)
-            allowed_group = [str(owner) for owner in (self._scope.group_read_owners() or ()) if owner]
-            if self._scope.group_scene_active():
-                # This turn is a managed group scene. Only this group's granted owners are
-                # readable: no explicit private owner, group owner or sibling widening applies.
-                if owner_key is None or not str(owner_key):
-                    keys = sorted(allowed_group)
-                else:
-                    keys = sorted(key for key in keys if key in allowed_group)
-                if not keys:
-                    return ("0", [])
-                if len(keys) == 1:
-                    return ("owner_key=?", [keys[0]])
-                return ("owner_key IN (%s)" % ",".join("?" for _ in keys), keys)
-            if owner_key is None:
-                # The current scene: the private owner batch plus this scene's group owners.
-                keys = sorted({*keys, *allowed_group})
-            elif any(is_group_owner(key) for key in keys):
-                # A caller-supplied owner/id never widens the group grant of this turn.
-                keys = sorted(key for key in keys if key in allowed_group)
-                if not keys:
-                    return ("0", [])
-            if len(keys) <= 1:
-                return ("owner_key=?", [keys[0] if keys else ""])
-            return ("owner_key IN (%s)" % ",".join("?" for _ in keys), keys)
-
-        def query_shared_views(
-            self, now: str, owner_key: Optional[str] = None, *,
-            window_start: Optional[str] = None,
-            created_after: Optional[str] = None,
-            topic: str = "",
-            asked_before: Optional[str] = None,
-        ) -> List[sqlite3.Row]:
-            """Cross-owner rows, projected columns only.
-
-            This is the only query allowed to read another owner's row. It never
-            selects ``raw``/``summary``/``vec``/``keywords``/``source_context`` and
-            never joins ``event_occurrences``; callers can only render the neutral
-            view the host wrote after semantic projection.
-            """
-            assert self._sqlite.is_open
-            if self._scope.group_scene_active():
-                return []
-            owner = str(self._scope.owner_key if owner_key is None else owner_key)
-            own_keys = self.read_owner_keys_for(owner) if owner else [owner]
-            if not own_keys:
-                own_keys = [""]
-            own_placeholders = ",".join("?" for _ in own_keys)
-            clauses = [
-                "blacklist=0", "tier<>'dormant'", "expired_at IS NULL",
-                "shared_view<>''", f"owner_key NOT IN ({own_placeholders})", _VISIBLE_TTL, exclude_group_rows(),
-            ]
-            params: List[Any] = [*own_keys, now]
-            if asked_before is not None:
-                clauses.append("(asked=0 OR asked_at='' OR asked_at<?)")
-                params.append(asked_before)
-            if window_start is not None:
-                clauses.append(
-                    "(tier IN ('important', 'long', 'distilled') OR "
-                    "CASE WHEN recall_count>0 THEN COALESCE(NULLIF(last_active_at,''),"
-                    "NULLIF(updated_at,''),created_at) ELSE created_at END>=?)")
-                params.append(window_start)
-            if created_after is not None:
-                clauses.append("created_at>=?")
-                params.append(created_after)
-            if topic:
-                clauses.append("topic=?")
-                params.append(topic)
-            return self._sqlite.fetchall(
-                "SELECT id, shared_view, created_at FROM events WHERE "
-                + " AND ".join(clauses) + " ORDER BY id DESC", params
-            )
-
-        def find_duplicate_candidates(
-            self, session_id: str, cutoff: str, unscoped: bool = False,
-            owner_key: Optional[str] = None,
-            experience_subject: Optional[str] = None,
-            fact_subject: Optional[str] = None,
-            involved_owner_keys: Optional[str] = None,
-            read_scope: Optional[str] = None, fingerprint: str = '', body: str = '',
-        ) -> List[sqlite3.Row]:
-            assert self._sqlite.is_open
-            clauses = [
-                "blacklist=0", "tier<>'dormant'",
-                "((session_id=? AND created_at>=?) OR (tier='short' AND expired_at IS NOT NULL)"
-                " OR (?>'' AND (original_fingerprint=? OR (original_fingerprint='' "
-                "AND substr(raw,instr(raw,'] ')+2)=?))))",
-            ]
-            params: List[Any] = [session_id, cutoff, fingerprint, fingerprint, body]
-            if not unscoped:
-                clauses.append("owner_key=?")
-                params.append(self._scope.owner_key if owner_key is None else owner_key)
-            # Duplicate detection reads only owners this turn was granted; a group row of another
-            # group is never a merge candidate here.
-            duplicate_group_clause, duplicate_group_params = self._group_scope_clause()
-            clauses.append(duplicate_group_clause)
-            params.extend(duplicate_group_params)
-            for column, value in (
-                    ("experience_subject", experience_subject),
-                    ("fact_subject", fact_subject),
-                    ("involved_owner_keys", involved_owner_keys),
-                    ("read_scope", read_scope)):
-                if value is not None:
-                    clauses.append(f"{column}=?")
-                    params.append(value)
-            return self._sqlite.fetchall(
-                "SELECT id, keywords, importance, expired_at, source_context FROM events WHERE "
-                + " AND ".join(clauses)
-                + " ORDER BY (original_fingerprint=? AND original_fingerprint<>'') DESC, "
-                "(expired_at IS NOT NULL) DESC, id DESC",
-                [*params, fingerprint],
-            )
-
-        def query_public_projections(self, now: str, unscoped: bool = False,
-                                     owner_key: Optional[str] = None,
-                                     cross_owner_self: bool = False
-                                     ) -> List[sqlite3.Row]:
-            """公开面唯一可读的行：**只有**已被可信层审阅出公开投影的事件。
-
-            ``public_excerpt`` 为空（含全部旧行）⇒ 公开检索看不见这一行。查询**只**取投影与
-            出处元数据，不取 ``raw``／``summary``／``vec`` —— 公开结果不得从私人原文衍生。
-            """
-            assert self._sqlite.is_open
-            clauses = [
-                "blacklist=0", "tier<>'dormant'", "public_excerpt<>''", "expired_at IS NULL",
-                _VISIBLE_TTL, exclude_group_rows(),
-            ]
-            params: List[Any] = [now]
-            if not unscoped:
-                owner = self._scope.owner_key if owner_key is None else owner_key
-                if cross_owner_self:
-                    clauses.append(
-                        "(owner_key=? OR (json_valid(source_context) "
-                        "AND json_extract(source_context,'$.kind')='self'))")
-                else:
-                    clauses.append("owner_key=?")
-                params.append(owner)
-            return self._sqlite.fetchall(
-                "SELECT id, public_excerpt, source_context, created_at FROM events WHERE "
-                + " AND ".join(clauses)
-                + " ORDER BY id DESC",
-                params,
-            )
-
-        def query_private_peer_events(self, now: str, peer: str,
-                                      owner_key: Optional[str] = None, *,
-                                      platform: Optional[str] = None) -> List[sqlite3.Row]:
-            """Read the owner's private inbox for a peer on a supported source route."""
-            assert self._sqlite.is_open
-            route = private_peer_route(platform)
-            owner = self._scope.owner_key if owner_key is None else owner_key
-            if route is None or not owner or not peer:
-                return []
-
-            def _query(conn: sqlite3.Connection) -> List[sqlite3.Row]:
-                result: list[sqlite3.Row] = []
-                with closing(conn.execute(
-                    "SELECT id, raw AS public_excerpt, source_context, created_at FROM events"
-                    " WHERE owner_key=? AND blacklist=0 AND expired_at IS NULL"
-                    f" AND tier<>'dormant' AND {_VISIBLE_TTL}"
-                    " AND json_valid(source_context)"
-                    " AND json_extract(source_context,'$.visibility')='private'"
-                    " AND json_extract(source_context,'$.platform')=?"
-                    " AND json_extract(source_context,'$.kind')='external_user'"
-                    " AND json_extract(source_context,'$.author_id')=?"
-                    " ORDER BY id DESC",
-                    (owner, now, route.platform, peer),
-                )) as rows:
-                    for row in rows:
-                        source = parse_source(row["source_context"])
-                        if source is not None and route.matches_ref(source["ref"], owner_key=owner, peer=peer):
-                            result.append(row)
-                return result
-
-            return self._sqlite.read(_query)
-
-        def set_public_excerpt(self, event_id: int, excerpt: str) -> bool:
-            """**host-only**：给某条事件设置／清空公开投影（`excerpt` 空串＝撤销公开视图）。
-
-            模型面到不了这里：它既不在 `get_tool_schemas()` 里，也不在 `handle_tool_call()` 的
-            分派表里。设置本身＝可信层显式审阅这一事实，不是模型自标 ``public=true``；写入只动
-            ``public_excerpt`` 一列，原文、摘要与出处一字不改。返回是否命中一行。
-            """
-            assert self._sqlite.is_open
-            with self._sqlite.transaction() as conn:
-                row = conn.execute(
-                    f"SELECT 1 FROM events WHERE id=? AND blacklist=0 AND {exclude_group_rows()}",
-                    (int(event_id),)).fetchone()
-                if row is None:
-                    return False
-                conn.execute(
-                    "UPDATE events SET public_excerpt=?, updated_at=? WHERE id=? AND blacklist=0",
-                    (str(excerpt or ""), datetime.now().astimezone().isoformat(), int(event_id)),
                 )
-            return True
-
-        def set_shared_view(self, event_id: int, text: str, *, touch: bool = True) -> bool:
-            """Host-only neutral view for another user's shared experience.
-
-            It updates only ``shared_view``; raw/summary/source/vector stay untouched.
-            The caller is the trusted host, never a model tool; the text must be
-            neutral and must not be derived from the other user's private content.
-            ``touch=False`` keeps an internal projection from changing recency.
-            """
-            assert self._sqlite.is_open
-            with self._sqlite.transaction() as conn:
-                row = conn.execute(
-                    f"SELECT 1 FROM events WHERE id=? AND blacklist=0 AND {exclude_group_rows()}",
-                    (int(event_id),)).fetchone()
-                if row is None:
-                    return False
-                if touch:
-                    conn.execute(
-                        "UPDATE events SET shared_view=?, updated_at=? WHERE id=? AND blacklist=0",
-                        (str(text or ""), datetime.now().astimezone().isoformat(), int(event_id)),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE events SET shared_view=? WHERE id=? AND blacklist=0",
-                        (str(text or ""), int(event_id)),
-                    )
-            return True
-
-        def event_source_context(self, event_id: int) -> Optional[dict]:
-            visible, visible_params = self._group_scope_clause()
-            row = self._sqlite.fetchone(
-                f"SELECT source_context FROM events WHERE id=? AND {visible}",
-                (int(event_id), *visible_params))
-            return parse_source(row["source_context"]) if row else None
-
-        def query_tier_window(
-            self, now: str, window_start: str, topic: str = "", created_after: Optional[str] = None,
-            unscoped: bool = False, owner_key: Optional[str] = None,
-            experience_subject: Optional[str] = None,
-            fact_subject: Optional[str] = None, read_context: bool = False,
-            writable: bool = False,
-        ) -> List[sqlite3.Row]:
-            assert self._sqlite.is_open
-            asked_before = (datetime.fromisoformat(now) - timedelta(hours=24)).isoformat()
-            clauses = [
-                "blacklist=0", "expired_at IS NULL", _VISIBLE_TTL,
-                "(asked=0 OR asked_at='' OR asked_at<?)",
-                "tier<>'dormant'",
-                "(tier IN ('important', 'long', 'distilled') OR "
-                "CASE WHEN recall_count>0 THEN COALESCE(NULLIF(last_active_at,''),NULLIF(updated_at,''),created_at) "
-                "ELSE created_at END>=?)",
+                return max(0, int(cursor.rowcount))
+            rows = conn.execute(
+                f"SELECT id, asked_at FROM events WHERE asked=1 AND {scope_clause}",
+                scope_params,
+            ).fetchall()
+            local_tz = datetime.now().astimezone().tzinfo
+            stale = [
+                row["id"]
+                for row in rows
+                if self._asked_at_before_date(row["asked_at"], before_date, local_tz)
             ]
-            params: List[Any] = [now, asked_before, window_start]
-            if read_context or writable:
-                scope_clause, scope_params = self.read_scope_clause(owner_key)
-                clauses.append(scope_clause)
-                params.extend(scope_params)
-            elif not unscoped:
-                clauses.append("owner_key=?")
-                params.append(self._scope.owner_key if owner_key is None else owner_key)
-            else:
-                # A whole-table window still only reaches groups the config still enables.
-                group_clause, group_params = self.group_maintenance_clause()
-                clauses.append(group_clause)
-                params.extend(group_params)
-            if experience_subject is not None:
-                clauses.append("experience_subject=?")
-                params.append(experience_subject)
-            if fact_subject is not None:
-                clauses.append("fact_subject=?")
-                params.append(fact_subject)
-            if topic:
-                clauses.append("topic=?")
-                params.append(topic)
-            if created_after is not None:
-                clauses.append("created_at>=?")
-                params.append(created_after)
-            return self._sqlite.fetchall(
-                "SELECT * FROM events WHERE " + " AND ".join(clauses) + " ORDER BY id DESC", params
+            return conn.execute(
+                f"""UPDATE events SET asked=0,asked_via='',asked_session=''
+                    WHERE id IN (SELECT value FROM json_each(?)) AND {scope_clause}""",
+                (json.dumps(stale), *scope_params),
+            ).rowcount
+
+    def _may_count_recall(self, via: str, session_id: str) -> bool:
+        return (
+            via in CURVE_COUNTED_VIAS
+            and self._runtime.agent_context == "primary"
+            and not is_system_turn(session_id)
+            and not is_system_turn(self._runtime.session_id)
+            and not in_public_interaction()
+        )
+
+    @classmethod
+    def _recall_changes(
+        cls, row: sqlite3.Row | Mapping[str, Any], now: datetime
+    ) -> dict[str, float | str | None]:
+        tier = str(row["tier"] or "")
+        if (
+            tier == "dormant"
+            or (tier in SHORT_TIERS and row["ttl_expire"] is None)
+            or now - cls._row_last_active(row) < CURVE_MIN_GAP
+        ):
+            return {}
+        half_life = bounded_half_life(
+            strengthened_half_life(row["half_life_days"], row["recall_count"]),
+            tier,
+        )
+        expire = (
+            None
+            if tier in _PERMANENT_TIERS
+            else terminal_ttl(now, half_life).isoformat()
+        )
+        return {
+            "recall_count": int(row["recall_count"] or 0) + 1,
+            "half_life_days": half_life,
+            "last_active_at": now.isoformat(),
+            "ttl_expire": expire,
+            "curve_ttl": expire or "",
+            "expired_at": None,
+        }
+
+    def reinforce_on_recall(
+        self,
+        ids: List[int],
+        via: str = "",
+        now: Optional[datetime] = None,
+        session_id: str = "",
+    ) -> int:
+        """Count distinct private recalls with a twelve-hour gap, leaving promotion to the memory axis."""
+        unique = sorted({item for item in ids if type(item) is int})
+        if not unique or not self._may_count_recall(via, session_id):
+            return 0
+        current = self._as_local_time(now)
+        marks = ",".join("?" for _ in unique)
+        with self._sqlite.transaction() as conn:
+            scope, params = self.read_scope_clause(self._runtime.owner_key)
+            rows = conn.execute(
+                f"""SELECT id,{_CURVE_READ_COLUMNS} FROM events
+                    WHERE id IN ({marks}) AND blacklist=0 AND {scope}""",
+                (*unique, *params),
             )
-
-        def query_events(
-            self, now: str, topic: str = "", created_after: Optional[str] = None,
-            include_expiring: bool = False, unscoped: bool = False,
-            owner_key: Optional[str] = None,
-            experience_subject: Optional[str] = None,
-            fact_subject: Optional[str] = None, read_context: bool = False,
-            writable: bool = False, dormant_owner: Optional[str] = None,
-        ) -> List[sqlite3.Row]:
-            assert self._sqlite.is_open
-            clauses = ["blacklist=0", _VISIBLE_TTL]
-            params: List[Any] = [now]
-            if dormant_owner is None:
-                clauses.append("tier<>'dormant'")
-            else:
-                dormant_keys = self.read_owner_keys_for(dormant_owner)
-                if dormant_keys:
-                    d_placeholders = ",".join("?" for _ in dormant_keys)
-                    clauses.append(f"(tier<>'dormant' OR owner_key IN ({d_placeholders}))")
-                    params.extend(dormant_keys)
-                else:
-                    clauses.append("tier<>'dormant'")
-            if not include_expiring:
-                clauses.append("expired_at IS NULL")
-            if read_context or writable:
-                scope_clause, scope_params = self.read_scope_clause(owner_key)
-                clauses.append(scope_clause)
-                params.extend(scope_params)
-            elif not unscoped:
-                clauses.append("owner_key=?")
-                params.append(self._scope.owner_key if owner_key is None else owner_key)
-            else:
-                # A whole-table window still only reaches groups the config still enables.
-                group_clause, group_params = self.group_maintenance_clause()
-                clauses.append(group_clause)
-                params.extend(group_params)
-            if experience_subject is not None:
-                clauses.append("experience_subject=?")
-                params.append(experience_subject)
-            if fact_subject is not None:
-                clauses.append("fact_subject=?")
-                params.append(fact_subject)
-            if topic:
-                clauses.append("topic=?")
-                params.append(topic)
-            if created_after is not None:
-                clauses.append("created_at>=?")
-                params.append(created_after)
-            return self._sqlite.fetchall(
-                "SELECT * FROM events WHERE " + " AND ".join(clauses) + " ORDER BY id DESC", params
+            changes = [
+                {**renewed, "id": row["id"]}
+                for row in rows
+                if (renewed := self._recall_changes(row, current))
+            ]
+            conn.executemany(
+                """UPDATE events SET recall_count=:recall_count, half_life_days=:half_life_days,
+                   last_active_at=:last_active_at, ttl_expire=:ttl_expire, curve_ttl=:curve_ttl,
+                   expired_at=:expired_at WHERE id=:id""",
+                changes,
             )
+        return len(changes)
 
-        def _commitment_continuation_owner(
-            self, owner: str, commitment_id: Optional[int], values: tuple, *,
-            source_context: str, read_scope: str,
-        ) -> bool:
-            """True only for the completion record of a promise this scene may still continue.
-
-            An ``inherited`` thread keeps the exact owner it wrote under while its audience was
-            ``unknown``, so that promise's completion event stays there instead of moving to the
-            shared owner. Every condition is read from the stored row and this call's own
-            material: the row must be that very promise, already fulfilled, under the requested
-            owner, the current grant must still derive that owner for resolution, the event must
-            be its completion wording, and its link and scope must name the same promise and
-            owner. A plain new event names no commitment and never passes; nothing here widens a
-            write to another owner, another scene or the shared scope.
-            """
-            if isinstance(commitment_id, bool) or not isinstance(commitment_id, int):
-                return False
-            if not owner or owner not in self._scope.group_resolution_owners():
-                return False
-            row = self._sqlite.fetchone(
-                "SELECT owner_key, text, status FROM commitments WHERE id=?",
-                (int(commitment_id),))
-            if row is None:
-                return False
-            if str(row["owner_key"] or "") != owner or str(row["status"] or "") != "fulfilled":
-                return False
-            promised = str(row["text"] or "").strip()
-            raw = str(values[1] or "") if isinstance(values, tuple) and len(values) > 1 else ""
-            if not promised or promised not in raw:
-                return False
-            origin = parse_source(source_context) or {}
-            if str(origin.get("commitment_id") or "") != str(int(commitment_id)):
-                return False
+    @staticmethod
+    def _as_local_time(value: Any) -> datetime:
+        current = value
+        if isinstance(value, str) and value:
             try:
-                scope = json.loads(read_scope) if read_scope else None
-            except (TypeError, ValueError):
-                scope = None
-            return isinstance(scope, dict) and str(scope.get("owner") or "") == owner
+                current = datetime.fromisoformat(value)
+            except ValueError:
+                current = None
+        if not isinstance(current, datetime):
+            current = datetime.now().astimezone()
+        return (
+            current
+            if current.tzinfo
+            else current.replace(tzinfo=datetime.now().astimezone().tzinfo)
+        )
 
-        def insert_event_row(
-            self, fingerprint: str, values: tuple, appraisal: Optional[dict] = None, owner_key: str = "",
-            summary: str = "", summary_source: str = SUMMARY_SOURCE_ORIGINAL,
-            source_snapshot: str = "", source_snapshot_sha256: str = "",
-            source_context: str = "", experience_subject: str = "",
-            fact_subject: str = "", involved_owner_keys: str = "", read_scope: str = "",
-            half_life_days: float = 14.0, last_active_at: str = "", curve_ttl: str = "",
-            fulfillment_commitment_id: Optional[int] = None,
-        ) -> Optional[int]:
-            """插入一行事件。
+    @classmethod
+    def _row_last_active(cls, row: sqlite3.Row | Mapping[str, Any]) -> datetime:
+        anchor = str(row["last_active_at"] or "") or str(
+            row["updated_at"] or row["created_at"] or ""
+        )
+        return cls._as_local_time(anchor)
 
-            `values` 是 `(ts, raw, keywords, importance, confidence, topic, ttl_expire,
-            created_at, vec, session_id)`；`summary` 只落展示／检索摘要列，raw 保持原文全文。
-            缺省空串 ⇒ 读面回退 raw，旧调用方行为不变。
-            `summary_source` 标注摘要来源（新写默认 original）。
-            `source_snapshot`／`source_snapshot_sha256` 只在内部 grounded 事实写入口绑定；
-            公开 sanae_mem_add 不传 ⇒ 留空＝unknown、永不补资格。
-            `source_context` 是这条事件当时的可信出处（由入库入口从 ContextVar 取，
-            不采信调用参数／模型参数）；空串＝旧行 unknown。
-            `half_life_days` 是初始半衰期 S0；`curve_ttl` 只在自然写入时镜像 `ttl_expire`，
-            显式改期传空串（见 curve.py）。`last_active_at` 缺省＝插入时刻。
-            `fulfillment_commitment_id` 只由内部兑现入口传：一条已履行约定的完成记录可以留在
-            该约定原来的 exact owner 上（见 `_commitment_continuation_owner`），普通新材料不传
-            ⇒ 仍只许本场景的 `write_owner`。
-            """
-            assert self._sqlite.is_open
-            owner = str(owner_key or "")
-            allowed_write = self._scope.group_write_owner_key()
-            continuation = False
-            if self._scope.group_scene_active():
-                # This turn *is* a managed group scene: only its one write owner may take a row.
-                # A switched-off group writes nothing, and an explicit private or other-group
-                # owner is not an authorization this turn ever gains. The one exception is the
-                # completion record of a promise this scene may still continue.
-                if not allowed_write:
-                    return None
-                if owner != str(allowed_write):
-                    if not self._commitment_continuation_owner(
-                            owner, fulfillment_commitment_id, values,
-                            source_context=source_context, read_scope=read_scope):
-                        return None
-                    continuation = True
-            elif is_group_owner(owner) and owner != str(allowed_write):
-                # Only this turn's own group may take a new row; a caller-supplied owner cannot.
+    def group_maintenance_clause(self) -> tuple[str, list[str]]:
+        """Background rows: a disabled group is neither updated nor deleted."""
+        owners = self._runtime.group_maintenance_owners()
+        clause, params = owner_predicate(owners)
+        return f"({exclude_group_rows()} OR {clause})", params
+
+    def read_owner_keys_for(self, owner_key: Optional[str] = None) -> list[str]:
+        """Readable owners for this query: the bound private owner plus its legacy accounts.
+
+        The union only widens the *reader*: every row keeps its own owner and source facts.
+        """
+        owner = str(self._runtime.owner_key if owner_key is None else owner_key or "")
+        if not owner:
+            return []
+        if owner != str(self._runtime.owner_key or ""):
+            return [owner]
+        history = (str(key) for key in self._runtime.read_owner_keys)
+        return sorted({owner, *(key for key in history if key)})
+
+    def read_scope_clause(
+        self, owner_key: Optional[str] = None, *, group: GroupAccess | None = None
+    ) -> tuple[str, list[str]]:
+        group = self._runtime.group_access() if group is None else group
+        if group.active:
+            allowed = group.grant.read_owners if group.grant else ()
+            return owner_predicate(
+                [key for key in self.read_owner_keys_for(owner_key) if key in allowed]
+                if owner_key is not None and str(owner_key)
+                else sorted(allowed)
+            )
+        keys = self.read_owner_keys_for(owner_key)
+        if owner_key is not None and any(is_group_owner(key) for key in keys):
+            return "0", []
+        return owner_predicate(keys or [""])
+
+    def find_duplicate_candidates(
+        self,
+        conn: sqlite3.Connection,
+        session_id: str,
+        cutoff: str,
+        *,
+        group: GroupAccess,
+        owner_key: str,
+        experience_subject: str,
+        fact_subject: str,
+        involved_owner_keys: str,
+        read_scope: str,
+        fingerprint: str,
+        body: str,
+    ) -> List[sqlite3.Row]:
+        grant = group.grant
+        if group.active or grant is not None:
+            if grant is None or owner_key not in grant.read_owners:
+                return []
+            writable = owner_key == grant.write_owner
+        else:
+            writable = True
+        clauses = [
+            "blacklist=0",
+            "tier<>'dormant'",
+            "((session_id=? AND created_at>=?) OR (tier='short' AND expired_at IS NOT NULL)"
+            " OR (?>'' AND (original_fingerprint=? OR (original_fingerprint='' "
+            "AND substr(raw,instr(raw,'] ')+2)=?))))",
+            "owner_key=?",
+            "experience_subject=?",
+            "fact_subject=?",
+            "involved_owner_keys=?",
+            "read_scope=?",
+        ]
+        if grant is None:
+            clauses.append(exclude_group_rows())
+        params = [
+            session_id,
+            cutoff,
+            fingerprint,
+            fingerprint,
+            body,
+            owner_key,
+            experience_subject,
+            fact_subject,
+            involved_owner_keys,
+            read_scope,
+        ]
+        recall, recall_params = (
+            self.read_scope_clause(self._runtime.owner_key, group=group)
+            if self._may_count_recall("chat", session_id)
+            else ("0", [])
+        )
+        return conn.execute(
+            f"""SELECT id,owner_key,raw,keywords,importance,topic,expired_at,summary_source,
+                       source_context,source_snapshot,source_snapshot_sha256,{_CURVE_READ_COLUMNS},
+                       ? AS writable, ({recall}) AS can_reinforce
+                  FROM events WHERE {" AND ".join(clauses)}
+                 ORDER BY (original_fingerprint=? AND original_fingerprint<>'') DESC,
+                          (expired_at IS NOT NULL) DESC, id DESC""",
+            (writable, *recall_params, *params, fingerprint),
+        ).fetchall()
+
+    def set_shared_view(
+        self, event_id: int, owner: str, text: str, *, evidence: sqlite3.Row
+    ) -> bool:
+        """Publish only against the exact private material reviewed by the model."""
+        fields = (
+            "raw",
+            "summary",
+            "shared_view",
+            "experience_subject",
+            "fact_subject",
+            "read_scope",
+        )
+        match = " AND ".join(f"{column} IS ?" for column in fields)
+        return (
+            self._sqlite.execute(
+                f"""UPDATE events SET shared_view=?
+                WHERE id=? AND owner_key=? AND blacklist=0 AND {exclude_group_rows()} AND {match}""",
+                (text, event_id, owner, *(evidence[column] for column in fields)),
+            ).rowcount
+            == 1
+        )
+
+    def _commitment_continuation_owner(
+        self,
+        conn: sqlite3.Connection,
+        values: EventDraft,
+        commitment_id: int | None,
+        grant: GroupGrant,
+    ) -> bool:
+        owner = values["owner_key"]
+        if type(commitment_id) is not int or owner not in grant.resolution_owners:
+            return False
+        row = conn.execute(
+            "SELECT text FROM commitments WHERE id=? AND owner_key=? AND status='fulfilled'",
+            (commitment_id, owner),
+        ).fetchone()
+        if (
+            row is None
+            or not (promised := str(row["text"] or "").strip())
+            or promised not in values["raw"]
+        ):
+            return False
+        origin = parse_source(values["source_context"]) or {}
+        try:
+            scope = json.loads(values["read_scope"])
+        except (TypeError, ValueError):
+            return False
+        return (
+            origin.get("commitment_id") == str(commitment_id)
+            and isinstance(scope, dict)
+            and scope.get("owner") == owner
+        )
+
+    def insert_event_row(
+        self,
+        conn: sqlite3.Connection,
+        values: EventDraft,
+        *,
+        group: GroupAccess,
+        utterance: str,
+        fulfillment_commitment_id: int | None,
+    ) -> int | None:
+        """Insert the event and its utterance in the ingestion transaction."""
+        owner = values["owner_key"]
+        grant = group.grant
+        continuation = False
+        if group.active:
+            if grant is None:
                 return None
-            created_at = str(values[7] or "")
-            clamped_half_life = bounded_half_life(float(half_life_days), "short")
-            with self._sqlite.transaction() as conn:
-                if conn.execute("SELECT 1 FROM forgotten WHERE fingerprint=?", (fingerprint,)).fetchone():
+            if owner != grant.write_owner:
+                continuation = self._commitment_continuation_owner(
+                    conn, values, fulfillment_commitment_id, grant
+                )
+                if not continuation:
                     return None
-                ts, raw, keywords, importance, confidence, topic, ttl_expire, _, vec, session_id = values
-                event_id = insert_event_columns(conn, {
-                    "ts": ts, "raw": raw, "summary": str(summary or ""),
-                    "summary_source": str(summary_source or ""), "keywords": keywords,
-                    "importance": importance, "confidence": confidence, "topic": topic,
-                    "ttl_expire": ttl_expire, "created_at": values[7], "vec": vec, "session_id": session_id,
-                    "a_conflict": int((appraisal or {}).get("a_conflict", 0)),
-                    "affect": int((appraisal or {}).get("affect", 0)),
-                    "owner_key": str(owner_key or ""), "source_snapshot": str(source_snapshot or ""),
-                    "source_snapshot_sha256": str(source_snapshot_sha256 or ""),
-                    "source_context": str(source_context or ""), "experience_subject": str(experience_subject or ""),
-                    "fact_subject": str(fact_subject or ""), "involved_owner_keys": str(involved_owner_keys or ""),
-                    "read_scope": str(read_scope or ""), "last_active_at": str(last_active_at or created_at),
-                    "half_life_days": clamped_half_life, "curve_ttl": str(curve_ttl or ""),
-                    "original_fingerprint": fingerprint,
-                })
-                if continuation:
-                    _insert_event_occurrence(
-                        conn, event_id, str(raw or ""), created_at,
-                        str(source_snapshot or ""), str(source_snapshot_sha256 or ""),
-                    )
-            return event_id
+        elif is_group_owner(owner):
+            return None
+        if (
+            conn.execute(
+                "SELECT 1 FROM forgotten WHERE fingerprint=?",
+                (values["original_fingerprint"],),
+            ).fetchone()
+            is not None
+        ):
+            return None
+        event_id = insert_event_columns(conn, values)
+        _insert_event_occurrence(
+            conn,
+            event_id,
+            values["raw"] if continuation else utterance,
+            values["created_at"],
+            values["source_snapshot"],
+            values["source_snapshot_sha256"],
+        )
+        return event_id
 
-        def event_ids_existing(self, ids: List[int],
-                               owner_key: Optional[str] = None,
-                               experience_subject: Optional[str] = None,
-                               fact_subject: Optional[str] = None,
-                               writable: bool = False) -> List[int]:
-            assert self._sqlite.is_open
+    def reinforce_ingested_event(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        utterance: str,
+        body: str,
+        observed_at: str,
+        importance: float,
+        source_snapshot: str,
+        source_snapshot_sha256: str,
+        reactivate_until: str | None,
+        now: datetime,
+    ) -> sqlite3.Row | None:
+        """Keep original evidence and renew the same writable event under the same lock."""
+        if not row["writable"]:
+            return None
+        event_id = row["id"]
+        changes: dict[str, float | str | None] = {
+            "importance": importance,
+            "updated_at": observed_at,
+        }
+        if (
+            reactivate_until
+            and row["tier"] == "short"
+            and row["expired_at"] is not None
+        ):
+            changes.update(
+                ttl_expire=reactivate_until,
+                curve_ttl=reactivate_until,
+                asked=0,
+                expired_at=None,
+            )
+        keep_original = row["summary_source"] != SUMMARY_SOURCE_GIST_FADED
+        if (
+            keep_original
+            and body not in row["raw"]
+            and conn.execute(
+                "SELECT 1 FROM recognition_evidence WHERE event_id=? LIMIT 1",
+                (event_id,),
+            ).fetchone()
+            is None
+        ):
+            changes.update(
+                raw=f"{row['raw']}\n[补充 {observed_at}] {utterance}",
+                summary=utterance[:150],
+            )
+        if row["can_reinforce"]:
+            changes.update(
+                self._recall_changes({**dict(row), **changes}, self._as_local_time(now))
+            )
+        assignments = ", ".join(f"{key}=?" for key in changes)
+        changed = conn.execute(
+            f"""UPDATE events SET {assignments} WHERE id=? AND owner_key=? AND updated_at IS ?
+                AND blacklist=0 RETURNING raw,summary,topic,ts""",
+            (*changes.values(), event_id, row["owner_key"], row["updated_at"]),
+        ).fetchone()
+        if changed is not None and keep_original:
+            conn.execute(
+                """INSERT INTO event_occurrences
+                   (event_id,raw,observed_at,source_snapshot,source_snapshot_sha256)
+                   SELECT ?,?,?,?,?
+                   WHERE NOT EXISTS(SELECT 1 FROM event_occurrences WHERE event_id=?)""",
+                (
+                    event_id,
+                    row["raw"],
+                    row["created_at"],
+                    row["source_snapshot"],
+                    row["source_snapshot_sha256"],
+                    event_id,
+                ),
+            )
+            _insert_event_occurrence(
+                conn,
+                event_id,
+                utterance,
+                observed_at,
+                source_snapshot,
+                source_snapshot_sha256,
+            )
+        return changed
+
+    def _archive_events(
+        self,
+        conn: sqlite3.Connection,
+        rows: Sequence[sqlite3.Row],
+        *,
+        include_occurrences: bool = False,
+        reason: str = "",
+    ) -> None:
+        occurrences = (
+            conn.execute(
+                f"""SELECT {_OCCURRENCE_ARCHIVE_COLUMNS} FROM event_occurrences
+                   WHERE event_id IN (SELECT value FROM json_each(?)) ORDER BY event_id,id""",
+                (json.dumps([row["id"] for row in rows]),),
+            ).fetchall()
+            if include_occurrences
+            else ()
+        )
+        path = self._runtime.home / "memory-archive" / "events-archived.jsonl"
+        stamp = datetime.now().astimezone().isoformat()
+        sources = {
+            row["id"]: {key: row[key] for key in _ARCHIVE_PROVENANCE} for row in rows
+        }
+
+        def archive_lines():
+            for row in (*rows, *occurrences):
+                entry = {
+                    "archived_at": stamp,
+                    "id": row["id"],
+                    "raw": row["raw"],
+                    **sources[row["id"]],
+                }
+                if "observed_at" in row.keys():
+                    entry["observed_at"] = str(row["observed_at"] or "")
+                for key in ("source_snapshot", "source_snapshot_sha256"):
+                    if row[key]:
+                        entry[key] = row[key]
+                if reason:
+                    entry["archive_reason"] = reason
+                yield json.dumps(entry, ensure_ascii=False)
+
+        _append_fsynced_jsonl(path, archive_lines())
+
+    def _purge_matching_events(
+        self,
+        predicate: str,
+        args: Sequence[Any],
+        *,
+        tombstone: bool,
+        owner: str | None,
+    ) -> list[int]:
+        with self._sqlite.transaction() as conn:
+            if owner is None:
+                scope, params = self.group_maintenance_clause()
+                scope += f" AND NOT ({_HAS_GROUNDED_EVIDENCE})"
+            else:
+                scope, params = self.read_scope_clause(owner)
+            rows = conn.execute(
+                f"""SELECT id, raw, original_fingerprint, source_snapshot,
+                           source_snapshot_sha256, {_ARCHIVE_COLUMNS}
+                      FROM events WHERE {predicate} AND {scope} ORDER BY id""",
+                (*args, *params),
+            ).fetchall()
+            ids = [row["id"] for row in rows]
             if not ids:
                 return []
-            placeholders = ",".join("?" for _ in ids)
-            sql = f"SELECT id FROM events WHERE id IN ({placeholders})"
-            params: List[Any] = list(ids)
-            if writable:
-                clause, scope_params = self.read_scope_clause(owner_key)
-                sql += " AND " + clause
-                params.extend(scope_params)
-            elif owner_key is not None:
-                granted = [str(item) for item in (self._scope.group_read_owners() or ())]
-                if self._scope.group_scene_active() and str(owner_key) not in granted:
-                    # In a managed group scene an explicit owner is not a read grant at all.
-                    return []
-                if is_group_owner(owner_key) and str(owner_key) not in granted:
-                    # A group owner named by the caller is not a read grant for this turn.
-                    return []
-                sql += " AND owner_key=?"
-                params.append(owner_key)
-            else:
-                clause, scope_params = self._group_scope_clause()
-                sql += " AND " + clause
-                params.extend(scope_params)
-            if experience_subject is not None:
-                sql += " AND experience_subject=?"
-                params.append(experience_subject)
-            if fact_subject is not None:
-                sql += " AND fact_subject=?"
-                params.append(fact_subject)
-            rows = self._sqlite.fetchall(sql, params)
-            return [int(row["id"]) for row in rows]
-
-        def record_event_occurrence(self, event_id: int, raw: str, observed_at: str,
-                                    source_snapshot: str = "",
-                                    source_snapshot_sha256: str = "",
-                                    preserve_previous: bool = False) -> bool:
-            """Record a separate utterance under one searchable event, never infer source proof."""
-            assert self._sqlite.is_open
-            if not raw:
-                return False
-            with self._sqlite.transaction() as conn:
-                writable, writable_params = self.group_write_clause()
-                previous = conn.execute(
-                    "SELECT raw,created_at,source_snapshot,source_snapshot_sha256 "
-                    f"FROM events WHERE id=? AND blacklist=0 AND {writable}",
-                    (int(event_id), *writable_params)).fetchone()
-                if previous is None:
-                    return False
-                if preserve_previous:
-                    _preserve_first_event_occurrence(conn, int(event_id), previous)
-                _insert_event_occurrence(
-                    conn, int(event_id), raw, observed_at,
-                    str(source_snapshot or ""), str(source_snapshot_sha256 or ""),
+            self._archive_events(conn, rows, include_occurrences=True)
+            if tombstone:
+                now = datetime.now().astimezone().isoformat()
+                conn.executemany(
+                    "INSERT OR REPLACE INTO forgotten(fingerprint, created_at) VALUES (?, ?)",
+                    (
+                        (
+                            row["original_fingerprint"]
+                            or _fingerprint(re.sub(r"^\[[^]]+\]\s*", "", row["raw"])),
+                            now,
+                        )
+                        for row in rows
+                    ),
                 )
-            return True
-
-        def query_event_occurrences(self, event_ids: List[int]) -> dict:
-            """Recall-only read of the existing occurrence side records, oldest first.
-
-            The event row keeps the first utterance; later utterances live in
-            ``event_occurrences``. Retrieval must see the whole timeline instead of
-            only the latest summary. This method never writes or backfills.
-            """
-            assert self._sqlite.is_open
-            ids = sorted({int(item) for item in event_ids if not isinstance(item, bool)})
-            if not ids:
-                return {}
-            placeholders = ",".join("?" for _ in ids)
-            rows = self._sqlite.fetchall(
-                "SELECT event_id, raw, observed_at FROM event_occurrences "
-                f"WHERE event_id IN ({placeholders}) ORDER BY observed_at, id",
-                ids,
+            conn.execute(
+                "DELETE FROM events WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(ids),),
             )
-            grouped: dict = {}
-            for row in rows:
-                grouped.setdefault(int(row["event_id"]), []).append(
-                    {"time": str(row["observed_at"] or ""), "text": str(row["raw"] or "")}
-                )
-            return grouped
+        self.delete_vectors(ids)
+        return ids
 
-        def get_grounded_occurrence(self, event_id: int) -> GroundedOccurrence | None:
-            """Return earliest captured, source-backed utterance; merged text is never evidence."""
-            assert self._sqlite.is_open
-            sql = ("SELECT raw, created_at, source_snapshot, source_snapshot_sha256, owner_key, "
-                   "source_context FROM events WHERE id=? AND blacklist=0")
-            params: List[Any] = [int(event_id)]
-            if str(self._scope.owner_key or ""):
-                clause, scope_params = self.read_scope_clause(self._scope.owner_key)
-                sql += " AND " + clause
-                params.extend(scope_params)
-            else:
-                clause, scope_params = self._group_scope_clause()
-                sql += " AND " + clause
-                params.extend(scope_params)
+    def promote_events(self, ids: List[int], to: str, now: str) -> int:
+        if not ids:
+            return 0
+        scope = self.private_owner_write_clause()
+        if scope is None:
+            return 0
+        scope_clause, scope_params = scope
+        placeholders = ",".join("?" for _ in ids)
+        ceiling = half_life_ceiling(to)
+        cursor = self._sqlite.execute(
+            f"UPDATE events SET tier=?, promoted_at=?, last_active_at=?, "
+            "recall_count=MAX(recall_count,3), curve_ttl='', "
+            "half_life_days=MIN(?, MAX(?, COALESCE(half_life_days, ?))), "
+            "promoted_reason=COALESCE(NULLIF(candidate_reason,''),'manual'), "
+            f"pending_to='', ttl_expire=NULL, expired_at=NULL "
+            f"WHERE id IN ({placeholders}) AND blacklist=0 AND {scope_clause}",
+            [
+                to,
+                now,
+                now,
+                ceiling,
+                HALF_LIFE_MIN_DAYS,
+                HALF_LIFE_MIN_DAYS,
+                *ids,
+                *scope_params,
+            ],
+        )
+        return max(0, int(cursor.rowcount))
 
-            def _read(conn: sqlite3.Connection) -> tuple[Optional[sqlite3.Row], List[sqlite3.Row]]:
-                row = conn.execute(sql, params).fetchone()
-                if row is None:
-                    return None, []
-                occurrences = conn.execute(
-                    "SELECT raw,observed_at,source_snapshot,source_snapshot_sha256 "
-                    "FROM event_occurrences WHERE event_id=? AND source_snapshot<>'' "
-                    "ORDER BY id", (int(event_id),)).fetchall()
-                return row, occurrences
+    def expire_to_review(self, now: str) -> int:
+        visible, visible_params = self.group_maintenance_clause()
+        cursor = self._sqlite.execute(
+            f"""UPDATE events
+                   SET tier='short', pending_to='', expired_at=?, ttl_expire=NULL,
+                       asked=0, updated_at=?
+                   WHERE tier IN ('short', 'pending') AND expired_at IS NULL
+                     AND ttl_expire IS NOT NULL AND ttl_expire<? AND ttl_expire<>curve_ttl
+                     AND {visible}
+                     AND NOT ({_HAS_GROUNDED_EVIDENCE})""",
+            (now, now, now, *visible_params),
+        )
+        return max(0, int(cursor.rowcount))
 
-            row, occurrences = self._sqlite.read(_read)
-            if row is None:
-                return None
-            original = str(row["raw"] or "")
-            for item in occurrences:
-                raw = str(item["raw"] or "")
-                if (not raw or raw not in original or
-                        hashlib.sha256(str(item["source_snapshot"]).encode("utf-8")).hexdigest()
-                        != str(item["source_snapshot_sha256"] or "")):
-                    return None
-                return {
-                    "raw": raw, "version": str(item["observed_at"] or ""),
-                    "source_snapshot": str(item["source_snapshot"]),
-                    "source_snapshot_sha256": str(item["source_snapshot_sha256"]),
-                    "owner_key": str(row["owner_key"] or ""),
-                    "source_context": str(row["source_context"] or "")}
-            if not row["source_snapshot"]:
-                return None
-            snap = str(row["source_snapshot"])
-            if hashlib.sha256(snap.encode("utf-8")).hexdigest() != str(
-                    row["source_snapshot_sha256"] or ""):
-                return None
-            return {"raw": original, "version": str(row["created_at"] or ""),
-                    "source_snapshot": snap,
-                    "source_snapshot_sha256": str(row["source_snapshot_sha256"]),
-                    "owner_key": str(row["owner_key"] or ""),
-                    "source_context": str(row["source_context"] or "")}
+    def purge_expiring(
+        self,
+        now: datetime,
+        window_days: int,
+        importance_threshold: float,
+        *,
+        natural: bool = False,
+    ) -> int:
+        """Select and archive eligible expirations while holding the SQLite writer lock."""
+        cutoff = (now - timedelta(days=window_days)).isoformat()
+        accelerated_cutoff = (now - timedelta(days=1)).isoformat()
+        removed = self._purge_matching_events(
+            """tier='short' AND blacklist=0
+                 AND expired_at IS NOT NULL AND COALESCE(ttl_expire=curve_ttl,0)=?
+                 AND (expired_at<=? OR (?=0 AND importance<? AND expired_at<=?))""",
+            (
+                int(natural),
+                cutoff,
+                int(natural),
+                importance_threshold,
+                accelerated_cutoff,
+            ),
+            tombstone=not natural,
+            owner=None,
+        )
+        return len(removed)
 
-        def append_event_evidence(self, event_id: int, fragment: str, now: str) -> int:
-            """把新一次原文追加进既有事件行（近重复＝增证据/合并），不新建可召回项。
+    def _curve_candidates(self, now: datetime) -> List[sqlite3.Row]:
+        visible, visible_params = self.group_maintenance_clause()
+        return self._sqlite.fetchall(
+            f"""SELECT id, ts, raw, summary, summary_source, topic, importance, tier,
+                          recall_count, last_active_at, half_life_days, created_at, updated_at,
+                          ttl_expire,curve_ttl,source_snapshot,source_snapshot_sha256
+                   FROM events
+                   WHERE blacklist=0 AND expired_at IS NULL AND (
+                       (tier IN ('short','pending') AND ttl_expire=curve_ttl)
+                       OR (tier IN ('important','long','distilled') AND curve_ttl='' AND trim(COALESCE(summary,''))<>''
+                           AND julianday(?) - julianday(COALESCE(NULLIF(last_active_at,''),
+                               NULLIF(updated_at,''),created_at)) > 45))
+                     AND {visible} AND NOT ({_HAS_GROUNDED_EVIDENCE})
+                   ORDER BY id""",
+            (now.isoformat(), *visible_params),
+        )
 
-            `raw` 保留第一次原文；后续每次新说法以 `[补充 <ts>] <原文>` 追加在同一行内，
-            `summary` 刷新为最新说法的摘要。返回 1／0。
-            """
-            assert self._sqlite.is_open
-            body = str(fragment or "").strip()
-            if not body:
-                return 0
-            writable, writable_params = self.group_write_clause()
+    @staticmethod
+    def _curve_idle_and_half_life(
+        row: sqlite3.Row, now: datetime
+    ) -> tuple[float, float]:
+        anchor = datetime.fromisoformat(
+            str(row["last_active_at"] or "").strip()
+            or str(row["updated_at"] or "").strip()
+            or str(row["created_at"])
+        )
+        if anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=now.tzinfo)
+        idle_days = max(0.0, (now - anchor).total_seconds() / 86400)
+        half_life = float(row["half_life_days"] or 0) or _CURVE_DEFAULT_HALF_LIFE_DAYS
+        return idle_days, half_life
+
+    def collapse_forgetting_curve(self, now: datetime) -> dict[str, int]:
+        """每晚推进三阶模糊痕迹坍缩：鲜活 → 大概印象 → 深层休眠／自然淡忘。
+
+        受证据锁保护的行原样保留；已坍缩过或已休眠的行不再二次处理，保证幂等。
+        """
+        result = {"faded": 0, "dormant": 0}
+        for row in self._curve_candidates(now):
+            event_id = row["id"]
+            body = re.sub(r"\s+", " ", _candidate_text(row["raw"])).strip()
+            if (
+                row["tier"] in ("long", "important", "distilled")
+                and row["summary_source"] in ("original", "", None)
+                and len(body) > 150
+                and row["summary"].strip() == body[:150]
+            ):
+                continue
+            idle_days, half_life = self._curve_idle_and_half_life(row, now)
+            importance = float(row["importance"] or 0)
+            activation = max(0.0, min(1.0, importance)) * 2 ** (-idle_days / half_life)
+            if idle_days < half_life or activation >= _CURVE_VIVID_FLOOR:
+                continue
+            dormant = activation < _CURVE_DORMANT_FLOOR
+            quiet = (
+                dormant
+                and row["tier"] == "short"
+                and not row["recall_count"]
+                and importance < _CURVE_DORMANT_IMPORTANCE
+            )
+            already_faded = row["summary_source"] == SUMMARY_SOURCE_GIST_FADED
+            if already_faded and not dormant:
+                continue
+            gist = (
+                str(row["summary"] or "").strip()
+                or _candidate_text(row["raw"])[:80]
+                or str(row["raw"] or "").strip()[:80]
+            )
+            vector = (
+                None
+                if quiet or already_faded
+                else _embed(gist, data_dir=self._runtime.data_dir)
+            )
             with self._sqlite.transaction() as conn:
-                row = conn.execute(
-                    f"SELECT raw FROM events WHERE id=? AND {writable}",
-                    (int(event_id), *writable_params)).fetchone()
-                if row is None:
-                    return 0
-                merged = f"{str(row['raw'] or '')}\n[补充 {now}] {body}"
-                cursor = conn.execute(
-                    "UPDATE events SET raw=?, summary=?, updated_at=? WHERE id=?",
-                    (merged, body[:150], now, int(event_id)),
-                )
-            return max(0, int(cursor.rowcount))
-
-        def reinforce_event(self, event_id: int, importance: float, now: str) -> Optional[sqlite3.Row]:
-            assert self._sqlite.is_open
-            visible, visible_params = self._group_scope_clause()
-            with self._sqlite.transaction() as conn:
-                row = conn.execute(
-                    f"SELECT raw, summary, topic, ts, expired_at FROM events WHERE id=? AND {visible}",
-                    (event_id, *visible_params)
+                visible, params = self.group_maintenance_clause()
+                current = conn.execute(
+                    f"""SELECT * FROM events WHERE id=? AND blacklist=0
+                        AND expired_at IS NULL AND {visible}
+                        AND NOT ({_HAS_GROUNDED_EVIDENCE})""",
+                    (event_id, *params),
                 ).fetchone()
-                if not row:
-                    return None
-                conn.execute(
-                    "UPDATE events SET importance=?, updated_at=? WHERE id=?", (importance, now, event_id)
+                if current is None or any(
+                    current[key] != row[key] for key in row.keys()
+                ):
+                    continue
+                if quiet:
+                    conn.execute(
+                        "UPDATE events SET expired_at=? WHERE id=?",
+                        (now.isoformat(), event_id),
+                    )
+                    continue
+                changes: dict[str, Any] = {}
+                if vector is not None:
+                    self._archive_events(
+                        conn,
+                        [current],
+                        include_occurrences=True,
+                        reason="gist_collapse",
+                    )
+                    conn.execute(
+                        "DELETE FROM event_occurrences WHERE event_id=?", (event_id,)
+                    )
+                    original = re.sub(r"^\[[^]]*\]\s*", "", row["raw"]).split(
+                        "\n[补充 ", 1
+                    )[0]
+                    changes.update(
+                        raw=f"[{row['ts']}] {gist}",
+                        summary=gist,
+                        summary_source=SUMMARY_SOURCE_GIST_FADED,
+                        keywords=event_keywords(gist),
+                        vec=_pack_vector(vector),
+                        original_fingerprint=_fingerprint(original),
+                        source_snapshot="",
+                        source_snapshot_sha256="",
+                    )
+                if dormant:
+                    changes.update(
+                        tier="dormant", ttl_expire=None, curve_ttl="", pending_to=""
+                    )
+                elif row["ttl_expire"] and row["ttl_expire"] == row["curve_ttl"]:
+                    anchor = datetime.fromisoformat(
+                        row["last_active_at"] or row["updated_at"] or row["created_at"]
+                    )
+                    days = row["half_life_days"] * math.log2(
+                        row["importance"] / _CURVE_DORMANT_FLOOR
+                    )
+                    until = (anchor + timedelta(days=days)).isoformat()
+                    changes.update(ttl_expire=until, curve_ttl=until)
+                if changes:
+                    assignments = ", ".join(f"{column}=?" for column in changes)
+                    conn.execute(
+                        f"UPDATE events SET {assignments} WHERE id=?",
+                        (*changes.values(), event_id),
+                    )
+            if vector is not None:
+                self.upsert_vector(
+                    event_id, gist, row["topic"], row["importance"], row["ts"], vector
                 )
-            return row
+                result["faded"] += 1
+            result["dormant"] += int(dormant)
+        return result
 
-        def reinforce_expiring(self, event_id: int, now: str, ttl_expire: str) -> int:
-            assert self._sqlite.is_open
-            visible, visible_params = self._group_scope_clause()
-            with self._sqlite.transaction() as conn:
-                cursor = conn.execute(
-                    """UPDATE events
-                       SET expired_at=NULL, ttl_expire=?, curve_ttl=?, asked=0, updated_at=?
-                       WHERE id=? AND tier='short' AND blacklist=0 AND expired_at IS NOT NULL"""
-                    + f" AND {visible}",
-                    (ttl_expire, ttl_expire, now, event_id, *visible_params),
+    def decay_expiring_importance(self, factor: float, floor: float, now: str) -> int:
+        visible, visible_params = self.group_maintenance_clause()
+        cursor = self._sqlite.execute(
+            f"""UPDATE events
+                   SET importance=MAX(?, importance * ?), updated_at=?
+                   WHERE tier='short' AND blacklist=0 AND expired_at IS NOT NULL
+                     AND {visible}""",
+            (floor, factor, now, *visible_params),
+        )
+        return max(0, int(cursor.rowcount))
+
+    def decay_confidence(
+        self, older_than: str, factor: float, floor: float, now: str
+    ) -> int:
+        visible, visible_params = self.group_maintenance_clause()
+        cursor = self._sqlite.execute(
+            "UPDATE events SET confidence=MAX(?, confidence * ?), updated_at=? "
+            f"WHERE created_at<? AND asked=0 AND blacklist=0 AND {visible}",
+            (floor, factor, now, older_than, *visible_params),
+        )
+        return max(0, int(cursor.rowcount))
+
+    def count_distilled_between(self, start: str, end: str) -> int:
+        row = self._sqlite.fetchone(
+            """SELECT COUNT(*) FROM events WHERE distilled_at>=? AND distilled_at<?
+                   AND CASE WHEN json_valid(source_context) THEN
+                       COALESCE(json_extract(source_context, '$.processing'), '')<>'group_receipt_ingest'
+                       OR json_extract(source_context, '$.distilled_by')='maintenance'
+                   ELSE 1 END""",
+            (start, end),
+        )
+        assert row is not None
+        return int(row[0])
+
+    def list_distill_candidates(
+        self,
+        now: str,
+        *,
+        group_owners: Sequence[str] | None = None,
+    ) -> List[sqlite3.Row]:
+        if group_owners is None:
+            visible, params = self.summary_write_scope()
+            visible = f"{exclude_group_rows()} AND {visible}"
+        elif not group_owners:
+            return []
+        else:
+            visible = "owner_key IN (" + ",".join("?" for _ in group_owners) + ")"
+            params = list(group_owners)
+        return self._sqlite.fetchall(
+            f"""SELECT id, raw, importance, topic, ts, session_id, source_context,
+                       COALESCE(NULLIF(updated_at,''), created_at, '') AS event_version
+                  FROM events WHERE {_DISTILLABLE} AND {visible}
+                 ORDER BY importance DESC, id DESC""",
+            (now, *params),
+        )
+
+    def summary_write_scope(self) -> tuple[str, list[str]]:
+        """Rows an id-based summary write may touch in this runtime.
+
+        A trusted private turn keeps the whole readable history of its bound person, so an old
+        row under a previously bound owner is still summarized by its own id (its owner and
+        source are never rewritten). A group turn is limited to its one write owner and
+        trusted cron to the groups the current config still enables. A caller-supplied
+        parameter never widens any of them.
+        """
+        group = self._runtime.group_access()
+        if (
+            self._runtime.agent_context == "primary"
+            and bool(self._runtime.owner_key)
+            and not self._runtime.group_scene_active()
+        ):
+            return self.read_scope_clause(group=group)
+        if group.grant is not None:
+            return "owner_key=?", [group.grant.write_owner]
+        return ("0", []) if group.active else self.group_maintenance_clause()
+
+    def get_distillable_event(self, event_id: int, now: str) -> Optional[sqlite3.Row]:
+        visible, params = self.summary_write_scope()
+        return self._sqlite.fetchone(
+            f"""SELECT id, raw, source_context, importance, topic, ts,
+                       COALESCE(NULLIF(updated_at,''), created_at, '') AS event_version
+                  FROM events WHERE id=? AND {_DISTILLABLE} AND {visible}""",
+            (event_id, now, *params),
+        )
+
+    def promote_distilled_event(
+        self,
+        event_id: int,
+        summary: str,
+        keywords: str,
+        vector: bytes | None,
+        now: str,
+        *,
+        record_distilled_at: bool = True,
+        event_version: str | None = None,
+    ) -> sqlite3.Row | None:
+        visible, params = self.summary_write_scope()
+        distilled_at = now if record_distilled_at else None
+        version_filter = (
+            "AND COALESCE(NULLIF(updated_at,''), created_at, '') = ?"
+            if event_version is not None
+            else ""
+        )
+        if event_version is not None:
+            params.append(event_version)
+        with self._sqlite.transaction() as conn:
+            return conn.execute(
+                f"""UPDATE events
+                       SET summary=?, summary_source=?, keywords=?, vec=?,
+                           distilled_at=COALESCE(?, distilled_at), updated_at=?,
+                           source_context=CASE WHEN ? IS NOT NULL AND json_valid(source_context) THEN
+                               CASE WHEN json_extract(source_context, '$.processing')='group_receipt_ingest'
+                                    THEN json_set(source_context, '$.distilled_by', 'maintenance')
+                                    ELSE source_context END
+                               ELSE source_context END
+                     WHERE id=? AND {_DISTILLABLE} AND {visible} {version_filter}
+                     RETURNING topic, importance, ts""",
+                (
+                    summary,
+                    SUMMARY_SOURCE_DISTILLED,
+                    keywords,
+                    vector,
+                    distilled_at,
+                    now,
+                    distilled_at,
+                    event_id,
+                    now,
+                    *params,
+                ),
+            ).fetchone()
+
+    def recent_merge_rows(self, cutoff: str) -> List[sqlite3.Row]:
+        """返回 24 小时内可参与去重的行，包含层级、可信出处和人物主体字段。
+
+        合并方据此保护长期保留行，并按出处及主体分组；深层休眠的行不参与合并，
+        否则一次近重复合并就会把休眠事件翻出来或直接删掉。"""
+        visible, visible_params = self.group_maintenance_clause()
+        return self._sqlite.fetchall(
+            f"""SELECT id, keywords, importance, confidence, tier, owner_key, source_context,
+                          experience_subject, fact_subject, involved_owner_keys,
+                          ({_HAS_GROUNDED_EVIDENCE}) AS grounded
+                   FROM events
+                   WHERE created_at>=? AND blacklist=0 AND expired_at IS NULL
+                     AND tier<>'dormant' AND COALESCE(summary_source,'')<>'gist_faded'
+                     AND {visible} ORDER BY id""",
+            (cutoff, *visible_params),
+        )
+
+    def merge_duplicate_events(
+        self,
+        survivor_id: int,
+        duplicates: List[int],
+        importance: float,
+        confidence: float,
+        now: str,
+    ) -> int:
+        """Lossless compact: archive, move each occurrence, then delete duplicate IDs in one DB txn."""
+        survivor_id = int(survivor_id)
+        ids = sorted(set(map(int, duplicates)) - {survivor_id})
+        if not ids:
+            return 0
+
+        def load(conn: sqlite3.Connection) -> tuple[list[int], list[sqlite3.Row]]:
+            protected = set(
+                item[0]
+                for item in conn.execute(
+                    "SELECT event_id FROM recognition_evidence "
+                    "WHERE event_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps([survivor_id, *ids]),),
                 )
-            return max(0, int(cursor.rowcount))
+            )
+            candidates = [event_id for event_id in ids if event_id not in protected]
+            if not candidates or survivor_id in protected:
+                return [], []
+            marks = ",".join("?" for _ in candidates)
+            visible, params = self.summary_write_scope()
+            rows = conn.execute(
+                f"""SELECT id,raw,topic,ts,created_at,updated_at,source_snapshot,source_snapshot_sha256,
+                           {_ARCHIVE_COLUMNS}
+                    FROM events WHERE id IN (?,{marks}) AND {visible} ORDER BY id""",
+                (survivor_id, *candidates, *params),
+            ).fetchall()
+            return candidates, rows
 
+        candidates, events = self._sqlite.read(load)
+        if not candidates or len(events) != len(candidates) + 1:
+            return 0
+        keep = next(row for row in events if row["id"] == survivor_id)
+        rows = [row for row in events if row["id"] != survivor_id]
+        text = str(keep["raw"] or "") + "".join(
+            f"\n[补充 {row['created_at']}] {row['raw']}" for row in rows
+        )
+        vector = _embed(text, data_dir=self._runtime.data_dir)
+        summary = text[-150:]
+        with self._sqlite.transaction() as conn:
+            current_ids, current = load(conn)
+            if current_ids != candidates or current != events:
+                return 0
+            ids = candidates
+            marks = ",".join("?" for _ in ids)
+            for fields, reason in (
+                (("owner_key",), "merge_owner_or_row_drift"),
+                (("source_context",), "merge_source_drift"),
+                (
+                    ("experience_subject", "fact_subject", "involved_owner_keys"),
+                    "merge_subject_drift",
+                ),
+            ):
+                if any(row[key] != keep[key] for row in rows for key in fields):
+                    raise ValueError(reason)
+            self._archive_events(conn, rows)
+            conn.execute(
+                f"""INSERT INTO event_occurrences
+                      (event_id, raw, observed_at, source_snapshot, source_snapshot_sha256)
+                    SELECT id, raw, created_at, source_snapshot, source_snapshot_sha256
+                    FROM events
+                    WHERE (id IN ({marks}) OR (id=? AND source_snapshot<>''))
+                      AND NOT EXISTS (SELECT 1 FROM event_occurrences WHERE event_id=events.id)
+                    ORDER BY id<>?, id""",
+                (*ids, survivor_id, survivor_id),
+            )
+            conn.execute(
+                f"UPDATE event_occurrences SET event_id=? WHERE event_id IN ({marks})",
+                (survivor_id, *ids),
+            )
+            conn.execute(
+                "UPDATE events SET raw=?, summary=?, vec=?, importance=?, confidence=?, updated_at=? "
+                "WHERE id=?",
+                (
+                    text,
+                    summary,
+                    _pack_vector(vector),
+                    importance,
+                    confidence,
+                    now,
+                    int(survivor_id),
+                ),
+            )
+            conn.execute(f"DELETE FROM events WHERE id IN ({marks})", ids)
+        self.upsert_vector(
+            survivor_id, summary, keep["topic"], importance, keep["ts"], vector
+        )
+        self.delete_vectors(ids)
+        return len(ids)
 
-logger = logging.getLogger(__name__)
+    def review_source(
+        self,
+        event_id: int,
+        *,
+        maintenance: bool,
+        conn: sqlite3.Connection | None = None,
+    ) -> sqlite3.Row | None:
+        visible, params = (
+            self.summary_write_scope()
+            if maintenance
+            else self.read_scope_clause(self._runtime.owner_key)
+        )
+        sql = f"""SELECT id,raw,updated_at,created_at,owner_key,source_context,
+                        experience_subject,fact_subject,ts
+                    FROM events WHERE id=? AND blacklist=0 AND {exclude_group_rows()} AND {visible}"""
+        args = (event_id, *params)
+        return (
+            self._sqlite.fetchone(sql, args)
+            if conn is None
+            else conn.execute(sql, args).fetchone()
+        )
 
-
-class EventReviewStore:
-
-        def __init__(self, sqlite: SqliteFacade) -> None:
-            self._sqlite = sqlite
-
-        def put_event_review(self, event_id: int, *, target: str, duty: str, content_sha256: str,
-                             event_sha256: str, event_version: str = "",
-                             baseline_sha256: str = "", source_kind: str = "unknown",
-                             significance: str = "", reviewed_text: str = "", now: str = "",
-                             evidence_group: str = "") -> str:
-            """保全后端生成的语义审核记录，返回**不透明记录 id**。
-
-            记录 id 只是回读键；重放时按落库正文 hash、目标、证据组（事件全文／版本／来源快照
-            hash）与常驻 baseline 逐项核对，不再重算拼接摘要。"""
-            assert self._sqlite.is_open
-            significance = str(significance or "")[:200]
-            review_sha = uuid.uuid4().hex
-            with self._sqlite.transaction() as conn:
-                conn.execute(
-                    """INSERT INTO event_reviews
+    def put_event_review(
+        self,
+        event_id: int,
+        *,
+        target: str,
+        duty: str,
+        baseline_sha256: str,
+        source_kind: str,
+        significance: str,
+        reviewed_text: str,
+        now: str,
+        covered_text: str = "",
+        reviewed_event: sqlite3.Row | None = None,
+        maintenance: bool = False,
+    ) -> str:
+        if event_id > 0 and reviewed_event is None:
+            raise ValueError("an event review requires the reviewed source row")
+        review_sha = uuid.uuid4().hex
+        event_sha = event_version = ""
+        with self._sqlite.transaction() as conn:
+            if reviewed_event is not None:
+                current = self.review_source(
+                    event_id, maintenance=maintenance, conn=conn
+                )
+                # The display timestamp is not part of the reviewed evidence.
+                if current is None or current[:-1] != reviewed_event[:-1]:
+                    return ""
+                event_sha = hashlib.sha256(
+                    str(current["raw"] or "").encode("utf-8")
+                ).hexdigest()
+                event_version = str(
+                    current["updated_at"] or current["created_at"] or ""
+                )
+            conn.execute(
+                """INSERT INTO event_reviews
                        (event_id, review_sha256, target, duty, content_sha256, event_sha256,
                         event_version, baseline_sha256, source_kind, significance, reviewed_text,
-                        evidence_group, reviewed_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (int(event_id), review_sha, str(target), str(duty), str(content_sha256),
-                     str(event_sha256), str(event_version or ""), str(baseline_sha256 or ""),
-                     str(source_kind or "unknown"), significance,
-                     str(reviewed_text or ""),
-                     str(evidence_group or ""),
-                     now or datetime.now().astimezone().isoformat(timespec="seconds")),
+                        reviewed_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    int(event_id),
+                    review_sha,
+                    target,
+                    duty,
+                    hashlib.sha256(reviewed_text.encode("utf-8")).hexdigest(),
+                    event_sha,
+                    event_version,
+                    baseline_sha256,
+                    source_kind,
+                    significance[:200],
+                    reviewed_text,
+                    now,
+                ),
+            )
+            if covered_text:
+                conn.execute(
+                    "INSERT INTO recognition_review_targets(review_sha256, covered_sha256) VALUES(?,?)",
+                    (
+                        review_sha,
+                        hashlib.sha256(covered_text.encode("utf-8")).hexdigest(),
+                    ),
                 )
-            return review_sha
+        return review_sha
 
-        def get_event_review(self, event_id: int, review_sha256: str = "") -> Optional[sqlite3.Row]:
-            """按（事件 id，可选记录 id）**纯读回**审核记录；取不到返回 None。
+    def get_event_review(self, event_id: int) -> sqlite3.Row | None:
+        return self._sqlite.read(lambda conn: latest_event_review(conn, event_id))
 
-            · 给了 `review_sha256` ⇒ 只认那一条（调用方声明的审核结论必须可回读）；
-            · 没给 ⇒ 回该事件**最近一次**审核记录。
-            """
-            assert self._sqlite.is_open
-            if isinstance(event_id, bool) or not isinstance(event_id, int):
-                return None
-            try:
-                if review_sha256:
-                    return self._sqlite.fetchone(
-                        "SELECT * FROM event_reviews WHERE event_id=? AND review_sha256=?",
-                        (int(event_id), str(review_sha256)),
-                    )
-                return self._sqlite.fetchone(
-                    "SELECT * FROM event_reviews WHERE event_id=? "
-                    "ORDER BY reviewed_at DESC, rowid DESC LIMIT 1",
-                    (int(event_id),),
-                )
-            except sqlite3.Error as exc:
-                logger.warning("sanae_mem: get_event_review failed (%s)", type(exc).__name__)
-                return None
+    def _forget_owner(self) -> str:
+        try:
+            owner = str(self._runtime.owner_key or "")
+        except PermissionError:
+            owner = ""
+        if not owner:
+            raise PermissionError("forget requires a verified current owner")
+        return owner
 
-        def find_event_review(self, content_sha256: str, target: str) -> Optional[sqlite3.Row]:
-            """按（候选正文 hash，目标档）**纯读回**后端审核记录；取不到返回 None。
+    def tool_forget(self, args: Mapping[str, Any]) -> dict:
+        target = str(args.get("target") or "")
+        if target and target not in {"user", "memory"}:
+            raise ValueError("target must be user or memory")
+        owner = self._forget_owner()
+        event_id = args.get("id")
+        query = str(args.get("query") or "").strip()
+        if event_id is not None:
+            ids = [int(event_id)]
+        elif query:
+            ids = [
+                item["id"]
+                for item in self.search({"query": query, "top_k": 10}, internal=True)
+                if isinstance(item.get("id"), int)
+                and not isinstance(item.get("id"), bool)
+            ]
+        else:
+            raise ValueError("id or query is required")
+        db_ids = (
+            self._purge_matching_events(
+                "id IN (SELECT value FROM json_each(?))",
+                (json.dumps(ids),),
+                tombstone=True,
+                owner=owner,
+            )
+            if ids
+            else []
+        )
+        deleted = len(db_ids)
+        return {
+            "deleted": deleted,
+            "ids": db_ids,
+            "db_ids": db_ids,
+            "chroma_ids": [f"evt-{event_id}" for event_id in db_ids],
+            "blacklisted": deleted,
+            "target": target or None,
+        }
 
-            为什么需要它：宿主真实入口（`agent/inline_tool_executors.py::_memory`）把实际
-            `UserEvidence`／`PluginEventTarget` 传进 memory 工具，但**不透传 classification**；
-            重放一条来源已确认的提案时，只能按**确切候选正文＋目标档**回读后端是否真的保全过
-            这条候选的语义审核记录。这里只读、不生成、不新增调用；查到也**不等于**授权——
-            调用方还要逐项核验事件全文／版本／常驻 baseline（见宿主 `_long_term_evidence_guard`）。
+    def ensure_vectors(self) -> VectorCollection | None:
+        return self._vectors.ensure_vectors()
 
-            同一（正文，目标）有多条时取**最近一次**审核；旧基线的那条会在常驻 baseline 核验里
-            被挡下并要求重新审核。
-            """
-            assert self._sqlite.is_open
-            body = str(content_sha256 or "").strip()
-            tgt = str(target or "").strip()
-            if not body or not tgt:
-                return None
-            try:
-                return self._sqlite.fetchone(
-                    "SELECT * FROM event_reviews WHERE content_sha256=? AND target=? "
-                    "ORDER BY reviewed_at DESC, rowid DESC LIMIT 1",
-                    (body, tgt),
-                )
-            except sqlite3.Error as exc:
-                logger.warning("sanae_mem: find_event_review failed (%s)", type(exc).__name__)
-                return None
+    def current_collection(self) -> VectorCollection | None:
+        return self._vectors.current_collection()
+
+    def upsert_vector(
+        self,
+        event_id: int,
+        raw: str,
+        topic: str,
+        importance: float,
+        ts: str,
+        vector: list[float],
+    ) -> None:
+        self._vectors.upsert_vector(event_id, raw, topic, importance, ts, vector)
+
+    def delete_vectors(self, event_ids: Sequence[int]) -> None:
+        self._vectors.delete_vectors(event_ids)
+
+    def close(self) -> None:
+        self._vectors.close()
+
+    def recall_rows(
+        self,
+        now: datetime,
+        *,
+        read_owners: tuple[str, ...],
+        include_shared: bool,
+        topic: str,
+        created_after: str | None,
+        window_start: str | None,
+        include_dormant: bool,
+        include_expiring: bool,
+    ) -> list[sqlite3.Row]:
+        return self._recall.recall_rows(
+            now,
+            read_owners=read_owners,
+            include_shared=include_shared,
+            topic=topic,
+            created_after=created_after,
+            window_start=window_start,
+            include_dormant=include_dormant,
+            include_expiring=include_expiring,
+        )
+
+    def query_event_occurrences(self, event_ids: List[int]) -> dict:
+        return self._recall.query_event_occurrences(event_ids)
+
+    def tool_search(
+        self, args: Mapping[str, Any], *, authority: TurnAuthority
+    ) -> List[dict]:
+        return self._recall.tool_search(args, authority=authority)
+
+    def public_search(
+        self, args: Mapping[str, Any], *, access: TurnAuthority
+    ) -> List[dict]:
+        return self._recall.public_search(args, access=access)
+
+    def search(
+        self,
+        args: Mapping[str, Any],
+        internal: bool = False,
+        for_injection: bool = False,
+        explicit_history: bool = False,
+        *,
+        access: TurnAuthority | None = None,
+    ) -> List[dict]:
+        return self._recall.search(
+            args, internal, for_injection, explicit_history, access=access
+        )
+
+    def association_search(
+        self,
+        args: Mapping[str, Any],
+        *,
+        for_injection: bool,
+        explicit_history: bool,
+        access: TurnAuthority | None,
+    ) -> list[dict]:
+        return self._recall.association_search(
+            args,
+            for_injection=for_injection,
+            explicit_history=explicit_history,
+            access=access,
+        )

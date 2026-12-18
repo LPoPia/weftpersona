@@ -2,29 +2,53 @@ from __future__ import annotations
 
 import hashlib
 import json
+from functools import cache
 from pathlib import Path
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from ..infra.chat_scope import (
-    ChatScope as ChatScope,
     PRIVATE_CHAT_TYPES as PRIVATE_CHAT_TYPES,
+)
+from ..infra.chat_scope import (
     PUBLIC_CHAT_TYPES as PUBLIC_CHAT_TYPES,
+)
+from ..infra.chat_scope import (
+    ChatScope as ChatScope,
+)
+from ..infra.chat_scope import (
     chat_scope_for as chat_scope_for,
+)
+from ..infra.chat_scope import (
     current_chat_scope as current_chat_scope,
+)
+from ..infra.chat_scope import (
     in_public_interaction as in_public_interaction,
+)
+from ..infra.chat_scope import (
     scope_from_source_facts as scope_from_source_facts,
 )
-from ..infra.textutil import _owner_key
-
 from ..infra.event_fields import (
     PROCESSING_SOURCE_KEYS as PROCESSING_SOURCE_KEYS,
+)
+from ..infra.event_fields import (
     SELF_SUBJECT as SELF_SUBJECT,
+)
+from ..infra.event_fields import (
     parse_source as parse_source,
+)
+from ..infra.event_fields import (
     public_source_view as public_source_view,
+)
+from ..infra.event_fields import (
     source_identity as source_identity,
+)
+from ..infra.event_fields import (
     source_json as source_json,
+)
+from ..infra.event_fields import (
     source_view as source_view,
 )
+from ..infra.textutil import _owner_key
 
 # A multi-person scope keeps its own audience: not "public" (an approved open excerpt) and not
 # "private" (one verified owner).
@@ -66,12 +90,20 @@ def scope_account_key(scope: ChatScope) -> str:
     if scope.is_bot is True:
         return ""
     scoped = scope.platform in {"slack", "qq", "qqbot"}
-    return _owner_key(scope.platform, user_id=scope.actor, user_id_alt=scope.actor_alt,
-                      scope_id=scope.scope_id if scoped else "")
+    return _owner_key(
+        scope.platform,
+        user_id=scope.actor,
+        user_id_alt=scope.actor_alt,
+        scope_id=scope.scope_id if scoped else "",
+    )
 
 
 def resolve_chat_identity(
-    scope: Any, config: Any = None, *, connection: Any = None,
+    scope: Any,
+    config: Any = None,
+    *,
+    connection: Any = None,
+    include_history: bool = True,
 ) -> ChatIdentity:
     """Split person, private memory ownership and transport addressing for one trusted scope.
 
@@ -81,18 +113,44 @@ def resolve_chat_identity(
     nothing. A conflict or an unresolvable account scope yields a person label only: no private
     owner and no readable history in any private chat.
     """
-    if not isinstance(scope, ChatScope) or scope.visibility not in {"private", "public"}:
+    if not isinstance(scope, ChatScope) or scope.visibility not in {
+        "private",
+        "public",
+    }:
         return ChatIdentity()
     account = scope_account_key(scope)
     if not account:
         return ChatIdentity()
-    from .account_binding import maintainer_anchor, owner_decision, person_key, read_owners
+    from .account_binding import (
+        historical_owners,
+        maintainer_anchor,
+        normalize_profile,
+        owner_decision,
+        person_key,
+        read_mapping,
+    )
+
     anchor = maintainer_anchor(config)
+
+    @cache
+    def mapping():
+        return read_mapping(
+            config, connection=connection, profile=normalize_profile(scope.profile)
+        )
+
     # One decision for the whole turn: the same profile, actor pair and platform scope, read from
     # one effective mapping. A confirmed row for another owner returns no owner at all, so neither
     # ``account == anchor`` nor the legacy rule can hand this account the anchor back.
-    decision = owner_decision(scope.profile, scope.platform, scope.actor, scope.actor_alt,
-                              scope.scope_id, config=config, connection=connection, anchor=anchor)
+    decision = owner_decision(
+        scope.profile,
+        scope.platform,
+        scope.actor,
+        scope.actor_alt,
+        scope.scope_id,
+        config=config,
+        anchor=anchor,
+        load_mapping=mapping,
+    )
     bound = decision.owner
     if decision.blocked:
         # The mapping names this account for someone else, or an app-scoped account states no app:
@@ -103,14 +161,19 @@ def resolve_chat_identity(
         if scope.visibility != "private":
             # Recognized in a group: the person is known, no private text or write right travels.
             return ChatIdentity(person, "", (), True, account)
-        owners = read_owners(bound, config=config, connection=connection, profile=scope.profile)
-        return ChatIdentity(person, bound, tuple(sorted({bound, account, *owners})), True,
-                            account, bool(decision.fixed))
+        owners = historical_owners(bound, anchor, mapping()) if include_history else ()
+        return ChatIdentity(
+            person,
+            bound,
+            tuple(sorted({bound, account, *owners})),
+            True,
+            account,
+            bool(decision.fixed),
+        )
     person = person_key(account)
     if scope.visibility != "private":
         return ChatIdentity(person, "", (), False, account)
     return ChatIdentity(person, account, (account,), False, account)
-
 
 
 def is_self_scope(value: Any) -> bool:
@@ -126,8 +189,9 @@ def is_self_scope(value: Any) -> bool:
     return isinstance(scope, dict) and str(scope.get("kind") or "") == "self"
 
 
-def self_attribution(owner_key: str = "", *, fact_subject: Optional[str] = None
-                     ) -> Tuple[str, str, str, str]:
+def self_attribution(
+    owner_key: str = "", *, fact_subject: Optional[str] = None
+) -> Tuple[str, str, str, str]:
     """(experience_subject, fact_subject, involved_owner_keys, read_scope).
 
     A conversation or action is experienced by Sanae; a bound owner is an involved
@@ -143,11 +207,13 @@ def self_attribution(owner_key: str = "", *, fact_subject: Optional[str] = None
     owner = str(owner_key or "")
     fact = SELF_SUBJECT if fact_subject is None else str(fact_subject or "")
     involved = [owner] if owner else []
-    scope = ({"kind": "owner", "owner": owner} if owner
-             else {"kind": "self"})
-    return (SELF_SUBJECT, fact,
-            json.dumps(involved, ensure_ascii=False, sort_keys=True),
-            json.dumps(scope, ensure_ascii=False, sort_keys=True))
+    scope = {"kind": "owner", "owner": owner} if owner else {"kind": "self"}
+    return (
+        SELF_SUBJECT,
+        fact,
+        json.dumps(involved, ensure_ascii=False, sort_keys=True),
+        json.dumps(scope, ensure_ascii=False, sort_keys=True),
+    )
 
 
 def user_fact_attribution(owner_key: str) -> Tuple[str, str, str, str]:
@@ -155,92 +221,90 @@ def user_fact_attribution(owner_key: str) -> Tuple[str, str, str, str]:
     owner = str(owner_key or "")
     if not owner:
         return "", "", "", ""
-    return (f"owner:{owner}", f"owner:{owner}",
-            json.dumps([owner], ensure_ascii=False, sort_keys=True),
-            json.dumps({"kind": "owner", "owner": owner},
-                       ensure_ascii=False, sort_keys=True))
+    return (
+        f"owner:{owner}",
+        f"owner:{owner}",
+        json.dumps([owner], ensure_ascii=False, sort_keys=True),
+        json.dumps(
+            {"kind": "owner", "owner": owner}, ensure_ascii=False, sort_keys=True
+        ),
+    )
 
 
-def current_source_record(
-    *, maintainer: Optional[bool] = None, scope: Optional[ChatScope] = None,
-) -> Optional[Dict[str, str]]:
-    """The actual account/scope/profile behind this private turn.
-
-    The caller may pass the scope it already resolved from the trusted envelope; otherwise the
-    one current host envelope is read. ``author_id`` is the platform actor, never a person label.
-    """
-    current = current_chat_scope() if scope is None else scope
-    if maintainer is None or not isinstance(current, ChatScope) or not current.owner:
-        return None
-    return source_view({
-        "kind": "maintainer" if maintainer else "external_user",
-        "author_id": current.actor_alt or current.actor,
-        "platform": current.platform,
-        "ref": current.message_id,
-        "time": current.occurred_at,
-        "certainty": "verified",
-        "visibility": "private",
-        "scope_id": current.scope_id,
-        "profile": current.profile or "default",
-        "occurred_at": current.occurred_at,
-    })
-
-
-def group_source_record(
-    scope: ChatScope, *, paraphrase_ref: str = "",
-) -> Optional[Dict[str, str]]:
-    """The complete provenance of one utterance in a trusted multi-person scope.
-
-    The scene comes only from the already-resolved ``ChatScope`` (host envelope or admission
-    facts); prose, model output or a bare ID prefix never decides it. A one-to-one, unknown or
-    isolated scope returns ``None`` so no group provenance is invented. ``ref`` stays the message
-    that was said here, and ``paraphrase_ref`` locates the original utterance when this speaker is
-    only relaying it — a relay never becomes the quoted person's own statement.
-    """
-    if not isinstance(scope, ChatScope) or scope.visibility != "public":
-        return None
-    if not scope.platform or not scope.chat_id:
-        return None
-    return source_view({
-        "kind": "group_member",
+def _authored_source(scope: ChatScope, kind: str, visibility: str) -> dict[str, str]:
+    return {
+        "kind": kind,
         "author_id": scope.actor_alt or scope.actor,
         "platform": scope.platform,
         "ref": scope.message_id,
         "time": scope.occurred_at,
         "certainty": "verified",
-        "visibility": GROUP_SOURCE_VISIBILITY,
+        "visibility": visibility,
         "scope_id": scope.scope_id,
         "profile": scope.profile or "default",
         "occurred_at": scope.occurred_at,
-        "chat_id": scope.chat_id,
-        "thread_id": scope.thread_id,
-        "parent_chat_id": scope.parent_chat_id,
-        "thread_visibility": scope.thread_visibility,
-        "session_key": scope.session_key,
-        "paraphrase_ref": str(paraphrase_ref or ""),
-        "chat_type": scope.chat_type,
-        "reply_to_message_id": scope.reply_to_message_id,
-        "synthetic_reply_thread": "true" if scope.synthetic_reply_thread else "false",
-    })
+    }
 
 
-def is_maintainer_source(value: Any) -> bool:
-    """落库来源是否**明确**为维护者本人；空／unknown 一律 ``False``（不追认）。"""
-    record = parse_source(value)
-    return bool(record and record["kind"] == "maintainer")
+def current_source_record(
+    *,
+    maintainer: Optional[bool] = None,
+    scope: Optional[ChatScope] = None,
+) -> Optional[Dict[str, str]]:
+    current = current_chat_scope() if scope is None else scope
+    if maintainer is None or not isinstance(current, ChatScope) or not current.owner:
+        return None
+    kind = "maintainer" if maintainer else "external_user"
+    return source_view(_authored_source(current, kind, "private"))
 
 
-def source_notice(source: Dict[str, Any]) -> str:
+def group_source_record(
+    scope: ChatScope,
+    *,
+    paraphrase_ref: str = "",
+) -> Optional[Dict[str, str]]:
+    if (
+        not isinstance(scope, ChatScope)
+        or scope.visibility != "public"
+        or not scope.platform
+        or not scope.chat_id
+    ):
+        return None
+    return source_view(
+        {
+            **_authored_source(scope, "group_member", GROUP_SOURCE_VISIBILITY),
+            "chat_id": scope.chat_id,
+            "thread_id": scope.thread_id,
+            "parent_chat_id": scope.parent_chat_id,
+            "thread_visibility": scope.thread_visibility,
+            "session_key": scope.session_key,
+            "paraphrase_ref": str(paraphrase_ref or ""),
+            "chat_type": scope.chat_type,
+            "reply_to_message_id": scope.reply_to_message_id,
+            "synthetic_reply_thread": "true"
+            if scope.synthetic_reply_thread
+            else "false",
+        }
+    )
+
+
+def source_notice(source: Dict[str, Any], *, public: bool) -> str:
     record = source_view(source)
     for key in ("experience_subject", "fact_subject"):
         if source.get(key):
             record[key] = str(source[key])
     if record["kind"] in {"external_user", "video", "unknown"}:
         record["certainty"] = "unverified"
-    if record["visibility"] != "public" and in_public_interaction():
+    if public and record["visibility"] != "public":
         record = public_source_view(record)
-    encoded = json.dumps({k: v for k, v in record.items() if v}, ensure_ascii=False, sort_keys=True)
-    return "[Source provenance: " + encoded.replace("<", "\\u003c").replace(">", "\\u003e") + "]"
+    encoded = json.dumps(
+        {k: v for k, v in record.items() if v}, ensure_ascii=False, sort_keys=True
+    )
+    return (
+        "[Source provenance: "
+        + encoded.replace("<", "\\u003c").replace(">", "\\u003e")
+        + "]"
+    )
 
 
 def source_notices(text: str) -> list[str]:
@@ -253,8 +317,8 @@ def source_notices(text: str) -> list[str]:
         except ValueError:
             continue
         end = offset + length
-        if isinstance(value, dict) and text[end:end + 1] == "]":
-            result.append(text[start:end + 1])
+        if isinstance(value, dict) and text[end : end + 1] == "]":
+            result.append(text[start : end + 1])
             offset = end + 1
     return result
 
