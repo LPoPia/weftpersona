@@ -418,8 +418,8 @@ class ReadGate:
 
     def system_prompt_block(self, *, wake: TurnAuthority | None = None) -> str:
         if wake is not None:
-            memory_needed = True
-            user_needed = wake.wake_audience in {"private_owner", "no_outbound"}
+            memory_needed = wake.wake_audience in {"private_owner", "no_outbound"}
+            user_needed = memory_needed
             guidance = (
                 "我记着的小事与共享梗：需要回想过去、查自己经历或看之前攒下的梗与见闻时，可用只读工具 "
                 "sanae_mem_search 和 sanae_meme_search。"
@@ -428,7 +428,9 @@ class ReadGate:
             config = self._runtime.runtime_config()
             access = self._runtime.turn_authority(config=config)
             personal_cron = bool(access.cron_turn_id)
-            if access.public_interaction and not personal_cron:
+            if access.wake_audience == "public_clean" or (
+                access.public_interaction and not personal_cron
+            ):
                 return self._behavior_block()
             memory_needed = user_needed = False
             if access.scope.is_maintainer or personal_cron:

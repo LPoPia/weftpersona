@@ -55,9 +55,9 @@
 ### 3. 三路后台旁路、统一底座与异步画图
 以前为了防止把私聊内容带到公开场合，把她独自刷视频或半夜回想的提示词删得只剩一句话，结果像换了个人。
 
-现在所有后台活动统一走同一个底座组装函数（`build_sanae_wake_base`），完整保留她的性格、魂层、行为层、常驻记忆和自身只读记忆，只按场景精准切分权限：
+现在所有后台活动统一走同一个底座组装函数（`build_sanae_wake_base`），按场景精准切分加载范围与权限：私下活动（`private_owner`）与睡后回想（`no_outbound`）保留完整性格、魂层、行为层、常驻档案（`MEMORY.md` / `USER.md`）与心境视野；公开浏览（`public_clean`）保留角色人格、魂层、行为层与只读公共记忆检索，不加载 `USER.md`、`MEMORY.md` 与私聊心境/动态视野：
 - **私下活动（放空、主动问候、睡前晚安、画图回调）**：带着近期私聊前情运行；如果刚写好一句想发的话，发现你正好发来新消息，她会轻看一眼决定顺嘴接上还是安静收场，不会生硬打断你。
-- **公开浏览（刷视频）**：只切掉「私聊原文尾巴」和「别人的私事」，允许她只读翻查自己的记忆库和梗库，不能外发私聊也不能画图；看完视频的感受自然回流日常。
+- **公开浏览（刷视频）**：隔离「私聊原文尾巴」、个人档案（`USER.md` / `MEMORY.md`）与外发私聊能力，允许她只读翻查公共记忆库与梗库并使用受限公开配图工具（`image_generate` / `image_gen`）；看完视频的感受自然回流日常。
 - **睡后回想（完全不外发）**：只在整夜睡稳满 15 分钟（或凌晨 3:30 熬夜兜底）触发，白天打盹绝不触发。物理禁止外发和写库，只允许她按需翻查几步自己的旧记忆；把今晚的想法拆成「客观经历线索（送去缓冲筐核真，不把查出的旧事重复当今天新事）」和「可选的一句睡后余韵（温和带到明早醒来）」，再分别安排好明天的放空、逛视频和睡前时间（三项排程各自独立，一项失败不影响另两项）。
 - **后台异步画图**：聊天里或放空时画图会立刻转去后台慢慢画，不卡住当前对话，画图期间也不会突然入睡；进度只在视野里占一行，画完可靠回调送达（自主放空每天最多画 5 张防止跑飞）。
 
@@ -69,8 +69,8 @@
 
 | 位置 | 存什么 |
 |---|---|
-| `sanae-mem/sanae.db` | 唯一权威数据库（Schema `v12`）：事件、心境、印象、当日动态、承诺、视频、梗库、账号绑定、暂存缓冲区（`memory_staging`）、生物钟（`sleep_rhythm_state` 含 `sleep_kind` 与 `sleep_need_hours`）、睡后认领（`sleep_wake_claims` 含 `afterglow`）及全文索引。新库直建 `v12`，`v8–v11` 旧库首次可写打开自动升级。 |
-| `sanae-mem/chroma/` | 向量检索索引（`bge-small-zh-v1.5`），随时可从 `sanae.db` 重建；跨人匹配只用脱敏公共摘要。 |
+| `sanae-mem/sanae.db` | SQLite 数据库（Schema `v16`），保存事件、通用来源材料及其他认知状态。通用材料位于 `source_materials`；永久视频专库位于 `video_watches`。两库不复制内容、不互相引用；`source_experiences` 仅用 `(store_kind, target_id)` 指向所属记录。新库直建 `v16`，`v8–v15` 旧库首次可写打开时迁移；旧库首次只读时在当前连接中提供兼容视图，不改数据库文件。 |
+| `sanae-mem/models/bge-base-zh-v1.5/` | 本地编码模型（默认优先 `models/bge-base-zh-v1.5/`，兼容回退 `models/bge-small-zh-v1.5/`；更换编码模型后可用 `storage/reencode_events.py` 离线重编码）。按权限筛选后，直接对 SQLite 中的 `events.vec` 批量计算相似度。跨人共享事件仅对授权的 `shared_view` 重新编码。 |
 | `memories/MEMORY.md`、`memories/USER.md` | 常驻长期档案；经缓冲筐核真更新，满 45 天未触达自动归档并下沉回长期事件库。 |
 | `BEHAVIOR.md`、`SOUL.md` | 行为原则与主体内核，分别放在系统提示前段与最末尾。 |
 | `memory-archive/` | 删前冷归档目录（事件压缩、常驻退居、承诺销账均先落盘归档，失败则不删）。 |
@@ -86,3 +86,9 @@
 | 心境、印象与联想 | [`cognitive/turn.py`](../plugins/sanae_mem/cognitive/turn.py)、[`cognitive/impression.py`](../plugins/sanae_mem/cognitive/impression.py)、[`cognitive/state/bridge_recall.py`](../plugins/sanae_mem/cognitive/state/bridge_recall.py) | 当轮收集心境和记忆视野，送达后结算六轴与心里话，保留四类醒来体感、慢印象和联想 |
 | 遗忘、承诺、视频与梗 | [`storage/event_store.py`](../plugins/sanae_mem/storage/event_store.py)、[`domains/commitments.py`](../plugins/sanae_mem/domains/commitments.py)、[`domains/video_memory.py`](../plugins/sanae_mem/domains/video_memory.py)、[`domains/memes.py`](../plugins/sanae_mem/domains/memes.py) | 遗忘曲线与三阶坍缩、承诺 20 天自动归档、视频与梗库 |
 | 公共底座 | [`infra/auxiliary.py`](../plugins/sanae_mem/infra/auxiliary.py)、[`infra/atomic_io.py`](../plugins/sanae_mem/infra/atomic_io.py)、[`infra/clock.py`](../plugins/sanae_mem/infra/clock.py)、[`infra/status_store.py`](../plugins/sanae_mem/infra/status_store.py) | 三槽位模型路由与兜底、原子写入、04:00 睡眠日、组件健康状态 |
+
+### 4. 外部来源的通用接入
+
+任意已安装并绑定的来源插件都使用同一组接口：`ingest_source_material(payload, *, create_memory_event=False, importance=None)` 提交来源记录，`record_source_read(payload, *, receipt, turn_id, channel, shared_object_id='', public_excerpt='', verification=None)` 在真实阅读和可信回执确认后记录经历，`lookup_source_material(platform, source_object_id, *, store_kind='material', segment_id=None)` 按来源定位查复用，`get_source_detail(store_kind, target_id)` 按需读取详情。后台归档不等于阅读；未确认的材料不能写成已读经历。插件绑定提供来源身份和权限，平台适配器提交可信公开回执与实际证据，核心不按平台名分支。公开原始材料的核验证据须包含同一 `raw_locator` 和实际出现在材料正文中的连续原文；加工摘要不能充当原文核验。
+
+通用材料留在 `source_materials`，永久视频留在独立 `video_watches`；两库不复制内容、不互相引用。`source_experiences` 以 `(store_kind, target_id)` 指向唯一所属记录，同数值 ID 在两库中也互不相认。视频内容不会复制进通用库。详见 [`sanae_mem 插件接口`](../plugins/sanae_mem/README.md#5-external-source-contract)。

@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import sqlite3
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import (
@@ -29,6 +29,7 @@ from sanae_mem.governance.runtime_registry import (
 from .governance.source_context import current_chat_scope, self_attribution
 from .governance.turn_authority import source_intake_owner
 from .infra.contracts import EMPTY_MAPPING, empty_mapping, freeze_mapping, thaw_json
+from .infra.event_fields import SELF_SUBJECT
 from .infra.host_bridge import (
     current_chat_fields,
     get_hermes_home,
@@ -36,13 +37,10 @@ from .infra.host_bridge import (
     is_test_isolated_turn,
     load_plugin_config,
 )
-from .infra.source_descriptors import (
-    VIDEO_MEME_OCCURRENCE_KINDS,
-    verified_video_meme_origin,
-    web_locator,
-)
+from .infra.source_descriptors import web_locator
 from .infra.status_store import write_component_status
 from .infra.textutil import _bool
+from .storage.database import SOURCE_MATERIAL_CID_SQL
 
 if TYPE_CHECKING:
     from .runtime.provider import Runtime
@@ -89,9 +87,14 @@ class SourceMaterial:
     raw_locator: str | None = None
     title: str = ""
     extra_metadata: Mapping[str, Any] = field(default_factory=empty_mapping)
+    store_kind: str = "material"
+    segment_id: str = ""
 
     def __post_init__(self) -> None:
         values = {
+            "segment_id": str(
+                self.segment_id or self.extra_metadata.get("cid") or ""
+            ).strip(),
             "source_plugin": str(self.source_plugin or "").strip(),
             "source_object_id": str(self.source_object_id or "").strip(),
             "title": str(self.title or "").strip(),
@@ -118,6 +121,8 @@ class SourceMaterial:
         if extra_raw is not None and not isinstance(extra_raw, Mapping):
             raise TypeError("SourceMaterial extra_metadata must be a mapping")
         return cls(
+            store_kind=payload.get("store_kind", "material"),
+            segment_id=payload.get("segment_id") or "",
             source_plugin=payload.get("source_plugin") or "",
             platform=payload.get("platform") or "",
             material_kind=cast(
@@ -143,6 +148,8 @@ class SourceMaterial:
         return {item.name: getattr(self, item.name) for item in fields(SourceMaterial)}
 
     def validate(self) -> tuple[bool, str]:
+        if self.store_kind not in ("material", "video"):
+            return False, "invalid_store_kind"
         if not self.source_plugin:
             return False, "missing_source_plugin"
         if not self.platform:
@@ -176,6 +183,8 @@ class SourceIntakeVerdict:
     verbatim_eligible: bool = False
     linked_event_id: int | None = None
     curiosity: str = ""
+    store_kind: str = "material"
+    target_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
@@ -198,53 +207,36 @@ def classify_material_credibility(material: SourceMaterial) -> CredibilityDecisi
     return CredibilityDecision("unverified_external", False, False)
 
 
-def _video_meme_evidence(material: SourceMaterial) -> bool:
-    if material.processing_type != "video_meme_evidence":
-        return False
-    if (
-        material.material_kind != "processed"
-        or material.privacy_scope != "public"
-        or not material.title.strip()
-        or not verified_video_meme_origin(
-            material.platform,
-            material.source_plugin,
-            material.source_object_id,
-            material.raw_locator or "",
-        )
-    ):
-        raise ValueError("untrusted_video_meme_route")
+def _term_supported(material: SourceMaterial) -> bool:
     meta = material.extra_metadata
-    kind = str(meta.get("occurrence_kind") or "").strip().lower()
-    occurrence_quote = str(meta.get("occurrence_quote") or "")
-    meaning = str(meta.get("meaning") or "").strip()
-    verification_url = str(meta.get("verification_url") or "").strip()
-    verification_text = str(meta.get("verification_text") or "")
-    verification_quote = str(meta.get("verification_quote") or "")
-    occurrence_supported = (
-        material.title in occurrence_quote and occurrence_quote in material.content
-    )
-    valid_url = web_locator(verification_url)
-    if material.processing_version == "2":
-        definition_supplied = (
-            material.title != verification_quote.strip()
-            and len(verification_quote) <= 240
-        )
-    else:
-        definition_supplied = meaning in verification_quote
-    verification_supported = bool(
-        valid_url
-        and verification_quote
-        and material.title in verification_quote
-        and definition_supplied
-        and verification_quote in verification_text
-    )
+    occurrence = str(meta.get("occurrence_quote") or "")
+    definition = str(meta.get("verification_quote") or "")
+    locator = str(meta.get("verification_url") or "").strip()
     return bool(
-        kind in VIDEO_MEME_OCCURRENCE_KINDS
-        and meaning
-        and occurrence_supported
-        and verification_supported
+        str(meta.get("meaning") or "").strip()
+        and material.title in occurrence
+        and occurrence in material.content
+        and web_locator(locator)
+        and locator != material.raw_locator
+        and material.title in definition
+        and material.title != definition.strip()
+        and len(definition) <= 240
+        and definition in str(meta.get("verification_text") or "")
         and not str(meta.get("uncertainty") or "").strip()
     )
+
+
+class SourceRevoked(Exception):
+    """Raised inside the transaction to roll back a revoked plugin's writes."""
+
+
+@dataclass(frozen=True)
+class ConfirmedRead:
+    receipt: str
+    channel: str
+    shared_object_id: str
+    public_excerpt: str
+    turn_id: str
 
 
 def build_material_source_context(
@@ -260,7 +252,7 @@ def build_material_source_context(
     certainty = (
         "derived_processed"
         if material.material_kind == "processed"
-        else ("observed" if credibility == "verified_raw" else "unverified")
+        else ("verified_raw" if credibility == "verified_raw" else "unverified")
     )
     visibility = "public" if material.privacy_scope == "public" else "private"
     return {
@@ -290,6 +282,9 @@ def ingest_source_material(
     allow_unbound_session: bool = False,
     allow_private_wake_archive: bool = False,
     allow_public_browse_archive: bool = False,
+    owner_key: str | None = None,
+    is_active: Callable[[], bool] | None = None,
+    read: ConfirmedRead | None = None,
 ) -> SourceIntakeVerdict:
     """Validate, govern, and persist one ``SourceMaterial`` inside ``provider``."""
     if not isinstance(material, SourceMaterial):
@@ -316,43 +311,24 @@ def ingest_source_material(
     if provider.shadow_enabled():
         return SourceIntakeVerdict(False, reason="provider_shadow_mode")
 
-    if allow_private_wake_archive and allow_public_browse_archive:
+    bound = (
+        authorized_source_plugin is not None or trusted_background_plugin is not None
+    )
+    if bound and (not is_active or not is_active()):
         return SourceIntakeVerdict(False, reason="untrusted_intake_route")
-    if allow_private_wake_archive and (
+    if read and (
+        authorized_source_plugin is None or owner_key is None or create_memory_event
+    ):
+        return SourceIntakeVerdict(False, reason="untrusted_intake_route")
+    if material.store_kind == "video" and not read:
+        return SourceIntakeVerdict(False, reason="unconfirmed_read")
+    if (allow_private_wake_archive or allow_public_browse_archive) and (
         create_memory_event
         or authorized_source_plugin is None
         or trusted_background_plugin is not None
+        or (allow_public_browse_archive and material.privacy_scope != "public")
     ):
         return SourceIntakeVerdict(False, reason="untrusted_intake_route")
-    if allow_public_browse_archive and (
-        material.privacy_scope != "public"
-        or create_memory_event
-        or authorized_source_plugin is None
-        or trusted_background_plugin is not None
-    ):
-        return SourceIntakeVerdict(False, reason="untrusted_intake_route")
-
-    fields = current_chat_fields()
-    if (
-        fields is not None
-        and fields.restricted_audience
-        and not (
-            trusted_background_plugin is None
-            and provider.agent_context == "cron"
-            and (
-                (
-                    allow_private_wake_archive
-                    and fields.restricted_audience == "private_owner"
-                )
-                or (
-                    allow_public_browse_archive
-                    and fields.restricted_audience == "public_clean"
-                )
-            )
-        )
-    ):
-        return SourceIntakeVerdict(False, reason="untrusted_intake_route")
-
     if trusted_background_plugin is not None:
         clean_plugin = trusted_background_plugin.strip()
         if (
@@ -361,219 +337,169 @@ def ingest_source_material(
             or create_memory_event
         ):
             return SourceIntakeVerdict(False, reason="untrusted_intake_route")
-        if material.processing_type == "video_meme_evidence":
-            return SourceIntakeVerdict(False, reason="untrusted_video_meme_route")
 
-    if authorized_source_plugin is not None:
-        clean_auth = authorized_source_plugin.strip()
-        if not clean_auth or material.source_plugin != clean_auth:
-            reason = (
-                "untrusted_video_meme_route"
-                if material.processing_type == "video_meme_evidence"
-                else "untrusted_intake_route"
-            )
-            return SourceIntakeVerdict(False, reason=reason)
+    if authorized_source_plugin is not None and (
+        not authorized_source_plugin
+        or material.source_plugin != authorized_source_plugin
+    ):
+        return SourceIntakeVerdict(False, reason="untrusted_intake_route")
 
-    try:
-        confirmed_meme = _video_meme_evidence(material)
-    except ValueError as exc:
-        return SourceIntakeVerdict(False, reason=str(exc))
-
-    credibility, _, verbatim_eligible = classify_material_credibility(material)
-
-    extras = thaw_json(material.extra_metadata)
-    identity = material.content
-    if material.processing_type == "video_meme_evidence":
-        create_memory_event = False
-        extras["evidence_status"] = "confirmed" if confirmed_meme else "uncertain"
-        identity = json.dumps(
-            [material.title, material.content, extras],
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-    content_sha = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-    ingested_at = datetime.now().astimezone().isoformat()
-    extra_json = json.dumps(extras, ensure_ascii=False, sort_keys=True)
-
-    linked_event_id: int | None = None
-    existing_sql = """SELECT id, linked_event_id, extra_metadata FROM source_materials
-               WHERE owner_key = :owner_key
-                 AND source_plugin = :source_plugin
-                 AND platform = :platform
-                 AND source_object_id = :source_object_id
-                 AND material_kind = :material_kind
-                 AND COALESCE(processing_type, '') = :match_processing_type
-                 AND content_sha256 = :content_sha256"""
-    columns = material.to_dict()
-    columns.update(
-        session_id=session_id,
-        credibility=credibility,
-        verbatim_eligible=int(verbatim_eligible),
-        content_sha256=content_sha,
-        extra_metadata=extra_json,
-        ingested_at=ingested_at,
-        match_processing_type=material.processing_type or "",
-    )
-
-    def _already_ingested_verdict(
-        conn: sqlite3.Connection, existing_row: Any
-    ) -> SourceIntakeVerdict:
-        if extras.get("delivery_id") and (
-            extras.get("cid") or extras.get("reused_video_watch")
-        ):
-            try:
-                old_metadata = json.loads(existing_row[2] or "{}")
-            except (TypeError, ValueError):
-                old_metadata = {}
-            if not isinstance(old_metadata, dict):
-                old_metadata = {}
-            fields = ("cid", "delivery_id", "reused_video_watch")
-            deliveries = list(old_metadata.get("video_deliveries") or [])
-            if old_metadata.get("delivery_id"):
-                initial = {key: old_metadata.get(key) for key in fields}
-                if initial not in deliveries:
-                    deliveries.append(initial)
-            marker = {key: extras.get(key) for key in fields}
-            if marker not in deliveries:
-                deliveries.append(marker)
-                old_metadata["video_deliveries"] = deliveries
-                conn.execute(
-                    "UPDATE source_materials SET extra_metadata=? WHERE id=?",
-                    (
-                        json.dumps(old_metadata, ensure_ascii=False, sort_keys=True),
-                        int(existing_row[0]),
-                    ),
-                )
-        return SourceIntakeVerdict(
-            ok=True,
-            reason="already_ingested",
-            material_id=int(existing_row[0]),
-            deduplicated=True,
-            credibility=credibility,
-            user_md_eligible=False,
-            verbatim_eligible=verbatim_eligible,
-            linked_event_id=int(existing_row[1])
-            if existing_row[1] is not None
-            else None,
-        )
-
-    curiosity = ""
-    curiosity_hint = str(extras.get("curiosity_candidate") or "").strip()
-    post_commit_actions: list[Callable[[], None]] = []
+    actions: list[Callable[[], None]] = []
+    observed_at = datetime.now().astimezone().isoformat()
     with provider.sqlite.locked():
-        with provider.sqlite.transaction() as conn:
-            owner_key = source_intake_owner(
-                provider,
-                conn,
-                background_plugin=trusted_background_plugin,
-                allow_unbound_session=allow_unbound_session,
-                allow_private_wake_archive=allow_private_wake_archive,
-                allow_public_browse_archive=allow_public_browse_archive,
-            )
-            if not owner_key:
-                return SourceIntakeVerdict(False, reason="untrusted_intake_route")
-            curiosity_profile = (
-                provider.daily_profile_key
-                if curiosity_hint
-                and owner_key == provider.daily_owner_key
-                and trusted_background_plugin is None
-                and not allow_private_wake_archive
-                and not allow_public_browse_archive
-                else ""
-            )
-            columns["owner_key"] = owner_key
-            existing = conn.execute(existing_sql, columns).fetchone()
-            if existing is not None:
-                return _already_ingested_verdict(conn, existing)
-
-            if create_memory_event:
-                src_ctx = build_material_source_context(
-                    material, credibility=credibility
+        try:
+            with provider.sqlite.transaction() as conn:
+                owner = source_intake_owner(
+                    provider,
+                    conn,
+                    background_plugin=trusted_background_plugin,
+                    allow_unbound_session=allow_unbound_session,
+                    allow_private_wake_archive=allow_private_wake_archive,
+                    allow_public_browse_archive=allow_public_browse_archive,
+                    read_owner=owner_key if read else None,
                 )
-                fact_subject = f"external:{material.platform}"
-                exp_subj, fact_subj, involved, read_scope = self_attribution(
-                    owner_key if material.privacy_scope != "public" else "",
-                    fact_subject=fact_subject,
-                )
-                prefix = (
-                    f"[初步加工·{material.processing_type}] "
-                    if material.material_kind == "processed"
-                    else f"[原始材料·{material.platform}] "
-                )
-                title_head = f"《{material.title}》：" if material.title else ""
-                event_body = f"{prefix}{title_head}{material.content}"[:600]
-                linked_event_id = provider.ingest.write_event(
-                    event_body,
-                    session_id or "source_intake",
-                    importance=importance if importance is not None else 0.55,
-                    owner_key=owner_key,
-                    source="explicit",
-                    source_context=src_ctx,
-                    experience_subject=exp_subj,
-                    fact_subject=fact_subj,
-                    involved_owner_keys=involved,
-                    read_scope=read_scope,
-                    defer_post_commit=post_commit_actions,
-                )
-
-            columns["linked_event_id"] = linked_event_id
-            cursor = conn.execute(
-                """INSERT INTO source_materials (
-                    owner_key, session_id, source_plugin, platform, source_object_id,
-                    material_kind, author, occurred_at, collected_at, privacy_scope,
-                    processing_type, processing_version, raw_locator, credibility,
-                    user_md_eligible, verbatim_eligible, title, content, content_sha256,
-                    extra_metadata, linked_event_id, ingested_at
-                ) VALUES (
-                    :owner_key, :session_id, :source_plugin, :platform, :source_object_id,
-                    :material_kind, :author, :occurred_at, :collected_at, :privacy_scope,
-                    :processing_type, :processing_version, :raw_locator, :credibility,
-                    0, :verbatim_eligible, :title, :content, :content_sha256,
-                    :extra_metadata, :linked_event_id, :ingested_at
-                )""",
-                columns,
-            )
-            assert cursor.lastrowid is not None
-            material_id = int(cursor.lastrowid)
-            if confirmed_meme:
-                meaning = str(extras.get("meaning") or "").strip()
-                conn.execute(
-                    """INSERT INTO meme_records (
-                         title, meaning, aliases, source, source_ref, source_time,
-                         created_at, updated_at, owner_key, session_id, tier,
-                         visibility_scope, evidence_status, source_material_id
-                       ) SELECT :title, :meaning, '[]', :source_plugin, :source_ref, :source_time,
-                                :ingested_at, :ingested_at, :owner_key, :session_id,
-                                'eye_familiar', 'public', 'confirmed', :material_id
-                         WHERE NOT EXISTS (
-                             SELECT 1 FROM meme_records WHERE title=:title AND meaning=:meaning
-                               AND tier='eye_familiar' AND visibility_scope='public'
-                         )""",
-                    {
-                        **columns,
-                        "meaning": meaning,
-                        "source_ref": material.raw_locator or "",
-                        "source_time": material.occurred_at or "",
-                        "material_id": material_id,
-                    },
-                )
-        for action in post_commit_actions:
+                if (
+                    owner is None
+                    or (
+                        not owner
+                        and (
+                            material.privacy_scope != "public"
+                            or (not read and not allow_public_browse_archive)
+                        )
+                    )
+                    or (owner_key is not None and owner_key != owner)
+                    or (is_active and not is_active())
+                ):
+                    return SourceIntakeVerdict(False, reason="untrusted_intake_route")
+                identity: tuple[str, ...] = ()
+                if read:
+                    scope = self_attribution(owner)[3]
+                    if material.store_kind == "video":
+                        scope = json.dumps(
+                            {"kind": "self"}
+                            if material.privacy_scope == "public"
+                            else {"kind": "owner", "owner": owner},
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                    identity = (
+                        material.store_kind,
+                        material.source_plugin,
+                        material.platform,
+                        material.source_object_id,
+                        material.segment_id,
+                        owner,
+                        scope,
+                        read.receipt,
+                    )
+                    prior = conn.execute(
+                        """SELECT target_id,cid,owner_key,read_scope FROM source_experiences
+                           WHERE store_kind=? AND source_plugin=? AND platform=? AND source_object_id=?
+                             AND receipt=?""",
+                        (
+                            material.store_kind,
+                            material.source_plugin,
+                            material.platform,
+                            material.source_object_id,
+                            read.receipt,
+                        ),
+                    ).fetchone()
+                    if prior:
+                        if tuple(prior[1:]) != (material.segment_id, owner, scope):
+                            return SourceIntakeVerdict(
+                                False, reason="receipt_scope_mismatch"
+                            )
+                        return SourceIntakeVerdict(
+                            True,
+                            reason="replayed",
+                            deduplicated=True,
+                            store_kind=material.store_kind,
+                            target_id=prior[0],
+                            material_id=prior[0]
+                            if material.store_kind == "material"
+                            else None,
+                        )
+                if material.store_kind == "video":
+                    assert read is not None
+                    result = provider.video_memory.store_material(
+                        material,
+                        owner_key=owner,
+                        public_excerpt=read.public_excerpt,
+                        observed_at=observed_at,
+                        post_commit=actions,
+                    )
+                else:
+                    result = _store_material(
+                        provider,
+                        conn,
+                        material,
+                        owner_key=owner,
+                        create_memory_event=create_memory_event,
+                        importance=importance,
+                        registered=authorized_source_plugin is not None,
+                        post_commit_actions=actions,
+                        ingested_at=observed_at,
+                    )
+                if not result.ok:
+                    return result
+                if read:
+                    conn.execute(
+                        """INSERT INTO source_experiences
+                           (store_kind,source_plugin,platform,source_object_id,cid,owner_key,
+                            read_scope,receipt,observed_at,channel,actor,recommended_by,author,target_id,
+                            session_id,turn_id)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            *identity,
+                            observed_at,
+                            read.channel,
+                            SELF_SUBJECT,
+                            owner
+                            if read.channel == "private_chat"
+                            and read.shared_object_id == material.source_object_id
+                            else "",
+                            material.author or "",
+                            result.target_id,
+                            session_id,
+                            read.turn_id,
+                        ),
+                    )
+                if is_active and not is_active():
+                    raise SourceRevoked
+        except SourceRevoked:
+            return SourceIntakeVerdict(False, reason="untrusted_intake_route")
+        for action in actions:
             action()
 
+        curiosity_hint = str(
+            material.extra_metadata.get("curiosity_candidate") or ""
+        ).strip()
+        curiosity_profile = (
+            provider.daily_profile_key
+            if curiosity_hint
+            and not read
+            and not result.deduplicated
+            and owner == provider.daily_owner_key
+            and trusted_background_plugin is None
+            and not allow_private_wake_archive
+            and not allow_public_browse_archive
+            else ""
+        )
         if curiosity_profile:
             try:
                 from .infra.clock import sleep_day_iso
                 from .infra.event_fields import KIND_THREAD
 
-                slot_seed = material.source_object_id or content_sha[:12]
+                slot_seed = material.source_object_id or str(result.target_id)
                 entry_id = provider.daily_context.open_daily_entry(
-                    owner_key=owner_key,
+                    owner_key=owner,
                     profile_key=curiosity_profile,
                     kind=KIND_THREAD,
                     slot=f"intake:{material.platform}:{slot_seed[:24]}",
                     text=curiosity_hint[:120],
                     opened_on=sleep_day_iso(),
-                    now=ingested_at,
+                    now=observed_at,
                 )
             except (OSError, sqlite3.Error) as exc:
                 curiosity = "failed"
@@ -592,6 +518,163 @@ def ingest_source_material(
             else:
                 curiosity = "stored" if entry_id is not None else "skipped"
 
+            return replace(result, curiosity=curiosity)
+    return result
+
+
+def _store_material(
+    provider: Runtime,
+    conn: sqlite3.Connection,
+    material: SourceMaterial,
+    *,
+    owner_key: str,
+    create_memory_event: bool,
+    importance: float | None,
+    registered: bool,
+    post_commit_actions: list[Callable[[], None]],
+    ingested_at: str,
+) -> SourceIntakeVerdict:
+    session_id = provider.session_id
+    term = (
+        "occurrence_quote" in material.extra_metadata
+        and "meaning" in material.extra_metadata
+    )
+    if term and (
+        not registered
+        or material.material_kind != "processed"
+        or material.privacy_scope != "public"
+        or not material.title
+        or not material.source_object_id
+        or not web_locator(material.raw_locator or "")
+    ):
+        return SourceIntakeVerdict(False, reason="untrusted_term_evidence")
+    confirmed_meme = term and _term_supported(material)
+    credibility, _, verbatim_eligible = classify_material_credibility(material)
+
+    extras = thaw_json(material.extra_metadata)
+    identity = material.content
+    if material.segment_id:
+        extras["cid"] = material.segment_id
+    if term:
+        create_memory_event = False
+        extras["evidence_status"] = "confirmed" if confirmed_meme else "uncertain"
+        identity = json.dumps(
+            [material.title, material.content, extras],
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    content_sha = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    extra_json = json.dumps(extras, ensure_ascii=False, sort_keys=True)
+
+    linked_event_id: int | None = None
+    existing_sql = f"""SELECT id, linked_event_id FROM source_materials
+               WHERE owner_key = :owner_key
+                 AND source_plugin = :source_plugin
+                 AND platform = :platform
+                 AND source_object_id = :source_object_id
+                 AND material_kind = :material_kind
+                 AND COALESCE(processing_type, '') = :match_processing_type
+                 AND privacy_scope = :privacy_scope
+                 AND COALESCE(processing_version, '') = COALESCE(:processing_version, '')
+                 AND {SOURCE_MATERIAL_CID_SQL} = COALESCE(CAST(json_extract(:extra_metadata, '$.cid') AS TEXT), '')
+                 AND content_sha256 = :content_sha256"""
+    columns = material.to_dict()
+    columns.update(
+        session_id=session_id,
+        credibility=credibility,
+        verbatim_eligible=int(verbatim_eligible),
+        content_sha256=content_sha,
+        extra_metadata=extra_json,
+        ingested_at=ingested_at,
+        match_processing_type=material.processing_type or "",
+    )
+
+    columns["owner_key"] = owner_key
+    existing_row = conn.execute(existing_sql, columns).fetchone()
+    if existing_row is not None:
+        return SourceIntakeVerdict(
+            ok=True,
+            reason="already_ingested",
+            material_id=int(existing_row[0]),
+            target_id=int(existing_row[0]),
+            deduplicated=True,
+            credibility=credibility,
+            user_md_eligible=False,
+            verbatim_eligible=verbatim_eligible,
+            linked_event_id=int(existing_row[1])
+            if existing_row[1] is not None
+            else None,
+        )
+
+    if create_memory_event:
+        src_ctx = build_material_source_context(material, credibility=credibility)
+        fact_subject = f"external:{material.platform}"
+        exp_subj, fact_subj, involved, read_scope = self_attribution(
+            owner_key,
+            fact_subject=fact_subject,
+        )
+        prefix = (
+            f"[初步加工·{material.processing_type}] "
+            if material.material_kind == "processed"
+            else f"[原始材料·{material.platform}] "
+        )
+        title_head = f"《{material.title}》：" if material.title else ""
+        event_body = f"{prefix}{title_head}{material.content}"[:600]
+        linked_event_id = provider.ingest.write_event(
+            event_body,
+            session_id or "source_intake",
+            importance=importance if importance is not None else 0.55,
+            owner_key=owner_key,
+            source="explicit",
+            source_context=src_ctx,
+            experience_subject=exp_subj,
+            fact_subject=fact_subj,
+            involved_owner_keys=involved,
+            read_scope=read_scope,
+            defer_post_commit=post_commit_actions,
+        )
+
+    columns["linked_event_id"] = linked_event_id
+    cursor = conn.execute(
+        """INSERT INTO source_materials (
+            owner_key, session_id, source_plugin, platform, source_object_id,
+            material_kind, author, occurred_at, collected_at, privacy_scope,
+            processing_type, processing_version, raw_locator, credibility,
+            user_md_eligible, verbatim_eligible, title, content, content_sha256,
+            extra_metadata, linked_event_id, ingested_at
+        ) VALUES (
+            :owner_key, :session_id, :source_plugin, :platform, :source_object_id,
+            :material_kind, :author, :occurred_at, :collected_at, :privacy_scope,
+            :processing_type, :processing_version, :raw_locator, :credibility,
+            0, :verbatim_eligible, :title, :content, :content_sha256,
+            :extra_metadata, :linked_event_id, :ingested_at
+        )""",
+        columns,
+    )
+    assert cursor.lastrowid is not None
+    material_id = int(cursor.lastrowid)
+    if confirmed_meme:
+        meaning = str(extras.get("meaning") or "").strip()
+        conn.execute(
+            """INSERT INTO meme_records (
+                 title, meaning, aliases, source, source_ref, source_time,
+                 created_at, updated_at, owner_key, session_id, tier,
+                 visibility_scope, evidence_status, source_material_id
+               ) SELECT :title, :meaning, '[]', :source_plugin, :source_ref, :source_time,
+                        :ingested_at, :ingested_at, :owner_key, :session_id,
+                        'eye_familiar', 'public', 'confirmed', :material_id
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM meme_records WHERE title=:title AND meaning=:meaning
+                       AND tier='eye_familiar' AND visibility_scope='public'
+                 )""",
+            {
+                **columns,
+                "meaning": meaning,
+                "source_ref": material.raw_locator or "",
+                "source_time": material.occurred_at or "",
+                "material_id": material_id,
+            },
+        )
     return SourceIntakeVerdict(
         ok=True,
         reason="stored",
@@ -601,7 +684,7 @@ def ingest_source_material(
         user_md_eligible=False,
         verbatim_eligible=verbatim_eligible,
         linked_event_id=linked_event_id,
-        curiosity=curiosity,
+        target_id=material_id,
     )
 
 
@@ -633,12 +716,18 @@ def ingest_trusted_plugin_material(
     *,
     plugin_id: str,
     hermes_home_path: Path,
+    is_active: Callable[[], bool],
 ) -> dict[str, Any]:
     """Archive-only source intake for a host-registered background plugin handle."""
     plugin = plugin_id.strip()
     if not plugin:
         return SourceIntakeVerdict(False, reason="untrusted_intake_route").to_dict()
-    return _submit(material, home=hermes_home_path.resolve(), background_plugin=plugin)
+    return _submit(
+        material,
+        home=hermes_home_path.resolve(),
+        background_plugin=plugin,
+        is_active=is_active,
+    )
 
 
 def _submit(
@@ -649,11 +738,16 @@ def _submit(
     create_memory_event: bool = False,
     importance: float | None = None,
     background_plugin: str | None = None,
+    is_active: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     if is_test_isolated_turn(session_id or None):
         return SourceIntakeVerdict(False, reason="test_session_isolated").to_dict()
 
     with hermes_home_scope(home):
+        fields = current_chat_fields()
+        if fields and fields.restricted_audience:
+            # Only a session-bound source can obtain the wake's independent writer.
+            return SourceIntakeVerdict(False, reason="untrusted_intake_route").to_dict()
         chat = current_chat_scope()
         session = str(session_id or chat.session_id).strip()
         if session and background_plugin is None:
@@ -695,5 +789,6 @@ def _submit(
                 create_memory_event=create_memory_event,
                 importance=importance,
                 trusted_background_plugin=background_plugin,
+                is_active=is_active,
                 allow_unbound_session=not session,
             ).to_dict()

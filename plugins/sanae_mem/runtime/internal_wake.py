@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
-from collections.abc import Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Collection, Mapping, Sequence
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from os import environ
 from pathlib import Path
@@ -55,11 +56,11 @@ from ..governance.turn_authority import (
 from ..infra import host_bridge
 from ..infra.atomic_io import file_lock
 from ..infra.chat_scope import ChatScope
-from ..infra.clock import sleep_day_date, sleep_day_iso
+from ..infra.clock import shanghai_datetime, sleep_day_date, sleep_day_iso
 from ..infra.status_store import write_component_status
 from ..infra.textutil import _bool
 from ..storage.background_tasks import BackgroundTasks, submit_background_job
-from ..storage.database import read_sleep_rhythm
+from ..storage.database import connect_readonly, read_sleep_rhythm
 from .scheduled import (
     CronOccurrence,
     bound_runtime_config,
@@ -98,6 +99,175 @@ class AutonomousImageAuthority:
 _autonomous_image: ContextVar[AutonomousImageAuthority | None] = ContextVar(
     "vivemind_autonomous_image", default=None
 )
+
+_DETACHED_HANDOFF_TTL_SECONDS = 3600.0
+
+
+@dataclass
+class _DetachedHandoff:
+    tools: tuple[dict[str, Any], ...]
+    claimed: bool = False
+
+
+_handoff_lock = Lock()
+_detached_handoffs: dict[tuple[Path, str, str], _DetachedHandoff] = {}
+_delivery_owned_turns: dict[tuple[Path, str], float] = {}
+
+
+def _prune_delivery_owned_turns(now: float) -> None:
+    cutoff = now - _DETACHED_HANDOFF_TTL_SECONDS
+    for key, stamp in list(_delivery_owned_turns.items()):
+        if stamp < cutoff:
+            del _delivery_owned_turns[key]
+
+
+def begin_detached_handoff(
+    home: Path,
+    session_id: str,
+    delivery_id: str,
+    tool_results: Sequence[Mapping[str, Any]],
+) -> None:
+    """Attach verified tool/image evidence for a synchronous detached receipt."""
+    if not session_id or not delivery_id:
+        return
+    key = (home.resolve(), session_id, delivery_id)
+    frozen = tuple(dict(item) for item in tool_results)
+    with _handoff_lock:
+        _detached_handoffs[key] = _DetachedHandoff(frozen)
+
+
+def peek_detached_evidence(
+    home: Path, session_id: str, delivery_id: str
+) -> tuple[dict[str, Any], ...]:
+    key = (home.resolve(), session_id, delivery_id)
+    with _handoff_lock:
+        handoff = _detached_handoffs.get(key)
+        return tuple(dict(item) for item in handoff.tools) if handoff else ()
+
+
+def mark_detached_claimed(home: Path, session_id: str, delivery_id: str) -> None:
+    resolved = home.resolve()
+    now = monotonic()
+    with _handoff_lock:
+        _prune_delivery_owned_turns(now)
+        if delivery_id:
+            _delivery_owned_turns[(resolved, delivery_id)] = now
+        if session_id and delivery_id:
+            if handoff := _detached_handoffs.get((resolved, session_id, delivery_id)):
+                handoff.claimed = True
+
+
+def finish_detached_handoff(home: Path, session_id: str, delivery_id: str) -> bool:
+    key = (home.resolve(), session_id, delivery_id)
+    with _handoff_lock:
+        handoff = _detached_handoffs.pop(key, None)
+        return handoff.claimed if handoff is not None else False
+
+
+def is_delivery_owned_turn(home: Path, turn_id: str) -> bool:
+    if not turn_id:
+        return False
+    now = monotonic()
+    with _handoff_lock:
+        _prune_delivery_owned_turns(now)
+        return (home.resolve(), turn_id) in _delivery_owned_turns
+
+
+def is_detached_delivery_turn(
+    home: Path,
+    turn_id: str,
+    *,
+    message_ids: Collection[str] = (),
+) -> bool:
+    """Return True when the host detached_delivery ledger records *turn_id* as claimed or delivered."""
+    if not turn_id:
+        return False
+    db_path = home.resolve() / "detached_delivery.db"
+    if not db_path.is_file():
+        return False
+    try:
+        with closing(connect_readonly(db_path)) as conn:
+            row = conn.execute(
+                "SELECT status, message_id FROM detached_delivery WHERE delivery_id=?",
+                (turn_id,),
+            ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return False
+        logger.warning(
+            "sanae_mem: detached_delivery ledger read failed (%s)", type(exc).__name__
+        )
+        return False
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning(
+            "sanae_mem: detached_delivery ledger read failed (%s)", type(exc).__name__
+        )
+        return False
+    if row is None:
+        return False
+    status = str(row["status"] or "")
+    if status in {"sending", "unknown"}:
+        return True
+    if status == "delivered":
+        recorded_id = str(row["message_id"] or "")
+        return not (message_ids and recorded_id and recorded_id not in message_ids)
+    return False
+
+
+def detached_image_evidence(home: Path, delivery_id: str) -> tuple[dict[str, Any], ...]:
+    """Read persisted image metadata when a detached receipt arrives without an active handoff."""
+    if not delivery_id.startswith("image:"):
+        return ()
+    from hermes_host_contracts import get_background_image
+
+    task = get_background_image(home, delivery_id.removeprefix("image:"))
+    if task is None or not task.path:
+        return ()
+    return (_image_tool_evidence(task, delivery_id),)
+
+
+def _image_tool_evidence(task: BackgroundImageTask, delivery_id: str) -> dict[str, Any]:
+    return {
+        "name": "image_generate",
+        "tool_call_id": delivery_id,
+        "turn_id": delivery_id,
+        "ok": True,
+        "success": True,
+        "status": "delivered",
+        "content": json.dumps(
+            {
+                "ok": True,
+                "success": True,
+                "status": "delivered",
+                "image": task.path,
+                "summary": f"后台画图已完成并已实际送达对方。题意：{task.prompt[:400]}",
+            },
+            ensure_ascii=False,
+        ),
+    }
+
+
+def merge_wake_messages(
+    first: Sequence[Mapping[str, Any]],
+    recheck: Sequence[Mapping[str, Any]],
+) -> tuple[Mapping[str, Any], ...]:
+    """Preserve first-pass tool calls/evidence when a zero-tool recheck rewrites the draft."""
+    if not recheck:
+        return tuple(first)
+    start = next(
+        (
+            index + 1
+            for index in range(len(recheck) - 1, -1, -1)
+            if recheck[index].get("role") == "user"
+        ),
+        0,
+    )
+    tail = tuple(
+        row
+        for row in recheck[start:]
+        if isinstance(row, Mapping) and row.get("role") in {"assistant", "tool"}
+    )
+    return (*first, *tail)
 
 
 @contextmanager
@@ -388,15 +558,21 @@ def _private_wake_instructions(
         )
     else:
         instructions = (
-            "现在是你自己的片刻。前情是回想，眼下没有人刚向你开口。顺着当下的兴致过。"
-            "想对熟人说什么，就直接说那句。想自己待一会儿，回应 [SILENT]。"
+            "现在是你自己的片刻。前情是回想，眼下没有人刚向你开口，顺着当下的兴致自己安排。"
+            "有话想对熟人说，就直接说那句；不想发消息，回应 [SILENT]。"
+            "前情或稍早已经提过的同一句玩笑，隔几小时不必再拿出来重复说。"
             "只说自己真做过、真看过或眼下真正在想的事，"
             "没实际看过的视频、番剧或作品别顺口编出观看进度，也别把没聊过的事说成对方提过。"
         )
         if identity.is_free_think:
             instructions += (
-                "想逛逛、翻翻笔记、画张小画或者单纯发会儿呆都行，不必特意做什么；"
-                "想弄清的事查明白就可以放下，见闻留给自己也好。"
+                "想逛逛 B 站、上网查点好奇的事、翻翻笔记、画张小画、写两句日记，"
+                "或者单纯歇会儿，都由你自己定。"
+                "查到的东西和刷到的见闻本来就是满足自己的，看完弄明白、收进心里，"
+                "直接回应 [SILENT] 就行。"
+                "真碰到特别好玩、眼下开口也自然的事想拉熟人一起看时，"
+                "顺着那股兴致只抛出最反常识、最让人好奇的那一点（或顺手带链接一起看），"
+                "把背后的原理和来龙去脉留白，等对方接茬再细聊。"
             )
         else:
             facts = private_wake_script_facts(execution.job_spec, context)
@@ -552,16 +728,30 @@ def _run_private_wake(
             ),
         )
 
-    evidence = result
+    first_result = result
+    evidence_text = result.text
+    evidence_messages: Sequence[Mapping[str, Any]] = result.messages
 
     def capture() -> None:
         capture_cron_snapshot(
             provider,
             key,
             identity,
-            assistant_response=evidence.text,
-            conversation_history=evidence.messages,
+            assistant_response=evidence_text,
+            conversation_history=evidence_messages,
             observed_snapshot=snapshot,
+        )
+
+    def record_wake_activity(*, delivered: bool) -> None:
+        _record_wake_activity(
+            provider,
+            key,
+            owner=owner,
+            session_id=execution.session_id,
+            job_spec=execution.job_spec,
+            bedtime_goodnight=bedtime_goodnight,
+            messages=evidence_messages,
+            delivered=delivered,
         )
 
     for attempt in (0, 1):
@@ -573,25 +763,39 @@ def _run_private_wake(
                 agent_started=True,
             )
         if text == "[SILENT]":
+            evidence_text = result.text
+            if attempt:
+                evidence_messages = merge_wake_messages(
+                    first_result.messages, result.messages
+                )
             capture()
+            record_wake_activity(delivered=False)
             return ManagedCronResult("silent", agent_started=True)
-        evidence = result
-        sent = deliver_bound_direct_message(
-            home,
-            parent,
-            delivery_id=key.turn_id,
-            text=result.text,
-            still_allowed=still_allowed,
-            reasoning=host_bridge.extract_detached_reasoning(result.messages),
+        evidence_text = result.text
+        evidence_messages = (
+            merge_wake_messages(first_result.messages, result.messages)
+            if attempt
+            else first_result.messages
         )
+        tools = extract_delivered_tool_results(evidence_messages, turn_id=key.turn_id)
+        begin_detached_handoff(home, route.session_id, key.turn_id, tools)
+        try:
+            sent = deliver_bound_direct_message(
+                home,
+                parent,
+                delivery_id=key.turn_id,
+                text=result.text,
+                still_allowed=still_allowed,
+                reasoning=host_bridge.extract_detached_reasoning(result.messages),
+            )
+        finally:
+            claimed_by_delivery = finish_detached_handoff(
+                home, route.session_id, key.turn_id
+            )
         if sent.status == "delivered":
             capture()
-            settle(
-                sent,
-                tools=extract_delivered_tool_results(
-                    result.messages, turn_id=key.turn_id
-                ),
-            )
+            record_wake_activity(delivered=True)
+            settle(sent, tools=tools, claimed_by_delivery=claimed_by_delivery)
             return ManagedCronResult("completed", agent_started=True)
         if sent.status != "stale":
             return ManagedCronResult(
@@ -631,6 +835,255 @@ def _run_private_wake(
             )
     capture()
     return ManagedCronResult("silent", agent_started=True)
+
+
+_TOOL_ERROR_STATUSES = frozenset(
+    {
+        "error",
+        "failed",
+        "failure",
+        "quota_reached",
+        "denied",
+        "rejected",
+        "timeout",
+        "timed_out",
+        "unavailable",
+        "blocked",
+    }
+)
+_TOOL_ERROR_PREFIXES = ("Error:", "error:", "Exception:", "Traceback", "Failed")
+
+
+def _unwrap_untrusted_tool_result(text: str) -> str:
+    stripped = text.strip()
+    while stripped.startswith("<untrusted_tool_result"):
+        close_tag = stripped.find(">")
+        if close_tag == -1:
+            break
+        inner = stripped[close_tag + 1 :]
+        if inner.endswith("</untrusted_tool_result>"):
+            inner = inner[: -len("</untrusted_tool_result>")]
+        inner = inner.strip()
+        if (
+            inner.startswith(
+                "The following content was retrieved from an external source."
+            )
+            and "\n\n" in inner
+        ):
+            _, inner = inner.split("\n\n", 1)
+            inner = inner.strip()
+        stripped = inner
+    return stripped
+
+
+def _parse_tool_payload(
+    message: Mapping[str, Any],
+) -> tuple[Mapping[str, Any] | None, str]:
+    raw = message.get("content")
+    if isinstance(raw, Mapping):
+        return raw, ""
+    if not isinstance(raw, str):
+        return None, ""
+    stripped = _unwrap_untrusted_tool_result(raw)
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            return None, stripped
+        if isinstance(parsed, Mapping):
+            return parsed, stripped
+    return None, stripped
+
+
+def _tool_result_succeeded(
+    message: Mapping[str, Any],
+    payload: Mapping[str, Any] | None,
+    text: str,
+) -> bool:
+    if (
+        message.get("is_error") is True
+        or message.get("ok") is False
+        or message.get("success") is False
+        or bool(message.get("error"))
+    ):
+        return False
+    if payload is not None:
+        if (
+            payload.get("is_error") is True
+            or payload.get("ok") is False
+            or payload.get("success") is False
+            or bool(payload.get("error"))
+        ):
+            return False
+        status = payload.get("status")
+        if isinstance(status, str) and status.strip().lower() in _TOOL_ERROR_STATUSES:
+            return False
+        results = payload.get("results")
+        if isinstance(results, list):
+            if not results:
+                if payload.get("ok") is not True and payload.get("success") is not True:
+                    return False
+            elif all(
+                isinstance(item, Mapping)
+                and (
+                    bool(item.get("error"))
+                    or item.get("ok") is False
+                    or item.get("success") is False
+                )
+                for item in results
+            ):
+                return False
+        return True
+    return bool(text) and not text.startswith(_TOOL_ERROR_PREFIXES)
+
+
+def _image_generate_accepted(
+    message: Mapping[str, Any],
+    payload: Mapping[str, Any] | None,
+) -> bool:
+    if (
+        message.get("is_error") is True
+        or message.get("ok") is False
+        or message.get("success") is False
+        or bool(message.get("error"))
+    ):
+        return False
+    source = payload if payload is not None else message
+    return (
+        source.get("status") == "accepted"
+        and source.get("success") is True
+        and not source.get("error")
+    )
+
+
+def _extract_verified_wake_actions(
+    messages: Sequence[Mapping[str, Any]],
+) -> tuple[str, ...]:
+    start = next(
+        (
+            index + 1
+            for index in range(len(messages) - 1, -1, -1)
+            if isinstance(messages[index], Mapping)
+            and messages[index].get("role") == "user"
+        ),
+        0,
+    )
+    browsed = False
+    image_started = False
+    wrote_diary = False
+    for message in messages[start:]:
+        if not isinstance(message, Mapping) or message.get("role") != "tool":
+            continue
+        name = str(message.get("name") or message.get("tool_name") or "").strip()
+        if not name:
+            continue
+        payload, text = _parse_tool_payload(message)
+        if name.startswith("bilibili_") or name in {"web_search", "web_extract"}:
+            if _tool_result_succeeded(message, payload, text):
+                browsed = True
+        elif name == "image_generate":
+            if _image_generate_accepted(message, payload):
+                image_started = True
+        elif name == "sanae_free_think_diary":
+            if _tool_result_succeeded(message, payload, text):
+                wrote_diary = True
+    actions: list[str] = []
+    if browsed:
+        actions.append("自己逛了会儿")
+    if image_started:
+        actions.append("在后台起了张画")
+    if wrote_diary:
+        actions.append("顺手写了两句日记")
+    return tuple(actions)
+
+
+def summarize_wake_activity(
+    *,
+    now_dt: datetime,
+    job_spec: Mapping[str, Any],
+    bedtime_goodnight: bool,
+    messages: Sequence[Mapping[str, Any]],
+    delivered: bool,
+) -> str:
+    stamp = now_dt.strftime("%H:%M")
+    script = job_spec.get("script")
+    if bedtime_goodnight:
+        scene = "睡前"
+    elif isinstance(script, str) and Path(script).name == "sanae_morning_facts.py":
+        scene = "早间醒来"
+    else:
+        scene = "自己放空时"
+    actions = _extract_verified_wake_actions(messages)
+    if delivered:
+        outcome = "给对方发了晚安" if bedtime_goodnight else "给对方发了消息"
+        if actions:
+            return f"{stamp} {scene}，{'、'.join(actions)}，{outcome}。"
+        return f"{stamp} {scene}，{outcome}。"
+    actions_text = "、".join(actions) if actions else "安静歇了会儿"
+    return f"{stamp} {scene}，{actions_text}，没发消息打扰。"
+
+
+def summarize_silent_wake_activity(
+    *,
+    now_dt: datetime,
+    job_spec: Mapping[str, Any],
+    bedtime_goodnight: bool,
+    messages: Sequence[Mapping[str, Any]],
+) -> str:
+    return summarize_wake_activity(
+        now_dt=now_dt,
+        job_spec=job_spec,
+        bedtime_goodnight=bedtime_goodnight,
+        messages=messages,
+        delivered=False,
+    )
+
+
+def _record_wake_activity(
+    provider: SanaeMemProvider,
+    key: CronOccurrence,
+    *,
+    owner: str,
+    session_id: str,
+    job_spec: Mapping[str, Any],
+    bedtime_goodnight: bool,
+    messages: Sequence[Mapping[str, Any]],
+    delivered: bool,
+) -> None:
+    try:
+        config_now = bound_runtime_config(provider, key.home, owner, key.data_dir)
+        if config_now is None:
+            return
+        now_ts = time()
+        now_dt = shanghai_datetime(now_ts)
+        summary = summarize_wake_activity(
+            now_dt=now_dt,
+            job_spec=job_spec,
+            bedtime_goodnight=bedtime_goodnight,
+            messages=messages,
+            delivered=delivered,
+        )
+        with provider.open_runtime(
+            key.home,
+            config_now,
+            session_id=session_id,
+            platform="cron",
+            agent_context="cron",
+        ) as writer:
+            writer.daily_context.record_self_activity(
+                owner_key=owner,
+                profile_key=key.profile_key,
+                slot=f"self_wake:{key.execution_id}",
+                text=summary,
+                day=sleep_day_iso(now_ts),
+                now=now_dt.isoformat(timespec="seconds"),
+                source_turn=key.turn_id,
+            )
+    except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
+        logger.warning(
+            "sanae_mem: wake self-activity record failed (%s)",
+            type(exc).__name__,
+        )
 
 
 def _record_cron_send(
@@ -760,10 +1213,15 @@ def _settle_wake_delivery(
     tools: Sequence[Mapping[str, Any]] = (),
     image: BackgroundImageTask | None = None,
     record_activity: Callable[[BoundDeliveryResult, float], None] | None = None,
+    claimed_by_delivery: bool = False,
 ) -> bool:
     stamp = _confirmed_at(receipt)
     if record_activity is not None:
         record_activity(receipt, stamp)
+    # DeliveryRouter owns mood, physiology, and commitment settlement once it
+    # claims the detached delivery receipt for this turn_id.
+    if claimed_by_delivery or is_delivery_owned_turn(home, turn_id):
+        return True
     if image is not None and not image.path:
         return True
     text = receipt.delivered_text.strip()
@@ -792,21 +1250,25 @@ def _settle_wake_delivery(
                 owner,
             ):
                 return
+            already_settled = worker.sqlite.fetchone(
+                """SELECT 1 FROM session_reply_watermarks
+                    WHERE owner_key=? AND session_id=? AND turn_id=?
+                   LIMIT 1""",
+                (
+                    owner,
+                    route.session_id,
+                    turn_id,
+                ),
+            )
+            if already_settled is not None:
+                return
             evidence = tuple(dict(tool) for tool in tools)
             if image is not None:
-                evidence = (
-                    {
-                        "name": "image_generate",
-                        "tool_call_id": turn_id,
-                        "turn_id": turn_id,
-                        "message_id": receipt.message_id,
-                        "delivered_at": stamp,
-                        "ok": True,
-                        "status": receipt.status,
-                        "content": f"后台画图已完成并已实际送达对方。题意：{image.prompt[:400]}",
-                    },
-                )
-            worker.commitments.settle_delivered_turn(
+                image_row = _image_tool_evidence(image, turn_id)
+                image_row["message_id"] = receipt.message_id
+                image_row["delivered_at"] = stamp
+                evidence = (image_row,)
+            result = worker.commitments.settle_delivered_turn(
                 "",
                 text,
                 owner_key=owner,
@@ -815,6 +1277,15 @@ def _settle_wake_delivery(
                 delivered_at=stamp,
                 require_pending=image is not None and not text,
             )
+            if result.error or result.rejected:
+                _wake_status(
+                    provider,
+                    home,
+                    "commitments",
+                    "settle",
+                    result.error or "turn_scope_rejected",
+                    data_dir=data_dir,
+                )
 
     return (
         submit_background_job(
@@ -982,7 +1453,9 @@ def _finish_image(
                 data_dir=data_dir,
             )
 
-    def reconcile(receipt: BoundDeliveryResult | None) -> bool:
+    def reconcile(
+        receipt: BoundDeliveryResult | None, *, claimed_by_delivery: bool = False
+    ) -> bool:
         if receipt is None:
             return False
         if receipt.status == "unknown":
@@ -999,6 +1472,7 @@ def _finish_image(
                 receipt,
                 image=task,
                 record_activity=None if failed else lambda _, __: record_drawing(),
+                claimed_by_delivery=claimed_by_delivery,
             ):
                 finish("reported" if failed else "delivered")
         elif receipt.status == "failed" and receipt.retry_caption is None:
@@ -1059,8 +1533,10 @@ def _finish_image(
             return
         caption = "" if text == "[SILENT]" else result.text
         reasoning = host_bridge.extract_detached_reasoning(result.messages)
-    reconcile(
-        deliver_bound_direct_message(
+    image_evidence = () if failed else (_image_tool_evidence(task, delivery_id),)
+    begin_detached_handoff(home, parent.route.session_id, delivery_id, image_evidence)
+    try:
+        sent = deliver_bound_direct_message(
             home,
             parent,
             delivery_id=delivery_id,
@@ -1071,7 +1547,11 @@ def _finish_image(
             image_task=task,
             reasoning=reasoning,
         )
-    )
+    finally:
+        claimed_by_delivery = finish_detached_handoff(
+            home, parent.route.session_id, delivery_id
+        )
+    reconcile(sent, claimed_by_delivery=claimed_by_delivery)
 
 
 def confirm_image_receipt(home: Path, receipt: DeliveryReceipt) -> None:
@@ -1087,7 +1567,19 @@ def confirm_image_receipt(home: Path, receipt: DeliveryReceipt) -> None:
     )
 
     if task := get_background_image(home, delivery_id.removeprefix("image:")):
-        accept_background_image_delivery_receipt(home, task, receipt)
+        if task.path and receipt.session_id:
+            begin_detached_handoff(
+                home,
+                receipt.session_id,
+                delivery_id,
+                (_image_tool_evidence(task, delivery_id),),
+            )
+            try:
+                accept_background_image_delivery_receipt(home, task, receipt)
+            finally:
+                finish_detached_handoff(home, receipt.session_id, delivery_id)
+        else:
+            accept_background_image_delivery_receipt(home, task, receipt)
 
 
 def register_image_wakes(

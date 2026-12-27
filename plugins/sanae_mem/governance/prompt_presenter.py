@@ -23,7 +23,10 @@ INNER_STATE_MARKER = "[我此刻心里]"
 SELF_UTTERANCE_HEADER = "[我刚才在别处说过]"
 
 ACTIVITY_LEAD = (
-    "（以下是我自己的空闲经历；顺口提起时只先丢半句引子或一句简单印象，留白看他接不接茬；"
+    "（以下是我最近接触过的事情和材料；来源不明时不替自己补出是谁先提起的，"
+    "来源明确时保留当时是在聊天、自己浏览还是定时活动中看到；跨场合只带可独立核验的内容，"
+    "不带私下关系、身份和感受；"
+    "顺口提起时只先丢半句引子或一句简单印象，留白看他接不接茬；"
     "哪怕正聊在共同兴头上，也只用一两句日常大白话带过核心意思，绝不照抄下面的书面术语或分步说明）\n我这阵子刚做完的事："
 )
 
@@ -173,7 +176,7 @@ def render_private_or_cron_turn(
             if item.text.strip()
         )
         if curiosity:
-            world_items.append(curiosity)
+            world_items.append(f"〔最近自己留心过的小念头〕\n{curiosity}")
     if snapshot.spark is not None and (spark := snapshot.spark.text.strip()):
         world_items.append(f"〔脑海里一闪〕刚才冷不丁想起件事：{spark}")
     if (
@@ -197,14 +200,7 @@ def render_private_or_cron_turn(
         world_items.append(f"〔刚想起一件事〕{lead}：{cue.text}")
     if not is_cron and snapshot.bridge_recall is not None:
         world_items.append(f"〔顺势想起〕{snapshot.bridge_recall.text}")
-    if is_cron and snapshot.free_think_mode == "quiet":
-        world_items.append(
-            "这阵空闲可以留给自己歇一会儿，眼下无需找话题、找乐子或接着查什么。"
-        )
-    elif is_cron and snapshot.free_think_mode == "wander":
-        world_items.append(
-            "可以顺着自己确实看过的东西或这几天的事随便想想。联想只是当下的念头。"
-        )
+    if is_cron and snapshot.free_think_familiar:
         world_items.extend(
             f"〔前几天聊到的事〕{item.excerpt}"
             if item.kind == "daily"

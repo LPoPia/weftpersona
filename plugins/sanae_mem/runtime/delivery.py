@@ -5,7 +5,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, replace
 from functools import partial
 from pathlib import Path
@@ -39,7 +39,12 @@ from ..infra.textutil import _bool
 from ..storage.background_tasks import submit_background_job
 from ..storage.database import open_sleep_rhythm
 from . import group_ingest
-from .internal_wake import confirm_image_receipt
+from .internal_wake import (
+    confirm_image_receipt,
+    detached_image_evidence,
+    mark_detached_claimed,
+    peek_detached_evidence,
+)
 from .private_delivery_settler import settle_private_delivery
 from .provider import Runtime, SanaeMemProvider
 from .scheduled import CronOccurrence, cron_data_dir, settle_personal_cron
@@ -361,6 +366,11 @@ class DeliveryRouter:
         chat_type = str(values["chat_type"]).lower()
         group = chat_type in PUBLIC_CHAT_TYPES
         sent_at = float(receipt.delivered_at or 0.0)
+        detached_flag = (
+            isinstance(receipt.metadata, Mapping)
+            and receipt.metadata.get("detached_delivery") is True
+        )
+        has_image = receipt.has_native_image is True
         values.update(
             platform=str(values["platform"]).lower(),
             chat_type="dm" if chat_type == "c2c" else chat_type,
@@ -369,7 +379,28 @@ class DeliveryRouter:
         )
         receipt = replace(receipt, **values)
         clean_text = receipt.clean_text
-        if (
+        if detached_flag:
+            if (
+                group
+                or not all(
+                    (
+                        receipt.session_id,
+                        receipt.platform,
+                        receipt.chat_id,
+                        receipt.sender_id,
+                        receipt.turn_id,
+                    )
+                )
+                or receipt.chat_type not in {"dm", "private", "direct"}
+                or sent_at <= 0
+                or not (clean_text or receipt.delivered_text or has_image)
+                or (
+                    receipt.platform == "slack"
+                    and (not values.get("scope_id") or not values.get("session_key"))
+                )
+            ):
+                return
+        elif (
             not all(
                 (
                     receipt.session_id,
@@ -407,33 +438,54 @@ class DeliveryRouter:
         if claim is None:
             return
         session_id = receipt.session_id
+        self_initiated = detached_flag
 
         def settle() -> None:
+            consumed = False
             try:
-                self._settle(
+                consumed = self._settle(
                     receipt,
                     cached,
                     data_dir,
                     profile_key,
                     group=group,
                     timestamped=sent_at > 0,
+                    self_initiated=self_initiated,
                 )
             finally:
                 turn_snapshots.invalidate(home, session_id, claim.turn_id)
-                self.history.complete_delivery(claim, consumed=True)
+                self.history.complete_delivery(claim, consumed=consumed)
 
         submitted = False
         try:
             data_dir = cron_data_dir(home, config)
             profile_key = daily_profile_key(home)
             cached = turn_snapshots.get(home, session_id, claim.turn_id)
+            transcript = tuple(freeze_mapping(row) for row in receipt.transcript or ())
+            if self_initiated and not transcript:
+                evidence = peek_detached_evidence(home, session_id, claim.turn_id)
+                if not evidence and claim.turn_id.startswith("image:"):
+                    evidence = detached_image_evidence(home, claim.turn_id)
+                if evidence:
+                    transcript = tuple(
+                        freeze_mapping(
+                            {
+                                "role": "tool",
+                                **row,
+                                "turn_id": row.get("turn_id") or claim.turn_id,
+                                "message_id": row.get("message_id")
+                                or receipt.message_id,
+                                "delivered_at": row.get("delivered_at")
+                                or receipt.delivered_at,
+                            }
+                        )
+                        for row in evidence
+                    )
             receipt = replace(
                 receipt,
                 turn_id=claim.turn_id,
                 clean_text=reply,
-                transcript=tuple(
-                    freeze_mapping(row) for row in receipt.transcript or ()
-                ),
+                transcript=transcript,
             )
             submitted = (
                 submit_background_job(
@@ -445,6 +497,8 @@ class DeliveryRouter:
                 )
                 is not None
             )
+            if submitted and self_initiated:
+                mark_detached_claimed(home, session_id, claim.turn_id)
         finally:
             if not submitted:
                 self.history.complete_delivery(claim)
@@ -458,7 +512,8 @@ class DeliveryRouter:
         *,
         group: bool,
         timestamped: bool,
-    ) -> None:
+        self_initiated: bool = False,
+    ) -> bool:
         home, prototype = self.home, self.provider
         session_key = getattr(receipt, "session_key", "")
         if not group and not session_key:
@@ -482,7 +537,7 @@ class DeliveryRouter:
                 synthetic_reply_thread=group
                 and getattr(receipt, "synthetic_reply_thread", False) is True,
                 is_bot=getattr(receipt, "is_bot", None),
-                write_origin="" if group else "foreground",
+                write_origin="" if (group or self_initiated) else "foreground",
                 is_messaging_surface=not group,
                 **{key: getattr(receipt, key, "") for key in _ROUTE_FIELDS},
             ),
@@ -490,10 +545,10 @@ class DeliveryRouter:
             scope = current_chat_scope()
             config = prototype.runtime_config(home)
             if _bool(config.get("shadow"), False):
-                return
+                return True
             if group:
                 if scope.visibility != "public":
-                    return
+                    return True
                 if timestamped and not is_test_isolated_turn(receipt.session_id):
                     try:
                         with open_sleep_rhythm(data_dir, profile_key) as rhythm:
@@ -515,9 +570,9 @@ class DeliveryRouter:
                             transport=True,
                         )
                 if not group_feature_enabled(config, scope, "long_term_memory"):
-                    return
+                    return True
             elif not scope.owner:
-                return
+                return True
             with prototype.open_runtime(
                 home, config, session_id=scope.session_id, platform=scope.platform
             ) as runtime:
@@ -525,20 +580,19 @@ class DeliveryRouter:
                     self._apply_group(
                         runtime, receipt, cached, data_dir, timestamped=timestamped
                     )
-                else:
-                    self._apply_private(
-                        runtime,
-                        ChatDeliveryCompletion(
-                            home,
-                            receipt,
-                            plugin_user_context=getattr(
-                                receipt, "plugin_user_context", ""
-                            ),
-                        ),
-                        cached,
-                        data_dir,
-                        scope,
-                    )
+                    return True
+                return self._apply_private(
+                    runtime,
+                    ChatDeliveryCompletion(
+                        home,
+                        receipt,
+                        plugin_user_context=getattr(receipt, "plugin_user_context", ""),
+                        self_initiated=self_initiated,
+                    ),
+                    cached,
+                    data_dir,
+                    scope,
+                )
 
     def _apply_group(
         self,
@@ -640,13 +694,14 @@ class DeliveryRouter:
         cached: CachedTurnSnapshot | None,
         data_dir: Path,
         scope: ChatScope,
-    ) -> None:
+    ) -> bool:
         session_id = delivery.receipt.session_id
         try:
             result = settle_private_delivery(worker, delivery, cached=cached)
             if result.processed:
-                worker.confirm_staging_delivery(delivery)
-                confirm_private_maintenance(worker, delivery, scope)
+                if not delivery.self_initiated:
+                    worker.confirm_staging_delivery(delivery)
+                    confirm_private_maintenance(worker, delivery, scope)
                 write_component_status(
                     data_dir,
                     "private_delivery",
@@ -656,6 +711,10 @@ class DeliveryRouter:
                     session_id=session_id,
                     track_recovery=True,
                 )
+            return not any(
+                step in result.failed_steps
+                for step in ("commitments_not_updated", "inner_state_not_updated")
+            )
         except (OSError, sqlite3.Error) as exc:
             write_component_status(
                 data_dir,

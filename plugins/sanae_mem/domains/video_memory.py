@@ -4,27 +4,19 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    Dict,
-    List,
-    Optional,
 )
 
-from ..cognitive.public_aftertaste import record_public_watch_aftertaste
+from ..infra.contracts import thaw_json
 from ..infra.event_fields import parse_source
 from ..infra.source_descriptors import (
-    BILIBILI_PLATFORM,
-    BILIBILI_VIDEO_ID_GLOB,
-    BILIBILI_VIDEO_ID_LENGTH,
-    BILIBILI_VIDEO_PREFIX,
+    VIDEO_MODE_MIXED as VIDEO_MODE_MIXED,
+)
+from ..infra.source_descriptors import (
     VideoOrigin,
-    bilibili_video_id,
-    bilibili_video_url,
-    find_bilibili_video_id,
     observation_audio_verified,
     public_video_origin,
     video_caption_items,
@@ -33,11 +25,9 @@ from ..infra.source_descriptors import (
     video_scope_value,
     video_storage_key,
 )
-from ..infra.source_descriptors import (
-    VIDEO_MODE_MIXED as VIDEO_MODE_MIXED,
-)
 from ..infra.textutil import _tokens
-from ..storage.database import owner_predicate
+from ..source_intake import SourceIntakeVerdict, SourceMaterial
+from ..storage.database import owner_predicate, table_exists
 
 if TYPE_CHECKING:
     from ..runtime.provider import Runtime
@@ -54,6 +44,16 @@ class VideoWatch:
     storage_key: str
     audio_verified: bool | None = None
     private_summary: str = ""
+    channel: str = "unknown"
+
+    @property
+    def source_note(self) -> str:
+        return {
+            "private_share": "对方在私聊里分享",
+            "private_chat": "私聊时看到",
+            "public_autonomous_browse": "自己浏览时看到",
+            "personal_cron": "定时活动中看到",
+        }.get(self.channel, "")
 
 
 def _watch_evidence(
@@ -120,6 +120,7 @@ def read_sleep_video_watches(
                     origin=origin,
                     visibility="private" if owned else "public",
                     storage_key=row["bvid"],
+                    channel=row["channel"],
                 )
             )
             if len(result) == limit:
@@ -138,6 +139,7 @@ def _dated_watch_rows(
     public_only: bool = False,
     limit: int | None = None,
     verified_only: bool = True,
+    include_experiences: bool = True,
 ):
     visibility = (
         "AND json_extract(source_context, '$.visibility') = 'public'"
@@ -151,17 +153,33 @@ def _dated_watch_rows(
         if verified_only
         else ""
     )
+    join = ""
+    observed = "w.watched_at"
+    channel = "'unknown'"
+    if include_experiences and table_exists(conn, "source_experiences"):
+        join = """LEFT JOIN source_experiences e ON e.store_kind='video' AND e.target_id=w.id
+                     AND e.source_plugin=w.source_plugin
+                     AND e.platform=w.platform AND e.source_object_id=w.source_object_id
+                     AND e.owner_key=w.owner_key AND e.read_scope=w.read_scope"""
+        observed = "COALESCE(e.observed_at, w.watched_at)"
+        channel = """CASE
+             WHEN w.owner_key='' AND e.channel<>'public_autonomous_browse' THEN 'unknown'
+             WHEN e.channel='private_share' THEN 'unknown'
+             WHEN e.channel='private_chat' AND e.recommended_by=w.owner_key
+                 AND w.owner_key<>'' THEN 'private_share'
+             ELSE COALESCE(e.channel, 'unknown') END"""
     cursor = conn.cursor()
     cursor.row_factory = sqlite3.Row
     return cursor.execute(
         f"""
-        SELECT watched_at, title, bvid, mode, public_excerpt, platform,
-               source_object_id, source_context, raw_observation, read_scope, owner_key, summary
-          FROM video_watches
-         WHERE {owner_clause} {verification}
-           AND CAST(strftime('%s', watched_at) AS INTEGER) BETWEEN ? AND ?
-         ORDER BY watched_at {"DESC" if newest_first else "ASC"},
-                  (owner_key = '') ASC
+        SELECT {observed} AS watched_at, w.title, w.bvid, w.mode, w.public_excerpt,
+               w.platform, w.source_object_id, w.source_context, w.raw_observation,
+               w.read_scope, w.owner_key, w.summary, {channel} AS channel
+          FROM (SELECT * FROM video_watches WHERE {owner_clause} {verification}) w
+          {join}
+         WHERE CAST(strftime('%s', {observed}) AS INTEGER) BETWEEN ? AND ?
+         ORDER BY julianday({observed}) {"DESC" if newest_first else "ASC"},
+                  (w.owner_key = '') ASC
          {"LIMIT ?" if limit is not None else ""}
         """,
         (
@@ -193,6 +211,7 @@ def read_owned_video_history(
         through,
         newest_first=False,
         verified_only=False,
+        include_experiences=not public_brief,
     )
     watches = []
     for row in rows:
@@ -216,6 +235,7 @@ def read_owned_video_history(
                 row["bvid"],
                 observation_audio_verified(observation),
                 private_summary="" if public_brief else row["summary"] or "",
+                channel=row["channel"],
             )
         )
     return watches
@@ -250,6 +270,7 @@ def read_public_video_watches(
         through,
         newest_first,
         public_only=True,
+        include_experiences=ownerless_only,
         limit=limit,
     )
     result = []
@@ -266,56 +287,36 @@ def read_public_video_watches(
                     visibility="public",
                     storage_key=row["bvid"],
                     audio_verified=observation_audio_verified(row["raw_observation"]),
+                    channel=row["channel"],
                 )
             )
     return result
 
 
-_PUBLIC_LEGACY_SOURCE = """CASE WHEN json_valid(source_context) THEN
-    json_extract(source_context, '$.kind')='self'
-    AND json_extract(source_context, '$.certainty')='observed'
-    AND json_extract(source_context, '$.visibility')='public'
-    AND {locator} ELSE 0 END"""
 _SELF_SCOPE = """CASE WHEN json_valid(read_scope)
     THEN json_extract(read_scope, '$.kind')='self' ELSE 0 END"""
 
 
-def _unowned_legacy_watch(
-    *, locator: str | None = None
-) -> tuple[str, tuple[str | int, ...]]:
-    """An exact canonical locator and public origin unlock ownerless legacy records."""
-    if locator is not None:
-        if not locator:
-            return "0", ()
-        ref = _PUBLIC_LEGACY_SOURCE.format(
-            locator="json_extract(source_context,'$.ref')=?"
-        )
-        return f"owner_key='' AND ({_SELF_SCOPE}) AND ({ref})", (locator,)
-    ref = _PUBLIC_LEGACY_SOURCE.format(
-        locator="CAST(json_extract(source_context, '$.ref') AS BLOB)=CAST((? || bvid || '/') AS BLOB)"
+def _visible_video(
+    row: sqlite3.Row, source: dict[str, str], origin: VideoOrigin | None
+) -> bool:
+    scope = _watch_metadata(row["read_scope"])
+    if scope.get("kind") == "self":
+        # Some v8 private rows have the old self scope. Keep those bound to their original owner.
+        if (
+            row["owner_key"]
+            and source.get("kind") == "self"
+            and source.get("visibility") == "private"
+        ):
+            return origin is not None
+        return public_video_origin(source, origin)
+    return bool(
+        origin is not None
+        and row["owner_key"]
+        and source.get("visibility") in ("private", "restricted")
+        and scope.get("kind") == "owner"
+        and scope.get("owner") == row["owner_key"]
     )
-    return (
-        f"owner_key='' AND platform=? AND ({_SELF_SCOPE}) AND ({ref}) "
-        "AND typeof(bvid)='text' AND length(CAST(bvid AS BLOB))=? AND bvid GLOB ?",
-        (
-            BILIBILI_PLATFORM,
-            BILIBILI_VIDEO_PREFIX,
-            BILIBILI_VIDEO_ID_LENGTH,
-            BILIBILI_VIDEO_ID_GLOB,
-        ),
-    )
-
-
-_EVIDENCE_SCOPE_HEADING_RE = re.compile(
-    r"^\s*#{1,6}\s*(?:证据范围|核验范围)(?:\s*[：:].*)?$"
-)
-
-
-def _strip_video_evidence_headings(text: str) -> str:
-    """Strip ``## 证据范围`` / ``## 核验范围`` heading lines from visual analysis."""
-    return "\n".join(
-        line for line in text.splitlines() if not _EVIDENCE_SCOPE_HEADING_RE.match(line)
-    ).strip()
 
 
 def _merge_captions(
@@ -339,14 +340,14 @@ def _video_modes(modes: set[str]) -> str:
     )
 
 
-def _watch_metadata(value: str, *, keep_legacy: bool = True) -> dict[str, Any]:
+def _watch_metadata(value: str) -> dict[str, Any]:
     try:
         raw = json.loads(value or "{}")
     except (ValueError, TypeError):
         return {}
     if isinstance(raw, dict):
         return raw
-    return {"legacy_raw_observation": raw} if keep_legacy and raw else {}
+    return {"legacy_raw_observation": raw} if raw else {}
 
 
 def _merge_watch_evidence(
@@ -355,16 +356,10 @@ def _merge_watch_evidence(
     segments = [
         part for part in str(previous["analysis"] or "").split("\n\n") if part.strip()
     ]
-    added = []
     for part in analysis.split("\n\n"):
         if part.strip() and part not in segments:
             segments.append(part)
-            added.append(part)
     earlier_summary = str(previous["summary"] or "")
-    if earlier_summary and mode == "video_analysis":
-        summary = "\n\n".join(
-            clean for part in added if (clean := _strip_video_evidence_headings(part))
-        )
     if earlier_summary:
         summary = (
             f"{earlier_summary}\n{summary}"
@@ -379,425 +374,264 @@ class VideoMemory:
     def __init__(self, runtime: Runtime) -> None:
         self._runtime = runtime
 
-    def record_video_watch(
+    def store_material(
         self,
-        observation: dict[str, Any],
+        material: SourceMaterial,
         *,
         owner_key: str,
-        public_observation: bool,
-        review_public_excerpt: Callable[[str], bool] | None = None,
-        write_memory: Callable[[], VideoMemory] | None = None,
-    ) -> bool:
-        """Record a delivered public observation authorized by the integration.
+        public_excerpt: str,
+        observed_at: str,
+        post_commit: list[Callable[[], None]],
+    ) -> SourceIntakeVerdict:
+        """Store reusable video material in the permanent video-only database."""
 
-        Stores full analysis, captions, source identity, raw observation and viewing scope
-        in the dedicated video_watches table without TTL expiration.
-        """
-
-        session_id = str(self._runtime.session_id or "")
-
-        write_owner = owner_key
-        if not self._runtime.sqlite.is_open or not isinstance(observation, dict):
-            return False
-
-        origin = video_origin(
-            {"ref": str(observation.get("raw_locator") or "")},
-            platform=str(observation.get("platform") or ""),
-            object_id=str(observation.get("source_object_id") or ""),
-            legacy_id=str(observation.get("bvid") or ""),
-            watch_row=True,
-        )
-        mode = observation.get("mode")
-        if (
-            origin is None
-            or not origin.platform
-            or not origin.object_id
-            or len(origin.object_id) > 200
-            or observation.get("status") != "ok"
-            or mode not in {"video_analysis", "captions_only"}
-        ):
-            return False
-        platform, object_id = origin.key
-        if platform == BILIBILI_PLATFORM and not bilibili_video_id(object_id):
-            return False
-        storage_key = video_storage_key(origin)
-
-        full_analysis = str(observation.get("analysis") or "")
-
-        captions = video_caption_items(
-            observation.get("lines") or observation.get("captions")
-        )
-        content = (
-            _strip_video_evidence_headings(full_analysis)
-            if mode == "video_analysis"
-            else "；".join(str(item["text"]) for item in captions)
-        )
-
-        if not content and not full_analysis:
-            return False
-
-        url = origin.ref or object_id
-        title = str(observation.get("title") or object_id).replace("\n", " ")
-        cid = str(observation.get("cid") or "")
-        summary = content
-
-        now_iso = datetime.now().astimezone().isoformat()
-        raw_receipt = observation.get("_watch_receipt")
-        receipt = raw_receipt if isinstance(raw_receipt, str) else ""
-        watched_at = (
-            now_iso if receipt else str(observation.get("watched_at") or now_iso)
-        )
-
+        session_id = self._runtime.session_id
         source = {
-            "kind": "self" if platform == BILIBILI_PLATFORM else "video",
-            "platform": platform,
-            "ref": url,
-            "time": now_iso,
+            "kind": "video",
+            "platform": material.platform,
+            "source_object_id": material.source_object_id,
+            "ref": material.raw_locator or "",
+            "time": observed_at,
             "certainty": "observed",
-            "visibility": "public",
+            "visibility": material.privacy_scope,
+            "processing_version": material.processing_version or "",
+            "author_id": material.author or "",
         }
-        if source["kind"] == "video":
-            source["source_object_id"] = object_id
-        is_public = public_observation and public_video_origin(source, origin)
-        if not is_public:
-            source["visibility"] = "private"
-            if not write_owner:
-                return False
+        origin = video_origin(source)
+        mode = material.processing_type
+        if not origin or not mode or material.material_kind != "processed":
+            return SourceIntakeVerdict(False, "invalid_video_material")
+        metadata = thaw_json(material.extra_metadata)
+        captions = video_caption_items(metadata.get("captions"))
+        analysis = str(metadata.get("analysis") or "")
+        if not analysis and mode == "video_analysis":
+            analysis = material.content
+        summary = str(metadata.get("summary") or material.content)
         scope = video_scope_value(
-            {"kind": "self"} if is_public else {"kind": "owner", "owner": write_owner}
+            {"kind": "self"}
+            if material.privacy_scope == "public"
+            else {"kind": "owner", "owner": owner_key}
         )
-        writer = write_memory() if write_memory is not None else self
-        sqlite = writer._runtime.sqlite
-        with sqlite.transaction() as conn:
+        with self._runtime.sqlite.transaction() as conn:
             previous = conn.execute(
-                """
-                WITH watch AS (
-                    SELECT id, cid, owner_key, read_scope, mode, analysis, captions, summary,
-                           raw_observation, session_id, watched_at,
-                           CASE WHEN ?<>'' AND json_valid(raw_observation) THEN
-                               json_extract(raw_observation, '$._watch_receipt')=?
-                               OR EXISTS (
-                                   SELECT 1 FROM json_each(raw_observation, '$._watch_receipts')
-                                    WHERE value=?
-                               )
-                           ELSE 0 END AS settled
-                      FROM video_watches WHERE platform=? AND source_object_id=?
-                )
-                SELECT * FROM watch
-                 WHERE settled OR (cid=? AND owner_key=? AND read_scope=?)
-                 ORDER BY settled DESC, id LIMIT 1
-                """,
+                """SELECT * FROM video_watches
+                   WHERE source_plugin=? AND platform=? AND source_object_id=? AND cid=?
+                     AND owner_key=? AND read_scope=?""",
                 (
-                    receipt,
-                    receipt,
-                    receipt,
-                    platform,
-                    object_id,
-                    cid,
-                    write_owner,
+                    material.source_plugin,
+                    material.platform,
+                    material.source_object_id,
+                    material.segment_id,
+                    owner_key,
                     scope,
                 ),
             ).fetchone()
-            if previous is not None and previous["settled"]:
-                return (
-                    previous["cid"],
-                    previous["owner_key"],
-                    previous["read_scope"],
-                ) == (cid, write_owner, scope)
-
-            previous_raw = (
-                _watch_metadata(previous["raw_observation"])
-                if previous is not None
-                else {}
+            observation = (
+                _watch_metadata(previous["raw_observation"]) if previous else {}
             )
-            if (
-                previous is not None
-                and previous_raw.get("_video_version_ambiguous") is True
+            if previous and (
+                observation.get("_video_version_ambiguous") is True
+                or not _visible_video(previous, *_watch_evidence(previous))
+                or (parse_source(previous["source_context"]) or {}).get("visibility")
+                != material.privacy_scope
             ):
+                # Never fold an unverified version or a different audience into the new material.
                 conn.execute(
                     "UPDATE video_watches SET cid=? WHERE id=?",
-                    (f"legacy-ambiguous:{cid}:{int(previous['id'])}", previous["id"]),
+                    (
+                        f"legacy-ambiguous:{material.segment_id}:{previous['id']}",
+                        previous["id"],
+                    ),
                 )
                 previous = None
-                previous_raw = {}
-            original = previous_raw or dict(observation)
-            if receipt:
-                receipts = list(previous_raw.get("_watch_receipts") or [])
-                old_receipt = previous_raw.get("_watch_receipt")
-                if old_receipt and old_receipt not in receipts:
-                    receipts.append(old_receipt)
-                original["_watch_receipts"] = [*receipts, receipt]
-                prior_deliveries = previous_raw.get("_watch_deliveries")
-                deliveries = (
-                    list(prior_deliveries) if isinstance(prior_deliveries, list) else []
-                )
-                if previous is not None and not deliveries and previous["watched_at"]:
-                    deliveries.append(
-                        {
-                            "receipt_id": None,
-                            "session_id": previous["session_id"],
-                            "watched_at": previous["watched_at"],
-                        }
-                    )
-                deliveries.append(
-                    {
-                        "receipt_id": receipt,
-                        "session_id": session_id,
-                        "watched_at": watched_at,
-                    }
-                )
-                original["_watch_deliveries"] = deliveries
-
-            stored_mode, analysis, stored_summary = mode, full_analysis, summary
-            if previous is not None:
-                stored_mode, analysis, stored_summary = _merge_watch_evidence(
-                    previous, mode, full_analysis, summary
+                observation = {}
+            if isinstance(metadata.get("audio_verified"), bool):
+                observation["audio_verified"] = metadata["audio_verified"]
+            if previous:
+                mode, analysis, summary = _merge_watch_evidence(
+                    previous, mode, analysis, summary
                 )
                 _merge_captions(captions, previous["captions"])
-            raw_json = json.dumps(original, ensure_ascii=False)
             fields = {
-                "title": title,
-                "mode": stored_mode,
+                "title": material.title,
+                "mode": mode,
                 "analysis": analysis,
-                "captions": json.dumps(captions, ensure_ascii=False)
-                if captions
-                else "",
-                "summary": stored_summary,
+                "captions": json.dumps(captions, ensure_ascii=False),
+                "summary": summary,
+                "public_excerpt": public_excerpt
+                or (previous["public_excerpt"] if previous else ""),
                 "source_context": json.dumps(source, ensure_ascii=False),
-                "raw_observation": raw_json,
+                "raw_observation": json.dumps(observation, ensure_ascii=False),
                 "session_id": session_id,
-                "watched_at": watched_at,
-                "updated_at": now_iso,
+                "watched_at": observed_at,
+                "updated_at": observed_at,
             }
-            if previous is None:
-                fields.update(
-                    bvid=storage_key,
-                    platform=platform,
-                    source_object_id=object_id,
-                    owner_key=write_owner,
-                    cid=cid,
-                    read_scope=scope,
-                    created_at=now_iso,
-                )
-                columns = ", ".join(fields)
-                marks = ", ".join("?" for _ in fields)
-                watch_id = conn.execute(
-                    f"INSERT INTO video_watches ({columns}) VALUES ({marks})",
-                    tuple(fields.values()),
-                ).lastrowid
-            else:
-                watch_id = previous["id"]
-                assignments = ", ".join(f"{column}=?" for column in fields)
+            if previous:
+                target_id = int(previous["id"])
+                assignments = ", ".join(f"{key}=?" for key in fields)
                 conn.execute(
                     f"UPDATE video_watches SET {assignments} WHERE id=?",
-                    (*fields.values(), watch_id),
+                    (*fields.values(), target_id),
                 )
-
-        excerpt_approved = False
-        if (
-            summary
-            and review_public_excerpt is not None
-            and review_public_excerpt(summary) is True
-        ):
-            excerpt_approved = (
-                sqlite.execute(
-                    """UPDATE video_watches SET public_excerpt=?
-                       WHERE id=? AND owner_key=? AND read_scope=? AND updated_at=? AND raw_observation=?""",
-                    (summary, watch_id, write_owner, scope, now_iso, raw_json),
-                ).rowcount
-                == 1
+            else:
+                fields.update(
+                    source_plugin=material.source_plugin,
+                    bvid=video_storage_key(origin),
+                    platform=material.platform,
+                    source_object_id=material.source_object_id,
+                    owner_key=owner_key,
+                    cid=material.segment_id,
+                    read_scope=scope,
+                    created_at=observed_at,
+                )
+                names = ", ".join(fields)
+                marks = ", ".join("?" for _ in fields)
+                cursor = conn.execute(
+                    f"INSERT INTO video_watches ({names}) VALUES ({marks})",
+                    tuple(fields.values()),
+                )
+                assert cursor.lastrowid is not None
+                target_id = cursor.lastrowid
+        if owner_key and owner_key == self._runtime.daily_owner_key:
+            post_commit.append(
+                lambda: self._runtime.daily_context.record_video_curiosity(
+                    material.title, material.content, session_id=session_id
+                )
             )
-        if write_owner:
-            writer._runtime.daily_context.record_video_curiosity(
-                title, content, session_id=session_id
-            )
-        elif is_public and excerpt_approved:
-            record_public_watch_aftertaste(
-                writer._runtime, title, summary, source=source, session_id=session_id
-            )
-        return True
+        elif not owner_key and public_excerpt:
+            from ..cognitive.public_aftertaste import record_public_watch_aftertaste
 
-    def get_public_video_watch(self, bvid: str, *, owner_key: str) -> str:
-        """Reviewed active recollection; technical caches cannot revive forgotten events."""
-        if not (
-            self._runtime.sqlite.is_open
-            and isinstance(bvid, str)
-            and bilibili_video_id(bvid)
-        ):
-            return ""
-
-        owners = self._video_read_owners(owner_key)
-        owner_clause, owner_params = owner_predicate(owners)
-        row = self._runtime.sqlite.fetchone(
-            f"""
-            SELECT public_excerpt FROM video_watches
-             WHERE bvid = ? AND public_excerpt <> ''
-               AND platform=?
-               AND (read_scope='' OR ({_SELF_SCOPE}) OR ({owner_clause} AND owner_key<>''))
-             ORDER BY id DESC LIMIT 1
-            """,
-            (bvid, BILIBILI_PLATFORM, *owner_params),
+            post_commit.append(
+                lambda: record_public_watch_aftertaste(
+                    self._runtime,
+                    material.title,
+                    public_excerpt,
+                    source=source,
+                    session_id=session_id,
+                )
+            )
+        return SourceIntakeVerdict(
+            True,
+            reason="stored",
+            deduplicated=previous is not None,
+            credibility="derived_processed",
+            store_kind="video",
+            target_id=target_id,
         )
-        return str(row["public_excerpt"] or "")[:900] if row is not None else ""
 
-    def lookup_video_watch(
+    def lookup_material(
         self,
         platform: str,
         source_object_id: str,
         *,
+        plugin: str,
         owner_key: str,
-        cid: str | None = None,
-    ) -> Optional[Dict[str, Any]]:
-        owners = self._video_read_owners(owner_key)
-        if not self._runtime.sqlite.is_open or (owner_key and not owners):
-            return None
-        platform = str(platform or "").strip().lower()
-        object_id = str(source_object_id or "").strip()
-        if not platform or not object_id or len(object_id) > 200:
-            return None
-        if cid is not None and not str(cid).strip():
-            return None
-
-        owner_clause, owner_params = owner_predicate(owners)
-        legacy_clause, legacy_params = (
-            _unowned_legacy_watch(locator=bilibili_video_url(object_id))
-            if platform == BILIBILI_PLATFORM
-            else ("0", ())
+        segment_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        result = self._read_material(
+            plugin,
+            owner_key,
+            platform=platform,
+            object_id=source_object_id,
+            segment_id=segment_id,
         )
-        row = self._runtime.sqlite.fetchone(
-            f"""SELECT id,watched_at,summary,title,mode,analysis,captions,source_context,raw_observation
-                FROM video_watches WHERE platform=? AND source_object_id=?
-                  {"AND cid=?" if cid is not None else ""}
-                  AND ((owner_key<>'' AND {owner_clause}) OR ({legacy_clause}))
-                ORDER BY (owner_key=''), COALESCE(julianday(watched_at),0) DESC,id DESC LIMIT 1""",
-            (
-                platform,
-                object_id,
-                *((str(cid),) if cid is not None else ()),
-                *owner_params,
-                *legacy_params,
-            ),
-        )
-        if row is None:
-            return None
-        result: Dict[str, Any] = {
-            "record_id": int(row["id"]),
-            "watched_at": str(row["watched_at"] or ""),
-            "summary": str(row["summary"] or ""),
-            "source_context": _watch_metadata(row["source_context"], keep_legacy=False),
-        }
-        if row["title"]:
-            result["title"] = str(row["title"])
-        if cid is not None:
-            if "video_analysis" not in str(row["mode"] or "").split("+"):
-                return None
-            raw_observation = _watch_metadata(row["raw_observation"])
-            if raw_observation.get("_video_version_ambiguous") is True:
-                return None
-            analysis = str(row["analysis"] or "")
-            if not analysis:
-                return None
-            coverage = raw_observation.get("coverage")
-            result.update(
-                analysis=analysis,
-                captions=video_caption_items(row["captions"]),
-                audio_verified=observation_audio_verified(raw_observation) is True,
-            )
-            if isinstance(coverage, str) and coverage:
-                result["coverage"] = coverage
-        return result
-
-    def _video_read_owners(self, owner_key: Optional[str]) -> List[str]:
-        owner = str(owner_key or "").strip()
-        if not owner:
-            return []
-        return list(self._runtime.event_store.read_owner_keys_for(owner))
-
-    def get_video_watch_detail(
-        self,
-        bvid: str,
-        owner_key: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """Fetch full video record on-demand (complete analysis, captions, raw observation).
-
-        An empty owner never means "every owner": it refuses the read. A bound
-        owner sees its own rows plus unowned (owner_key='') legacy
-        self-scoped rows carrying complete observed public evidence; another
-        specific owner's full analysis/captions/summary never crosses owners.
-        """
         if (
-            not self._runtime.sqlite.is_open
-            or not isinstance(bvid, str)
-            or not bvid.strip()
+            result
+            or segment_id is not None
+            or not self._runtime.sqlite.is_open
+            or not plugin
         ):
-            return None
-        owners = self._video_read_owners(owner_key)
-        if not owners:
-            return None
-        bv = bvid.strip()
-
-        owner_clause, owner_params = owner_predicate(owners)
-        legacy_clause, legacy_params = _unowned_legacy_watch()
+            return result
+        # Other audiences can receive only an approved public passage, without a detail handle.
         rows = self._runtime.sqlite.fetchall(
-            f"SELECT * FROM video_watches WHERE bvid=? "
-            f"AND ((platform IN (?, '') AND {owner_clause}) OR ({legacy_clause})) ORDER BY id ASC",
-            (bv, BILIBILI_PLATFORM, *owner_params, *legacy_params),
+            f"""SELECT source_context, platform,source_object_id,bvid,public_excerpt
+                  FROM video_watches WHERE source_plugin=? AND platform=? AND source_object_id=?
+                    AND public_excerpt<>'' AND ({_SELF_SCOPE})
+                  ORDER BY id DESC""",
+            (plugin, platform, source_object_id),
         )
-        if not rows:
+        for row in rows:
+            if public_video_origin(*_watch_evidence(row)):
+                return {
+                    "store_kind": "video",
+                    "extra_metadata": {"public_excerpt": row["public_excerpt"][:900]},
+                }
+        return None
+
+    def material_detail(
+        self, target_id: int, *, plugin: str, owner_key: str
+    ) -> dict[str, Any] | None:
+        return self._read_material(plugin, owner_key, target_id=target_id)
+
+    def _read_material(
+        self,
+        plugin: str,
+        owner_key: str,
+        *,
+        target_id: int | None = None,
+        platform: str = "",
+        object_id: str = "",
+        segment_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not self._runtime.sqlite.is_open or not plugin:
             return None
-
-        def newest(row: sqlite3.Row) -> tuple[float, int]:
-            try:
-                stamp = datetime.fromisoformat(str(row["watched_at"] or "")).timestamp()
-            except (TypeError, ValueError, OverflowError):
-                stamp = 0.0
-            return stamp, row["id"]
-
-        merged = dict(max(rows, key=newest))
-        analyses = dict.fromkeys(
-            text for row in rows if (text := str(row["analysis"] or "").strip())
+        owners = self._runtime.event_store.read_owner_keys_for(owner_key)
+        if owner_key == "" or (
+            self._runtime.agent_context == "primary"
+            and owner_key == self._runtime.daily_owner_key
+        ):
+            owners.append("")
+        owner_clause, params = owner_predicate(owners)
+        conditions = ["source_plugin=?", owner_clause]
+        values: list[Any] = [plugin, *params]
+        if target_id is not None:
+            conditions.append("id=?")
+            values.append(target_id)
+        else:
+            conditions.append("platform=? AND source_object_id=?")
+            values.extend([platform, object_id])
+            if segment_id is not None:
+                conditions.append("cid=?")
+                values.append(segment_id)
+        rows = self._runtime.sqlite.fetchall(
+            f"""SELECT * FROM video_watches
+                WHERE {" AND ".join(conditions)}
+                ORDER BY (owner_key=''), julianday(watched_at) DESC,id DESC""",
+            tuple(values),
         )
-        modes = {
-            mode for row in rows for mode in str(row["mode"] or "").split("+") if mode
-        }
-        merged.update(
-            analysis="\n\n".join(analyses),
-            captions=_merge_captions([], *(row["captions"] for row in rows)),
-            watched_at=str(merged["watched_at"] or ""),
-        )
-        if len(modes) > 1:
-            merged["mode"] = _video_modes(modes)
-        for field in ("title", "cid", "summary", "source_context"):
-            if not str(merged[field] or "").strip():
-                merged[field] = next(
-                    (
-                        row[field]
-                        for row in reversed(rows)
-                        if str(row[field] or "").strip()
-                    ),
-                    merged[field],
-                )
-        return merged
-
-    def tool_video_detail(
-        self, args: Dict[str, Any], *, owner_key: str
-    ) -> dict[str, Any]:
-        bvid = str(args.get("bvid") or "").strip()
-        if not bilibili_video_id(bvid):
-            raise ValueError("bvid is required")
-        row = self.get_video_watch_detail(bvid, owner_key)
-        if row is None:
-            return {"found": False, "bvid": bvid}
-        return {
-            "found": True,
-            "bvid": bvid,
-            "title": str(row.get("title") or ""),
-            "summary": str(row.get("summary") or ""),
-            "analysis": str(row.get("analysis") or ""),
-            "captions": row["captions"],
-            "watched_at": str(row["watched_at"] or ""),
-            "source": _watch_metadata(row["source_context"], keep_legacy=False),
-        }
+        for row in rows:
+            source, origin = _watch_evidence(row)
+            if not _visible_video(row, source, origin):
+                continue
+            metadata = _watch_metadata(row["raw_observation"])
+            if metadata.get("_video_version_ambiguous") is True:
+                continue
+            return {
+                "store_kind": "video",
+                "target_id": int(row["id"]),
+                "platform": row["platform"],
+                "source_object_id": row["source_object_id"],
+                "segment_id": row["cid"],
+                "processing_type": row["mode"],
+                "processing_version": source.get("processing_version") or "v1",
+                "material_kind": "processed",
+                "title": row["title"],
+                "author": source.get("author_id", ""),
+                "raw_locator": source.get("ref", ""),
+                "content": row["analysis"] or row["summary"],
+                "privacy_scope": source["visibility"],
+                "observed_at": row["watched_at"],
+                "extra_metadata": {
+                    "summary": row["summary"],
+                    "analysis": row["analysis"],
+                    "captions": video_caption_items(row["captions"]),
+                    "audio_verified": observation_audio_verified(metadata),
+                    "public_excerpt": row["public_excerpt"]
+                    if source["visibility"] == "public"
+                    else "",
+                },
+            }
+        return None
 
     @staticmethod
     def _video_brief(summary: str) -> str:
@@ -813,31 +647,26 @@ class VideoMemory:
         text = str(query or "").strip()
         if not text:
             return []
-        legacy_id = find_bilibili_video_id(text)
         if not owners:
             return []
         owner_clause, owner_params = owner_predicate(owners)
-        legacy_clause, legacy_params = _unowned_legacy_watch()
         rows = self._runtime.sqlite.fetchall(
             f"""SELECT id, bvid, platform, source_object_id, title,
                        CASE WHEN owner_key = '' THEN public_excerpt ELSE summary END AS summary,
                        watched_at, source_context, mode, owner_key, read_scope, public_excerpt
-                  FROM video_watches WHERE ({owner_clause} OR ({legacy_clause}))
+                  FROM video_watches WHERE ({owner_clause} OR owner_key='')
                  ORDER BY watched_at DESC""",
-            (*owner_params, *legacy_params),
+            tuple(owner_params),
         )
         tokens = set(_tokens(text))
         hits = []
         for row in rows:
             source, origin = _watch_evidence(row)
-            object_id = origin.object_id if origin else ""
-            if object_id and (
-                object_id == legacy_id if legacy_id else object_id in text
-            ):
+            if not origin or not _visible_video(row, source, origin):
+                continue
+            if origin.object_id and origin.object_id in text:
                 score = 1.0
             else:
-                if legacy_id:
-                    continue
                 shared = len(
                     tokens
                     & set(_tokens(f"{row['title'] or ''} {row['summary'] or ''}"))

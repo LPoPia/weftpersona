@@ -20,44 +20,20 @@ from .status_store import report_component_failure
 logger = logging.getLogger(__name__)
 
 
-# Chroma 集合的向量维度固定；更换维度时使用新集合名。
-_COLLECTION = "sanae_events_r6"
-_EMBED_MODEL_SUBDIR = "models/bge-small-zh-v1.5"
+_EMBED_MODEL_SUBDIR = "models/bge-base-zh-v1.5"
+_EMBED_LEGACY_MODEL_SUBDIR = "models/bge-small-zh-v1.5"
+_EMBED_MODEL_SUBDIRS = (_EMBED_MODEL_SUBDIR, _EMBED_LEGACY_MODEL_SUBDIR)
 _EMBED_QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
 _EMBED_MAX_TOKENS = 512
 _WRITE_IMPORTANCE_FLOOR = 0.45
 _IMPORTANCE_CEILING = 0.95
-_DUPLICATE_IMPORTANCE_INCREMENT = 0.2
 
 _RECALL_LEXICAL_WEIGHT = 0.65
 _RECALL_SEMANTIC_WEIGHT = 0.35
-_RECALL_CHROMA_BONUS = 0.1
-_CHROMA_BONUS_MIN_COSINE = 0.2
 _RECALL_RECENCY_WEIGHT = 0.15
 _RECALL_RECENCY_DECAY_DAYS = 30
 
-_EXPLICIT_INJECT_MIN_RELEVANCE = 0.34
-_EXPLICIT_INJECT_MIN_SEMANTIC = 0.60
-
-_GAP_RECALL_WINDOW_DAYS = 14
-_INJECTION_RECALL_WINDOW_DAYS = 30
-
-_CONFIDENCE_DECAY_AFTER_DAYS = 30
-_SCHEDULE_TTL_DAYS = 7
-_DEFAULT_EVENT_TTL_DAYS = 14
-
-_GAP_INJECT_MAX_CHARS = 100
-_TRUST_WORDS = (
-    "记住",
-    "别忘了",
-    "明天记得",
-    "帮我",
-    "我要",
-    "想买",
-    "打算",
-    "考",
-    "背单词",
-)
+# Shared by lifecycle distillation; these labels are not used to admit private turns.
 _EMOTION_WORDS = ("烦", "累", "崩溃", "焦虑", "开心", "难过", "失眠")
 _RELATION_WORDS = (
     "内心",
@@ -70,8 +46,17 @@ _RELATION_WORDS = (
     "信任",
     "依靠",
 )
-_IMPORTANT_WORDS = ("面试", "考试", "大日子", "重要", "庇护", "约定")
-_COMMAND_PREFIXES = ("查一下", "搜索", "运行")
+
+_EXPLICIT_INJECT_MIN_RELEVANCE = 0.34
+_EXPLICIT_INJECT_MIN_SEMANTIC = 0.60
+
+_GAP_RECALL_WINDOW_DAYS = 14
+_INJECTION_RECALL_WINDOW_DAYS = 30
+
+_CONFIDENCE_DECAY_AFTER_DAYS = 30
+_DEFAULT_EVENT_TTL_DAYS = 14
+
+_GAP_INJECT_MAX_CHARS = 100
 _EXPLICIT_PAST_WORDS = (
     "上次",
     "之前",
@@ -108,22 +93,7 @@ _BUSY_WORDS = (
     "先处理",
     "晚点聊",
 )
-_TECH_WORDS = (
-    "代码",
-    "函数",
-    "接口",
-    "数据库",
-    "服务器",
-    "部署",
-    "Python",
-    "JavaScript",
-    "API",
-    "Git",
-)
-_SCHEDULE_WORDS = ("明天", "后天", "下周", "到时候", "日程", "预约", "面试", "考试")
-_PROMOTION_WORDS = ("记住", "别忘", "约好了", "很重要", "我最")
 _CONFLICT_WORDS = ("吵架", "争吵", "冲突", "闹矛盾", "分手", "绝交")
-_IMPACT_WORDS = ("崩溃", "非常", "特别", "极其", "严重", "影响", "后果", "失去", "再也")
 _DISTILL_TOPICS = {"关系", "身份", "偏好"}
 _SYSTEM_META_WORDS = (
     "系统提示",
@@ -142,17 +112,8 @@ _SYSTEM_META_WORDS = (
     "cron任务",
     "插件配置",
 )
-_TOPIC_WORDS = {
-    "关系": _RELATION_WORDS,
-    "身份": ("身份", "信仰者", "自我定位", "角色认同"),
-    "偏好": ("喜欢", "不喜欢", "偏好", "习惯"),
-    "购物": ("买", "购", "下单", "网购", "快递", "到货", "发货", "退货"),
-    "学习": ("学习", "考试", "背单词", "作业", "复习", "课程"),
-    "情绪": _EMOTION_WORDS,
-    "健康": ("生病", "头疼", "胃疼", "失眠", "医院", "吃药", "发烧"),
-    "生活": ("吃饭", "睡觉", "出门", "回家", "搬家", "旅行", "约会"),
-}
 _CN_RE = re.compile(r"[\u3400-\u9fff]")
+_CN_RUN_RE = re.compile(r"[\u3400-\u9fff]+")
 _EN_RE = re.compile(r"[A-Za-z0-9_]+")
 _META_TOKEN_RE = re.compile(
     r"\b(?:hermes|harness|codex|cron|plugin|token|provider|user\.md|memory\.md|memory|user)\b",
@@ -201,48 +162,6 @@ _SELFFOOTNOTE_MODAL_RE = re.compile(
 )
 _SELFFOOTNOTE_DEICTIC_RE = re.compile(
     r"(?:^(?:毕竟|反正|总之)?\s*(?:这种|这类|这些|这点|这事|这件事)|(?:这种|这类|这些|这点|这事|这件事)[^，。]{0,8}(?:重要|必须|一定|留档|存档))"
-)
-
-_APPRAISE_CONFLICT_WORDS = {
-    1: ("不太同意", "有点不对", "别这样", "先停一下"),
-    2: ("不同意", "不对", "凭什么", "质疑", "反驳", "你错了", "骗我"),
-    3: ("闭嘴", "滚", "废物", "恶心", "讨厌你", "背叛", "绝交", "分手"),
-}
-_APPRAISE_NEGATIVE_WORDS = (
-    "烦",
-    "累",
-    "崩溃",
-    "焦虑",
-    "难过",
-    "失望",
-    "生气",
-    "想哭",
-    "讨厌",
-    "痛苦",
-    "绝望",
-)
-_APPRAISE_POSITIVE_WORDS = (
-    "开心",
-    "高兴",
-    "喜欢",
-    "信任",
-    "珍惜",
-    "安心",
-    "幸福",
-    "谢谢",
-    "爱你",
-)
-_APPRAISE_STRONG_AFFECT_WORDS = (
-    "崩溃",
-    "绝望",
-    "气死",
-    "痛苦",
-    "太开心",
-    "爱死",
-    "好幸福",
-    "非常",
-    "特别",
-    "极其",
 )
 
 
@@ -310,26 +229,25 @@ def _tokens(text: str) -> List[str]:
     return parts
 
 
+def _contiguous_tokens(text: str) -> List[str]:
+    """Tokenize contiguous CJK runs and lowercased ASCII words without cross-gap bigrams."""
+    low = text.lower()
+    parts: List[str] = []
+    for run in _CN_RUN_RE.findall(low):
+        if len(run) == 1:
+            parts.append(run)
+        else:
+            parts.extend(run[i : i + 2] for i in range(len(run) - 1))
+    parts.extend(word.lower() for word in _EN_RE.findall(low))
+    return parts
+
+
 def event_topic(text: str) -> str:
-    for topic, words in _TOPIC_WORDS.items():
-        if any(word in text for word in words):
-            return topic
     return "其他"
 
 
 def event_keywords(text: str) -> str:
-    values: List[str] = []
-    for word in (
-        _TRUST_WORDS
-        + _EMOTION_WORDS
-        + _RELATION_WORDS
-        + _IMPORTANT_WORDS
-        + tuple(item for group in _TOPIC_WORDS.values() for item in group)
-    ):
-        if word in text and word not in values:
-            values.append(word)
-    values.extend(token for token in _tokens(text) if token not in values)
-    return " ".join(values[:16])
+    return " ".join(list(dict.fromkeys(_tokens(text)))[:16])
 
 
 # BGE 的检索前缀只加在问句侧，文档侧不加。
@@ -339,6 +257,7 @@ EmbedDirLike = str | os.PathLike[str]
 @dataclass(frozen=True)
 class _EmbedRuntime:
     dir: str
+    model_subdir: str
     session: Any
     tokenizer: Any
     numpy: Any
@@ -392,11 +311,11 @@ def reset_embedding_state(data_dir: EmbedDirLike | None = None) -> None:
         )
 
 
-def _embed_site_packages(directory: str) -> None:
+def configure_embedding(directory: Path, configured: str) -> None:
     import site as _site
     import sys as _sys
 
-    base = Path(directory) / "venv"
+    base = directory / "venv"
     candidates = [
         base
         / sub
@@ -404,6 +323,8 @@ def _embed_site_packages(directory: str) -> None:
         / "site-packages"
         for sub in ("lib", "lib64")
     ]
+    if configured:
+        candidates.insert(0, Path(configured).expanduser())
     with _EMBED_LOCK:
         added = False
         for candidate in candidates:
@@ -418,16 +339,38 @@ def _embed_site_packages(directory: str) -> None:
             importlib.invalidate_caches()
 
 
+def _resolve_embed_model(directory: Path) -> Optional[Tuple[str, Path, Path]]:
+    """Resolve FP32 model.onnx + tokenizer.json, preferring bge-base over legacy bge-small."""
+    for subdir in _EMBED_MODEL_SUBDIRS:
+        model_dir = directory / subdir
+        model_path = model_dir / "model.onnx"
+        tokenizer_path = model_dir / "tokenizer.json"
+        if model_path.is_file() and tokenizer_path.is_file():
+            return subdir, model_path, tokenizer_path
+    return None
+
+
+def active_embed_model_subdir(data_dir: EmbedDirLike) -> str:
+    """Return the loaded or resolved embedding model subdir (empty if unavailable)."""
+    directory = _normalize_embed_dir(data_dir)
+    if not directory:
+        return ""
+    slot = _get_or_create_embed_slot(directory)
+    with slot.lock:
+        if slot.runtime is not None:
+            return slot.runtime.model_subdir
+    resolved = _resolve_embed_model(Path(directory))
+    return resolved[0] if resolved is not None else ""
+
+
 def _load_embedder(directory: str) -> _EmbedRuntime | None:
     slot = _get_or_create_embed_slot(directory)
     with slot.lock:
         if slot.load_error or slot.runtime is not None:
             return slot.runtime
         try:
-            model_dir = Path(directory) / _EMBED_MODEL_SUBDIR
-            model_path = model_dir / "model.onnx"
-            tokenizer_path = model_dir / "tokenizer.json"
-            if not (model_path.is_file() and tokenizer_path.is_file()):
+            resolved = _resolve_embed_model(Path(directory))
+            if resolved is None:
                 slot.load_error = "model_missing"
                 logger.warning(
                     "sanae_mem: 本地语义模型文件缺失，跳过语义检索（dir=%s, model=%s）",
@@ -435,7 +378,7 @@ def _load_embedder(directory: str) -> _EmbedRuntime | None:
                     _EMBED_MODEL_SUBDIR,
                 )
                 return None
-            _embed_site_packages(directory)
+            model_subdir, model_path, tokenizer_path = resolved
             _np = importlib.import_module("numpy")
             _ort = importlib.import_module("onnxruntime")
             _Tokenizer = importlib.import_module("tokenizers").Tokenizer
@@ -455,6 +398,7 @@ def _load_embedder(directory: str) -> _EmbedRuntime | None:
             tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
             runtime = _EmbedRuntime(
                 directory,
+                model_subdir,
                 session,
                 tokenizer,
                 _np,
@@ -463,7 +407,7 @@ def _load_embedder(directory: str) -> _EmbedRuntime | None:
             logger.info(
                 "sanae_mem: 本地语义模型已加载（dir=%s, model=%s）",
                 directory,
-                _EMBED_MODEL_SUBDIR,
+                model_subdir,
             )
             slot.runtime = runtime
             return runtime
@@ -541,6 +485,23 @@ def _report_embedding_failure(directory: str, *, stage: str, error: str) -> None
     )
 
 
+def embed_batch(
+    texts: List[str], *, data_dir: EmbedDirLike
+) -> Optional[List[List[float]]]:
+    directory = _normalize_embed_dir(data_dir)
+    if not directory:
+        return None
+    if not texts:
+        return []
+    vectors = _onnx_embed(texts, directory=directory)
+    if vectors is None:
+        slot = _get_or_create_embed_slot(directory)
+        if slot.load_error:
+            _report_embedding_failure(directory, stage="load", error=slot.load_error)
+        return None
+    return vectors
+
+
 def _embed(text: str, *, data_dir: EmbedDirLike) -> List[float]:
     return _embed_text(text, data_dir=data_dir)[0]
 
@@ -553,10 +514,10 @@ def _pack_vector(vector: List[float] | None) -> bytes | None:
     return struct.pack(f"<{len(vector)}f", *vector) if vector else None
 
 
-def _unpack_vector(blob: Optional[bytes]) -> List[float]:
-    if not blob:
+def _unpack_vector(blob: bytes | None, dimensions: int) -> list[float]:
+    if not blob or len(blob) != dimensions * 4:
         return []
-    return list(struct.unpack(f"<{len(blob) // 4}f", blob))
+    return list(struct.unpack(f"<{dimensions}f", blob))
 
 
 def _cosine(left: List[float], right: List[float]) -> float:

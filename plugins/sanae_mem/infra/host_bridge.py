@@ -509,6 +509,8 @@ class VerifiedCronSend:
     text: str
     activity_class: str = ""
     message_id: str = ""
+    chat_id: str = ""
+    thread_id: str = ""
 
 
 def query_verified_cron_send_records(
@@ -619,6 +621,8 @@ def query_verified_cron_send_records(
                         "platform",
                         "activity_class",
                         "message_id",
+                        "chat_id",
+                        "thread_id",
                     )
                 },
             )

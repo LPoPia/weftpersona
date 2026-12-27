@@ -37,9 +37,7 @@ def _resolve_current_user_message(
     user_text: str,
 ) -> Optional[dict[str, object]]:
     receipt = delivery.receipt
-    fallback_msg_id = (
-        getattr(receipt, "incoming_message_id", "") or receipt.message_id
-    ).strip()
+    fallback_msg_id = receipt.incoming_message_id.strip()
     for msg in reversed(receipt.transcript):
         if not isinstance(msg, Mapping):
             continue
@@ -51,8 +49,8 @@ def _resolve_current_user_message(
             resolved = dict(msg)
             resolved["content"] = user_text
             if (
-                not str(resolved.get("platform_message_id") or "").strip()
-                and fallback_msg_id
+                fallback_msg_id
+                and not str(resolved.get("platform_message_id") or "").strip()
             ):
                 resolved["platform_message_id"] = fallback_msg_id
             return resolved
@@ -126,11 +124,19 @@ def settle_private_delivery(
         refused = ""
     if refused:
         return PrivateDeliverySettlementResult(processed=False, reason=refused)
-    user_text, image_context = delivered_user_input(
-        receipt.user_message,
-        has_native_image=getattr(receipt, "has_native_image", False) is True,
+    user_text, image_context = (
+        ("", "")
+        if delivery.self_initiated
+        else delivered_user_input(
+            receipt.user_message,
+            has_native_image=getattr(receipt, "has_native_image", False) is True,
+        )
     )
-    clean_user_text = user_text.strip()
+    authored_user_message = (
+        delivery.authored_user_message
+        if delivery.authored_user_message is not None
+        else user_text
+    )
 
     if cached is not None and not snapshot_scope_matches(cached.snapshot.scope, scope):
         cached = None
@@ -143,14 +149,21 @@ def settle_private_delivery(
         )
     )
 
-    candidate_ids = provider.ingest.record_private_turn(
-        clean_user_text,
-        receipt.clean_text,
-        access=access,
-        current_message=_resolve_current_user_message(delivery, clean_user_text),
-        platform=receipt.platform,
-        author_id=receipt.sender_id,
-        delivered_at=float(receipt.delivered_at),
+    candidate_ids, ingest_failed = (
+        ([], False)
+        if delivery.self_initiated
+        else provider.ingest.record_private_turn(
+            authored_user_message,
+            receipt.clean_text,
+            access=access,
+            current_message=_resolve_current_user_message(
+                delivery, authored_user_message
+            ),
+            platform=receipt.platform,
+            author_id=receipt.sender_id,
+            turn_id=receipt.turn_id,
+            delivered_at=float(receipt.delivered_at),
+        )
     )
     recall_failed = settle_confirmed_recall(provider, cached) if cached else ()
 
@@ -166,7 +179,7 @@ def settle_private_delivery(
         ),
         turn_event_ids=tuple(candidate_ids),
     )
-    incomplete_steps: list[str] = []
+    incomplete_steps: list[str] = ["ingest_failed"] if ingest_failed else []
     if "daily" in failures:
         incomplete_steps.append("daily_failed")
     if "commitments" in failures:

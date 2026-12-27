@@ -21,7 +21,8 @@ Move past customer-service tone and brittle rule-books so virtual characters ret
 > **Origin of the Name & `sanae_*` Prefix**: *Weft* is the thread woven across the static warp—a living persona is woven turn by turn through lived episodes, lingering mood, and circadian rhythm rather than one giant static prompt. The `sanae_mem` / `sanae_*` prefix honors the first long-running reference instance (Sanae Kochiya) and preserves host-hook compatibility; persona name, partner title, role, and pronouns are fully parameterized for any custom character.
 
 > [!WARNING]
-> **Operational Note**: Forgetting curves, staged verification, and nightly metabolism greatly reduce upkeep, but **cannot replace periodic human audits**. Back up and periodically inspect `MEMORY.md`, `USER.md`, commitments, and vector indexes.
+> - **Operational Note**: Forgetting curves, staged verification, and nightly metabolism greatly reduce upkeep, but **cannot replace periodic human audits**. Back up and periodically inspect `MEMORY.md`, `USER.md`, commitments, and the SQLite database.
+> - **Known Limitations (Commercial Model & Prompt Boundaries)**: This framework operates purely at inference time through context assembly and external memory without modifying model weights. Built-in deference/explanation reflexes and autoregressive repetition patterns in closed commercial models cannot be fully eliminated by prompting alone. Meanwhile, persona specs, subjectivity prompts, behavior rules, resident memories, and per-turn dynamic state all share one context window and take effect together, introducing inherent multi-prompt coupling and attention dilution—piling on more rules typically yields diminishing returns and can pull responses toward cautious, analytical phrasing.
 
 ---
 
@@ -38,7 +39,7 @@ flowchart TB
         P0 --> P1 --> P2
     end
 
-    subgraph Async["2. Post-Delivery Asynchronous Metabolism (Schema v12)"]
+    subgraph Async["2. Post-Delivery Asynchronous Metabolism (Schema v16)"]
         A1["6-Axis Mood × First-Person Inner Voice<br/>Global Continuity · Per-Person Isolation"]
         A2["Unified Staging Buffer (memory_staging)<br/>30m/10-Turn Evidence → Fast Route → Offline Deep Review"]
         A3["Orthogonal Circadian Clock (sleep_rhythm_state)<br/>00:00–08:00 Baseline · 3-Tier Daytime Rest · Held Unreads"]
@@ -72,7 +73,7 @@ flowchart TB
 | **Commitments / Videos / Memes** | Completed/canceled archived on close; stalled one-off tasks archive after 20 days; videos & memes (incl. text-only private memes) do not decay | No (archived before removal) |
 
 3. **Orthogonal Circadian Clock & Real Sleep**: Energy and sleep run independently of psychological mood on a `00:00–08:00 ± 45min` baseline, persisting dynamic target sleep need at bedtime and settling energy once on overnight wake. Daytime low energy never locks an 8-hour overnight gate—instead it separates into **quiet rest**, **30–60 min short naps**, and a **3-hour deep catch-up nap**, with both naps waking on a single message and never triggering overnight reflection. Overnight sleep persists unread messages on disk with a maintainer burst-wake threshold, renders four objective wake phrasings without scripting grumpiness, and never cuts off associative recall when tired.
-4. **Unified Persona Base Across Detached Wakes & Async Drawing**: Private free-think (`private_owner`), public browsing (`public_clean`), and overnight reflection (`no_outbound`) all share the full persona base (`build_sanae_wake_base`: active persona, `SOUL.md`, `BEHAVIOR.md`, resident files, and read-only own memory). Public browsing isolates only private chat transcripts and outsiders' memories; drawing runs asynchronously in the background with a single-line transient progress indicator; overnight reflection is physically zero-outbound with bounded read-only memory search, separating objective `journal` entries from an optional subjective `afterglow` carried gently into next morning's wake.
+4. **Unified Persona Base Across Detached Wakes & Async Drawing**: Private free-think (`private_owner`), public browsing (`public_clean`), and overnight reflection (`no_outbound`) all share `build_sanae_wake_base`. `private_owner` and `no_outbound` keep resident files (`MEMORY.md` / `USER.md`) and live mood/context views, whereas `public_clean` keeps the active persona, `SOUL.md`, `BEHAVIOR.md`, and read-only public memory search without loading `USER.md`, `MEMORY.md`, or private mood/daily context views. Drawing runs asynchronously in the background with a single-line transient progress indicator; overnight reflection is physically zero-outbound with bounded read-only memory search, separating objective `journal` entries from an optional subjective `afterglow` carried gently into next morning's wake.
 
 ---
 
@@ -82,7 +83,7 @@ flowchart TB
 
 ### 1. Host Runtime Boundary
 Built on the `MemoryProvider` interface of [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent):
-- **Stock Upstream Hermes**: SQLite/Chroma storage, forgetting curves, search, meme, and video tools run out of the box.
+- **Stock Upstream Hermes**: SQLite storage, forgetting curves, search, meme tools, and the unified external-source contract run out of the box (video detail tools are provided by external source plugins through the contract).
 - **Extended Host Contracts (`hermes_host_contracts.py`)**: Post-delivery settlement, 3-tier `ephemeral` wire isolation, persistent inbound sleep hold & mechanical wake, detached background turns, async image generation, pre-write mutation gating, and group reply controls require host-side contracts and degrade gracefully when absent (see [Host Extensions Guide](docs/en/host-extensions.md)).
 
 ### 2. Model Slots & Automatic Fallbacks (Minimum 2 Models)
@@ -95,7 +96,7 @@ Built on the `MemoryProvider` interface of [NousResearch/hermes-agent](https://g
 | **Lightweight Decision** | `plugins.sanae_mem.decision` | Optional | Pre-turn associative recall, 6-axis mood grading, 5-way staging triage | Falls back to Flash mood grading + `spark` |
 
 ### 3. Installation & Minimal `config.yaml`
-1. Copy or symlink [`plugins/sanae_mem`](plugins/sanae_mem) to `$HERMES_HOME/plugins/sanae_mem` (new databases initialize directly at Schema `v12`);
+1. Copy or symlink [`plugins/sanae_mem`](plugins/sanae_mem) to `$HERMES_HOME/plugins/sanae_mem` (new databases initialize at Schema `v16`; existing `v8–v15` databases migrate on first writable open);
 2. Place [`prompts/SOUL.md`](prompts/SOUL.md) and [`prompts/BEHAVIOR.md`](prompts/BEHAVIOR.md) in `$HERMES_HOME/`;
 3. Add the minimal configuration (full options, group switches, and multi-platform bindings in [Plugin Reference](plugins/sanae_mem/README.md)):
 
@@ -110,7 +111,7 @@ plugins:
   sanae_mem:
     shadow: false
     read_gate: explicit
-    semantic_backend: chroma
+    semantic_backend: sqlite
     persona_name: "早苗"        # Your custom character name
     partner_name: ""            # Optional partner display name in background prompts
     partner_role: "对话伙伴"    # Relationship role
@@ -130,6 +131,12 @@ auxiliary:
   # sanae_extract and decision are optional: when omitted, sanae_extract falls back to the main model
 ```
 
+External sources use one platform-independent, plugin-bound contract: general materials stay in `source_materials`, while videos remain permanently in the separate `video_watches` store. The stores do not copy or reference each other; experiences point to their record by `(store_kind, target_id)`. Background archiving is not a completed read; only a trusted receipt confirms a reading experience. Third-party source plugins can submit, confirm, query, and fetch details through the same contract. See the [plugin reference](plugins/sanae_mem/README.md).
+
+Automatic event ingestion uses contextual model judgment to identify information type and lasting value; Python keyword lists do not decide semantic admission. Event records retain claim subject, kind, certainty, and source wording, and distinguish changed facts from corrected misunderstandings. Source material can be reused while each verified reading or viewing experience keeps its own receipt and access scope. Reading or analyzing material alone does not establish that it was read or watched.
+
+Legacy `semantic_backend: chroma` configurations use SQLite. The existing `chroma_site_packages` setting still locates local embedding dependencies. See the [plugin reference](plugins/sanae_mem/README.md) for model and dependency paths.
+
 ---
 
 <a name="benchmarks"></a>
@@ -148,7 +155,7 @@ Across six-stage prompt ablations and controlled stress tests on DeepSeek V4 Pro
 
 ## 4. Documentation & Source Navigation
 
-- **[Live Benchmark Samples](docs/en/benchmark-samples.md)** — 4-model side-by-side transcripts, CoT excerpts, `v5 → v10` ablation metrics, and known limitations
+- **[Live Benchmark Samples](docs/en/benchmark-samples.md)** — 2026-12 live-run conversation excerpts, six-axis write-side logs, and four-model known limitations
 - **[How to Simulate a Living Person with LLMs](docs/en/how-to-simulate-a-living-person.md)** — Memory layering, affective dynamics, context gating, and anti-customer-service design
 - **[Research Directions & Five Empirical Laws](docs/en/research-directions-and-laws.md)** — Theoretical grounding and cross-model engineering laws
 - **[System Architecture](docs/en/architecture.md)** · **[Host Extensions Guide](docs/en/host-extensions.md)** · **[Plugin Reference](plugins/sanae_mem/README.md)**

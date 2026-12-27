@@ -248,7 +248,7 @@ def _sample_distant_memories(
             "    AND json_extract(source_context, '$.visibility')='public'"
             "  )"
             ") "
-            "AND blacklist=0 AND expired_at IS NULL "
+            "AND blacklist=0 AND superseded_by IS NULL AND expired_at IS NULL "
             "AND COALESCE(a_conflict, 0) = 0 AND COALESCE(topic, '') <> '情绪' "
             "AND raw NOT LIKE '我说过：%' "
             "AND (tier IN ('important', 'long', 'distilled') OR (json_valid(source_context) "
@@ -258,7 +258,7 @@ def _sample_distant_memories(
             (owner_key,),
         ).fetchall()
         video_rows = conn.execute(
-            "SELECT owner_key, platform, source_object_id, bvid, title, summary, analysis, captions, "
+            "SELECT owner_key, source_plugin, platform, source_object_id, bvid, title, summary, analysis, captions, "
             "source_context, mode, raw_observation "
             "FROM video_watches "
             "WHERE ("
@@ -275,7 +275,7 @@ def _sample_distant_memories(
             "ORDER BY watched_at DESC",
             (owner_key,),
         ).fetchall()
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     for video in video_rows:
         origin = watch_row_origin(
             video["source_context"],
@@ -283,14 +283,15 @@ def _sample_distant_memories(
             video["source_object_id"],
             video["bvid"],
         )
-        if origin is None or (origin.object_id and origin.key in seen):
+        plugin = str(video["source_plugin"] or "").strip()
+        if origin is None or (origin.object_id and (plugin, *origin.key) in seen):
             continue
         source = parse_source(video["source_context"]) or {}
         if not str(video["owner_key"] or "").strip() and not public_video_origin(
             source, origin
         ):
             continue
-        seen.add(origin.key)
+        seen.add((plugin, *origin.key))
         title = str(video["title"] or "").strip()
         raw = video["summary"]
         if video["analysis"]:
@@ -306,6 +307,7 @@ def _sample_distant_memories(
             )
         source.update(
             kind="video",
+            source_plugin=plugin,
             platform=origin.platform,
             source_object_id=origin.object_id,
             ref=origin.ref,

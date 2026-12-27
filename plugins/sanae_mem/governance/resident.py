@@ -35,7 +35,6 @@ from ..infra.textutil import (
     _fingerprint,
     _pack_vector,
     _tokens,
-    _unpack_vector,
     event_keywords,
     event_topic,
 )
@@ -601,19 +600,17 @@ class ResidentMemory:
             return {}, self._demotion_failure(target, now, "archive", "archive_failed")
 
         destinations = {}
-        vectors = []
         try:
             # The approved entries make space together. Commit every destination
-            # before updating the index or removing the resident source.
+            # before removing the resident source.
             with self._runtime.sqlite.transaction() as conn:
                 for entry, receipt in receipts.items():
                     row = self._archived_event(conn, target, entry, receipt)
                     if row is not None:
                         event_id = int(row["id"])
-                        vector = _unpack_vector(row["vec"])
                     else:
                         touched = state["entries"].get(_entry_key(target, entry), {})
-                        row, vector = self._demoted_event_values(
+                        row = self._demoted_event_values(
                             target,
                             entry,
                             receipt["attempt_id"],
@@ -627,19 +624,6 @@ class ResidentMemory:
                             raise ValueError("resident destination was forgotten")
                         event_id = insert_event_columns(conn, row)
                     destinations[entry] = event_id
-                    if vector:
-                        vectors.append(
-                            (
-                                event_id,
-                                str(row["summary"] or ""),
-                                str(row["topic"] or ""),
-                                float(row["importance"] or DEMOTED_IMPORTANCE),
-                                str(row["ts"] or ""),
-                                vector,
-                            )
-                        )
-            for indexed in vectors:
-                self._runtime.event_store.upsert_vector(*indexed)
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.warning(
                 "sanae_mem: resident demote event write failed (%s)", type(exc).__name__
@@ -651,7 +635,7 @@ class ResidentMemory:
 
     def _demoted_event_values(
         self, target: str, entry: str, attempt_id: str, last_active: str, now: datetime
-    ) -> tuple[dict[str, Any], list[float] | None]:
+    ) -> dict[str, Any]:
         body = re.sub(r"\s+", " ", entry).strip()
         if not body:
             raise ValueError("resident entry has no persisted text")
@@ -694,7 +678,7 @@ class ResidentMemory:
             "source_context": source_json(
                 {"kind": DEMOTE_SOURCE_KIND, "ref": attempt_id, "visibility": "private"}
             ),
-        }, vector
+        }
 
     @staticmethod
     def _locate_with_hash(
@@ -742,7 +726,7 @@ class ResidentMemory:
         # Legacy staged receipts may lack matching provenance, so use their saved event id
         # or the old post-baseline exact-entry lookup.
         return conn.execute(
-            "SELECT id, summary, topic, importance, ts, vec FROM events "
+            "SELECT id FROM events "
             f"WHERE owner_key=? AND fact_subject=? AND ({raw_match}) "
             "AND (source_context=? OR (? AND id>? AND (id=? OR promoted_reason=?) "
             "AND blacklist=0 AND tier IN ('long', 'dormant', 'important') "

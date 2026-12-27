@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from dataclasses import dataclass
 from typing import Callable, Mapping
@@ -14,13 +13,6 @@ from .event_fields import parse_source
 BILIBILI_PLATFORM = "bilibili"
 BILIBILI_PLUGIN = "bilibili_public"
 BILIBILI_REPLY_TABLE = "bilibili_reply_receipts"
-BILIBILI_VIDEO_PREFIX = "https://www.bilibili.com/video/"
-BILIBILI_VIDEO_ID_GLOB = "BV" + "[0-9A-Za-z]" * 10
-BILIBILI_VIDEO_ID_LENGTH = 12
-VIDEO_MEME_OCCURRENCE_KINDS = frozenset(
-    {"comment", "danmaku", "caption", "title", "description"}
-)
-_BVID = re.compile(BILIBILI_VIDEO_ID_GLOB)
 _NON_CONVERSATION_SOURCES = frozenset(
     {"subagent", "tool", "system", "background_review", BILIBILI_PLATFORM}
 )
@@ -82,32 +74,6 @@ def is_non_conversation_source(platform: str) -> bool:
     return platform in _NON_CONVERSATION_SOURCES
 
 
-def bilibili_video_url(object_id: str) -> str:
-    return f"{BILIBILI_VIDEO_PREFIX}{object_id}/"
-
-
-def bilibili_video_id(stored_id: str, ref: str = "") -> str:
-    if not stored_id and ref.startswith(BILIBILI_VIDEO_PREFIX):
-        stored_id = ref.removeprefix(BILIBILI_VIDEO_PREFIX).removesuffix("/")
-    return stored_id if _BVID.fullmatch(stored_id) else ""
-
-
-def find_bilibili_video_id(text: str) -> str:
-    match = _BVID.search(text)
-    return match.group() if match else ""
-
-
-def verified_video_meme_origin(
-    platform: str, plugin: str, object_id: str, locator: str
-) -> bool:
-    return bool(
-        platform == BILIBILI_PLATFORM
-        and plugin == BILIBILI_PLUGIN
-        and object_id
-        and locator.rstrip("/") == f"{BILIBILI_VIDEO_PREFIX}{object_id}"
-    )
-
-
 def web_locator(value: str) -> bool:
     try:
         parsed = urlsplit(value)
@@ -143,40 +109,37 @@ def video_origin(
     legacy_id: str = "",
     watch_row: bool = False,
 ) -> VideoOrigin | None:
-    """Decode a typed video row, explicit video provenance, or a supported legacy source."""
+    """Decode a typed video source, with narrow compatibility for old Bilibili rows."""
     stored_platform = platform.strip().lower()
     stated_platform = source.get("platform", "").strip().lower()
     if stored_platform and stated_platform and stored_platform != stated_platform:
         return None
     platform = stated_platform or stored_platform
+    stored_object_id = object_id.strip()
+    stated_object_id = source.get("source_object_id", "").strip()
+    if stored_object_id and stated_object_id and stored_object_id != stated_object_id:
+        return None
+    object_id = stated_object_id or stored_object_id
     ref = source.get("ref", "")
     kind = source.get("kind", "")
-    legacy_bilibili = platform == BILIBILI_PLATFORM or (
-        not platform and (watch_row or kind == "video")
-    )
-    if (
-        legacy_bilibili
-        and not platform
-        and (kind == "video" or bilibili_video_id(legacy_id or object_id, ref))
-    ):
-        platform = BILIBILI_PLATFORM
-    if not platform and not (object_id or ref):
-        return None
-    if not (
-        watch_row
-        or kind == "video"
-        or (legacy_bilibili and kind in {"", "self", "unknown", "maintainer"})
-    ):
-        return None
+    if watch_row and platform and object_id and not ref:
+        # A legacy local row can be familiar to its owner without a public locator.
+        return VideoOrigin(platform, object_id, "")
+    if kind == "video":
+        if not platform or not object_id or not ref or not web_locator(ref):
+            return None
+        return VideoOrigin(platform, object_id, ref)
 
-    object_id = object_id.strip() or source.get("source_object_id", "")
-    if not object_id and platform and legacy_id.startswith(platform + ":"):
-        object_id = legacy_id.removeprefix(platform + ":")
-    if legacy_bilibili:
-        object_id = object_id or bilibili_video_id(legacy_id, ref)
-        if not ref and object_id:
-            ref = bilibili_video_url(object_id)
-    return VideoOrigin(platform, object_id, ref)
+    old_id = _legacy_bilibili_id(legacy_id or object_id)
+    if not old_id and kind == "self" and not object_id:
+        old_id = _legacy_bilibili_id(ref.rstrip("/").rsplit("/", 1)[-1])
+    if (watch_row or kind == "self") and old_id:
+        if platform and platform != BILIBILI_PLATFORM:
+            return None
+        if ref and not _legacy_bilibili_ref_matches(ref, old_id):
+            return None
+        return VideoOrigin(BILIBILI_PLATFORM, old_id, ref)
+    return None
 
 
 def public_video_origin(source: Mapping[str, str], origin: VideoOrigin | None) -> bool:
@@ -188,22 +151,26 @@ def public_video_origin(source: Mapping[str, str], origin: VideoOrigin | None) -
         or source.get("certainty") != "observed"
     ):
         return False
-    ref = source.get("ref", "")
-    if origin.platform == BILIBILI_PLATFORM:
-        return (
-            source.get("kind") in {"", "self"}
-            and bilibili_video_id("", ref) == origin.object_id
-        )
     return (
         source.get("kind") == "video"
         and source.get("platform") == origin.platform
-        and bool(ref)
-        and web_locator(ref)
+        and (
+            not source.get("source_object_id")
+            or source.get("source_object_id") == origin.object_id
+        )
+        and source.get("ref") == origin.ref
+        and bool(origin.ref)
+        and web_locator(origin.ref)
+    ) or (
+        source.get("kind") == "self"
+        and origin.platform == BILIBILI_PLATFORM
+        and _legacy_bilibili_ref_matches(source.get("ref", ""), origin.object_id)
+        and source.get("ref") == origin.ref
     )
 
 
 def watch_row_origin(
-    source_context: object, platform: object, object_id: object, legacy_id: object
+    source_context: object, platform: object, object_id: object, legacy_id: object = ""
 ) -> VideoOrigin | None:
     return video_origin(
         parse_source(source_context) or {},
@@ -215,8 +182,6 @@ def watch_row_origin(
 
 
 def video_storage_key(origin: VideoOrigin) -> str:
-    if origin.platform == BILIBILI_PLATFORM:
-        return origin.object_id
     return f"{origin.platform}:{origin.object_id}"
 
 
@@ -226,11 +191,35 @@ def legacy_event_origin(source: Mapping[str, str], raw: str) -> VideoOrigin | No
         return origin
     if source.get("platform") or source.get("kind") not in (None, "", "self"):
         return None
-    if _legacy_bilibili_playback(raw) and (object_id := find_bilibili_video_id(raw)):
+    if _legacy_bilibili_playback(raw) and (
+        object_id := _legacy_bilibili_id_in_text(raw)
+    ):
         return video_origin(
             source, platform=BILIBILI_PLATFORM, object_id=object_id, watch_row=True
         )
     return None
+
+
+def _legacy_bilibili_id(value: str) -> str:
+    """Recognize the old standalone BV identifier only while reading legacy rows."""
+    candidate = value.strip()
+    if len(candidate) != 12 or not candidate.startswith("BV"):
+        return ""
+    return candidate if candidate[2:].isalnum() and candidate[2:].isascii() else ""
+
+
+def _legacy_bilibili_id_in_text(value: str) -> str:
+    start = value.find("BV")
+    while start >= 0:
+        candidate = value[start : start + 12]
+        if _legacy_bilibili_id(candidate):
+            return candidate
+        start = value.find("BV", start + 2)
+    return ""
+
+
+def _legacy_bilibili_ref_matches(ref: str, object_id: str) -> bool:
+    return ref.rstrip("/") == f"https://www.bilibili.com/video/{object_id}"
 
 
 def _legacy_bilibili_playback(raw: str) -> str:

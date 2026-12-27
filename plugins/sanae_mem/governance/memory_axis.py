@@ -393,7 +393,7 @@ class MemoryAxis:
         rows = self._sqlite.fetchall(
             f"""WITH scoped AS NOT MATERIALIZED (
                     SELECT {_AXIS_EVENT_COLUMNS} FROM events
-                     WHERE owner_key IN (SELECT value FROM json_each(?)) AND blacklist=0
+                     WHERE owner_key IN (SELECT value FROM json_each(?)) AND blacklist=0 AND superseded_by IS NULL
                 ), recent AS (
                     SELECT id FROM scoped WHERE created_at>=? AND ({pattern or "0"})
                      ORDER BY id DESC LIMIT ?
@@ -489,7 +489,7 @@ class MemoryAxis:
             if row is not None
             else conn.execute(
                 """SELECT id, owner_key, tier, updated_at, promoted_reason, candidate_reason
-               FROM events WHERE id=? AND blacklist=0""",
+               FROM events WHERE id=? AND blacklist=0 AND superseded_by IS NULL""",
                 (int(event_id),),
             ).fetchone()
         )
@@ -514,7 +514,7 @@ class MemoryAxis:
                       half_life_days=?,
                       curve_ttl='', pending_to='', ttl_expire=NULL, expired_at=NULL,
                       promoted_reason=?
-               WHERE id=? AND owner_key=? AND blacklist=0 AND tier<>'long'
+               WHERE id=? AND owner_key=? AND blacklist=0 AND superseded_by IS NULL AND tier<>'long'
                  AND (updated_at IS ? )""",
             (
                 stamp,
@@ -616,7 +616,7 @@ class MemoryAxis:
                 fields = ("owner_key", "raw", "summary", "a_conflict", "created_at")
                 match = " AND ".join(f"{field} IS ?" for field in fields)
                 current = conn.execute(
-                    f"""SELECT {_AXIS_EVENT_COLUMNS} FROM events WHERE id=? AND blacklist=0
+                    f"""SELECT {_AXIS_EVENT_COLUMNS} FROM events WHERE id=? AND blacklist=0 AND superseded_by IS NULL
                        AND owner_key IN (SELECT value FROM json_each(?)) AND {match}""",
                     (
                         event_id,
@@ -1019,7 +1019,7 @@ class MemoryAxis:
         allowed = self._read_owner_keys(owner)
         placeholders = ",".join("?" for _ in allowed)
 
-        eligible = f"""tier='short' AND blacklist=0 AND expired_at IS NULL
+        eligible = f"""tier='short' AND blacklist=0 AND superseded_by IS NULL AND expired_at IS NULL
                        AND COALESCE(a_conflict, 0) < 2
                        AND {exclude_group_rows()}
                        AND owner_key IN ({placeholders})"""

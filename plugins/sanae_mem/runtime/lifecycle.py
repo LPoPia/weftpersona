@@ -338,17 +338,7 @@ class Lifecycle:
                 now.isoformat(),
                 event_version=event_version,
             )
-        if row is None:
-            return False
-        self._runtime.event_store.upsert_vector(
-            int(event_id),
-            distilled,
-            str(row["topic"] or ""),
-            float(row["importance"]),
-            str(row["ts"]),
-            vector,
-        )
-        return True
+        return row is not None
 
     def compact(self, now: Optional[datetime] = None) -> dict:
         return self.run_compaction(now, demote_cold=False).report

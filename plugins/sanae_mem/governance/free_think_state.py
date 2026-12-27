@@ -75,10 +75,19 @@ _LEGACY_FREE_THINK_PROMPT = (
     "确实想过、想留下的一点，用第一人称写在 JSON 对象的 reflection 字段里。"
     "想到的事只当作想法，别写成已经做过；如果没有想留下的内容，只回 [SILENT]。"
 )
-_FREE_THINK_PROMPT = (
+_PREVIOUS_FREE_THINK_PROMPT = (
     "这段空闲时间你自己安排，想怎么过都行。可以随手逛逛 B 站，也可以顺着最近想弄明白的事"
     "上网查一查，或者干脆什么都不做。有些念头只想留给自己，就写进日记。"
     "真有话想私下跟对方说，最后的回复就是你想发的那句话。没有要发的话，最后只回 [SILENT]。"
+    "这一轮里实际做过的事才算经历，只是想过的依然是念头。"
+)
+_LEGACY_FREE_THINK_PROMPTS = (
+    _LEGACY_FREE_THINK_PROMPT,
+    _PREVIOUS_FREE_THINK_PROMPT,
+)
+_FREE_THINK_PROMPT = (
+    "这段空闲时间由你自己安排。想逛逛 B 站、上网查点好奇的事、翻翻笔记、画张小画、写两句日记，"
+    "或者单纯歇会儿，都可以。有话想对熟人说，最后的回复就是你想发的那句话；不想发消息，最后只回 [SILENT]。"
     "这一轮里实际做过的事才算经历，只是想过的依然是念头。"
 )
 
@@ -135,7 +144,7 @@ def _owned_free_think_job(job: Mapping[str, object], owner: str | None = None) -
     elif not name.startswith(_FREE_THINK_PREFIX):
         return False
     prompt = job.get("prompt")
-    if prompt in (_LEGACY_FREE_THINK_PROMPT, _FREE_THINK_PROMPT):
+    if prompt in (*_LEGACY_FREE_THINK_PROMPTS, _FREE_THINK_PROMPT):
         return True
     bound_owner = str(job.get("bound_owner") or "").strip()
     if not bound_owner:

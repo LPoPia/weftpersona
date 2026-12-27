@@ -14,6 +14,7 @@ from typing import (
     Any,
     List,
     Mapping,
+    NotRequired,
     Optional,
     Sequence,
     TypedDict,
@@ -30,10 +31,13 @@ from ..infra.event_fields import (
 )
 from ..infra.host_bridge import get_hermes_home
 from ..infra.textutil import (
+    _EXPLICIT_INJECT_MIN_SEMANTIC,
     _candidate_text,
+    _contiguous_tokens,
     _embed,
     _fingerprint,
     _pack_vector,
+    _tokens,
     event_keywords,
 )
 from .database import owner_predicate
@@ -42,17 +46,12 @@ from .event_recall import HISTORICAL_LIMIT_NOTICE as HISTORICAL_LIMIT_NOTICE
 from .event_recall import (
     SUMMARY_SOURCE_DISTILLED,
     SUMMARY_SOURCE_GIST_FADED,
+    VISIBLE_TTL,
     EventRecall,
 )
 from .event_recall import SUMMARY_SOURCE_HISTORICAL as SUMMARY_SOURCE_HISTORICAL
 from .event_recall import SUMMARY_SOURCE_ORIGINAL as SUMMARY_SOURCE_ORIGINAL
 from .event_recall import gist_provenance as gist_provenance
-from .event_vectors import (
-    EventVectorIndex,
-    VectorCollection,
-)
-from .event_vectors import chroma_backend_errors as chroma_backend_errors
-from .event_vectors import is_chroma_backend_failure as is_chroma_backend_failure
 
 if TYPE_CHECKING:
     from ..governance.turn_authority import TurnAuthority
@@ -127,6 +126,11 @@ _ARCHIVE_PROVENANCE = (
     "involved_owner_keys",
     "read_scope",
     "shared_view",
+    "claim_kind",
+    "claim_subject",
+    "claim_certainty",
+    "superseded_by",
+    "supersession_kind",
 )
 _ARCHIVE_COLUMNS = ", ".join(_ARCHIVE_PROVENANCE)
 _OCCURRENCE_ARCHIVE_COLUMNS = (
@@ -138,7 +142,8 @@ _HAS_GROUNDED_EVIDENCE = "events.id IN (SELECT event_id FROM recognition_evidenc
 _DISTILLABLE = """blacklist=0 AND distilled_at IS NULL
     AND (tier='short' OR (tier IN ('long','important') AND length(raw)>150))
     AND COALESCE(summary_source,'') NOT IN ('gist_faded', 'distilled')
-    AND expired_at IS NULL AND (ttl_expire IS NULL OR ttl_expire>?)"""
+    AND expired_at IS NULL AND superseded_by IS NULL
+    AND (ttl_expire IS NULL OR ttl_expire>?)"""
 
 
 class EventDraft(TypedDict):
@@ -168,6 +173,11 @@ class EventDraft(TypedDict):
     half_life_days: float
     curve_ttl: str
     original_fingerprint: str
+    claim_kind: NotRequired[str]
+    claim_subject: NotRequired[str]
+    claim_certainty: NotRequired[str]
+    supersession_kind: NotRequired[str]
+    superseded_by: NotRequired[int | None]
 
 
 def insert_event_columns(conn: sqlite3.Connection, values: Mapping[str, Any]) -> int:
@@ -226,12 +236,11 @@ class EventStore:
     def __init__(self, runtime: Runtime) -> None:
         self._runtime = runtime
         self._sqlite = runtime.sqlite
-        self._vectors = EventVectorIndex(runtime)
-        self._recall = EventRecall(runtime, self._vectors)
+        self._recall = EventRecall(runtime)
 
     @staticmethod
     def backup_paths(data_dir: Path) -> list[str]:
-        return [str(data_dir / name) for name in ("sanae.db", "chroma", "memes")]
+        return [str(data_dir / name) for name in ("sanae.db", "memes")]
 
     def _cron_maintenance_authorized(self) -> bool:
         """True only for a trusted local/cron maintenance runtime in its own HOME."""
@@ -402,7 +411,7 @@ class EventStore:
             scope, params = self.read_scope_clause(self._runtime.owner_key)
             rows = conn.execute(
                 f"""SELECT id,{_CURVE_READ_COLUMNS} FROM events
-                    WHERE id IN ({marks}) AND blacklist=0 AND {scope}""",
+                    WHERE id IN ({marks}) AND blacklist=0 AND superseded_by IS NULL AND {scope}""",
                 (*unique, *params),
             )
             changes = [
@@ -476,12 +485,49 @@ class EventStore:
             return "0", []
         return owner_predicate(keys or [""])
 
+    def current_claims(
+        self, access: TurnAuthority, text: str
+    ) -> dict[int, sqlite3.Row]:
+        owner = access.write_owner
+        if (
+            not owner
+            or owner not in access.read_owners
+            or access.scene not in {"private_maintainer", "private_external"}
+        ):
+            return {}
+        related = [
+            hit["id"]
+            for hit in self.search({"query": text, "top_k": 8}, access=access)
+            if hit.get("claim_kind") and not hit.get("shared")
+        ]
+        rows = self._sqlite.fetchall(
+            f"""SELECT id,raw,claim_kind,claim_subject,claim_certainty,updated_at,
+                       CASE WHEN summary_source IN (?,?) THEN summary ELSE raw END AS evidence
+                  FROM events WHERE owner_key=? AND {exclude_group_rows()}
+                   AND blacklist=0 AND superseded_by IS NULL AND expired_at IS NULL
+                   AND tier<>'dormant' AND {VISIBLE_TTL} AND claim_kind<>''
+                   AND CASE WHEN json_valid(read_scope)
+                       THEN json_extract(read_scope,'$.kind')='owner'
+                        AND json_extract(read_scope,'$.owner')=? END
+                 ORDER BY id IN (SELECT value FROM json_each(?)) DESC,
+                          updated_at DESC,id DESC LIMIT 12""",
+            (
+                SUMMARY_SOURCE_GIST_FADED,
+                SUMMARY_SOURCE_HISTORICAL,
+                owner,
+                datetime.now().astimezone().isoformat(),
+                owner,
+                json.dumps(related),
+            ),
+        )
+        return {row["id"]: row for row in rows}
+
     def find_duplicate_candidates(
         self,
         conn: sqlite3.Connection,
         session_id: str,
-        cutoff: str,
         *,
+        previous: sqlite3.Row | None,
         group: GroupAccess,
         owner_key: str,
         experience_subject: str,
@@ -501,9 +547,7 @@ class EventStore:
         clauses = [
             "blacklist=0",
             "tier<>'dormant'",
-            "((session_id=? AND created_at>=?) OR (tier='short' AND expired_at IS NOT NULL)"
-            " OR (?>'' AND (original_fingerprint=? OR (original_fingerprint='' "
-            "AND substr(raw,instr(raw,'] ')+2)=?))))",
+            "superseded_by IS NULL",
             "owner_key=?",
             "experience_subject=?",
             "fact_subject=?",
@@ -512,31 +556,52 @@ class EventStore:
         ]
         if grant is None:
             clauses.append(exclude_group_rows())
-        params = [
-            session_id,
-            cutoff,
-            fingerprint,
-            fingerprint,
-            body,
+        params: list[Any] = [
             owner_key,
             experience_subject,
             fact_subject,
             involved_owner_keys,
             read_scope,
         ]
+        if previous is not None:
+            clauses.extend(
+                (
+                    "id=?",
+                    "updated_at IS ?",
+                    "raw=?",
+                    "expired_at IS NULL",
+                    VISIBLE_TTL,
+                    "claim_kind=?",
+                    "claim_subject=?",
+                )
+            )
+            params.extend(
+                (
+                    previous["id"],
+                    previous["updated_at"],
+                    previous["raw"],
+                    datetime.now().astimezone().isoformat(),
+                    previous["claim_kind"],
+                    previous["claim_subject"],
+                )
+            )
+        else:
+            clauses.append(
+                "(original_fingerprint=? OR (original_fingerprint='' AND substr(raw,instr(raw,'] ')+2)=?))"
+            )
+            params.extend((fingerprint, body))
         recall, recall_params = (
             self.read_scope_clause(self._runtime.owner_key, group=group)
             if self._may_count_recall("chat", session_id)
             else ("0", [])
         )
         return conn.execute(
-            f"""SELECT id,owner_key,raw,keywords,importance,topic,expired_at,summary_source,
+            f"""SELECT id,owner_key,raw,claim_kind,claim_subject,importance,topic,expired_at,summary_source,
                        source_context,source_snapshot,source_snapshot_sha256,{_CURVE_READ_COLUMNS},
                        ? AS writable, ({recall}) AS can_reinforce
                   FROM events WHERE {" AND ".join(clauses)}
-                 ORDER BY (original_fingerprint=? AND original_fingerprint<>'') DESC,
-                          (expired_at IS NOT NULL) DESC, id DESC""",
-            (writable, *recall_params, *params, fingerprint),
+                 ORDER BY id DESC""",
+            (writable, *recall_params, *params),
         ).fetchall()
 
     def set_shared_view(
@@ -555,7 +620,7 @@ class EventStore:
         return (
             self._sqlite.execute(
                 f"""UPDATE events SET shared_view=?
-                WHERE id=? AND owner_key=? AND blacklist=0 AND {exclude_group_rows()} AND {match}""",
+                WHERE id=? AND owner_key=? AND blacklist=0 AND superseded_by IS NULL AND {exclude_group_rows()} AND {match}""",
                 (text, event_id, owner, *(evidence[column] for column in fields)),
             ).rowcount
             == 1
@@ -800,7 +865,6 @@ class EventStore:
                 "DELETE FROM events WHERE id IN (SELECT value FROM json_each(?))",
                 (json.dumps(ids),),
             )
-        self.delete_vectors(ids)
         return ids
 
     def promote_events(self, ids: List[int], to: str, now: str) -> int:
@@ -812,39 +876,43 @@ class EventStore:
         scope_clause, scope_params = scope
         placeholders = ",".join("?" for _ in ids)
         ceiling = half_life_ceiling(to)
-        cursor = self._sqlite.execute(
-            f"UPDATE events SET tier=?, promoted_at=?, last_active_at=?, "
-            "recall_count=MAX(recall_count,3), curve_ttl='', "
-            "half_life_days=MIN(?, MAX(?, COALESCE(half_life_days, ?))), "
-            "promoted_reason=COALESCE(NULLIF(candidate_reason,''),'manual'), "
-            f"pending_to='', ttl_expire=NULL, expired_at=NULL "
-            f"WHERE id IN ({placeholders}) AND blacklist=0 AND {scope_clause}",
-            [
-                to,
-                now,
-                now,
-                ceiling,
-                HALF_LIFE_MIN_DAYS,
-                HALF_LIFE_MIN_DAYS,
-                *ids,
-                *scope_params,
-            ],
-        )
-        return max(0, int(cursor.rowcount))
+        with self._sqlite.transaction() as conn:
+            rows = conn.execute(
+                f"UPDATE events SET tier=?, promoted_at=?, last_active_at=?, "
+                "recall_count=MAX(recall_count,3), curve_ttl='', "
+                "half_life_days=MIN(?, MAX(?, COALESCE(half_life_days, ?))), "
+                "promoted_reason=COALESCE(NULLIF(candidate_reason,''),'manual'), "
+                f"pending_to='', ttl_expire=NULL, expired_at=NULL "
+                f"WHERE id IN ({placeholders}) AND blacklist=0 AND superseded_by IS NULL AND {scope_clause} "
+                "RETURNING id",
+                [
+                    to,
+                    now,
+                    now,
+                    ceiling,
+                    HALF_LIFE_MIN_DAYS,
+                    HALF_LIFE_MIN_DAYS,
+                    *ids,
+                    *scope_params,
+                ],
+            ).fetchall()
+        return len(rows)
 
     def expire_to_review(self, now: str) -> int:
         visible, visible_params = self.group_maintenance_clause()
-        cursor = self._sqlite.execute(
-            f"""UPDATE events
-                   SET tier='short', pending_to='', expired_at=?, ttl_expire=NULL,
-                       asked=0, updated_at=?
-                   WHERE tier IN ('short', 'pending') AND expired_at IS NULL
-                     AND ttl_expire IS NOT NULL AND ttl_expire<? AND ttl_expire<>curve_ttl
-                     AND {visible}
-                     AND NOT ({_HAS_GROUNDED_EVIDENCE})""",
-            (now, now, now, *visible_params),
-        )
-        return max(0, int(cursor.rowcount))
+        with self._sqlite.transaction() as conn:
+            rows = conn.execute(
+                f"""UPDATE events
+                       SET tier='short', pending_to='', expired_at=?, ttl_expire=NULL,
+                           asked=0, updated_at=?
+                       WHERE tier IN ('short', 'pending') AND expired_at IS NULL
+                         AND ttl_expire IS NOT NULL AND ttl_expire<? AND ttl_expire<>curve_ttl
+                         AND {visible}
+                         AND NOT ({_HAS_GROUNDED_EVIDENCE})
+                       RETURNING id""",
+                (now, now, now, *visible_params),
+            ).fetchall()
+        return len(rows)
 
     def purge_expiring(
         self,
@@ -946,6 +1014,7 @@ class EventStore:
                 if quiet or already_faded
                 else _embed(gist, data_dir=self._runtime.data_dir)
             )
+            expired_quiet = False
             with self._sqlite.transaction() as conn:
                 visible, params = self.group_maintenance_clause()
                 current = conn.execute(
@@ -963,54 +1032,58 @@ class EventStore:
                         "UPDATE events SET expired_at=? WHERE id=?",
                         (now.isoformat(), event_id),
                     )
-                    continue
-                changes: dict[str, Any] = {}
-                if vector is not None:
-                    self._archive_events(
-                        conn,
-                        [current],
-                        include_occurrences=True,
-                        reason="gist_collapse",
-                    )
-                    conn.execute(
-                        "DELETE FROM event_occurrences WHERE event_id=?", (event_id,)
-                    )
-                    original = re.sub(r"^\[[^]]*\]\s*", "", row["raw"]).split(
-                        "\n[补充 ", 1
-                    )[0]
-                    changes.update(
-                        raw=f"[{row['ts']}] {gist}",
-                        summary=gist,
-                        summary_source=SUMMARY_SOURCE_GIST_FADED,
-                        keywords=event_keywords(gist),
-                        vec=_pack_vector(vector),
-                        original_fingerprint=_fingerprint(original),
-                        source_snapshot="",
-                        source_snapshot_sha256="",
-                    )
-                if dormant:
-                    changes.update(
-                        tier="dormant", ttl_expire=None, curve_ttl="", pending_to=""
-                    )
-                elif row["ttl_expire"] and row["ttl_expire"] == row["curve_ttl"]:
-                    anchor = datetime.fromisoformat(
-                        row["last_active_at"] or row["updated_at"] or row["created_at"]
-                    )
-                    days = row["half_life_days"] * math.log2(
-                        row["importance"] / _CURVE_DORMANT_FLOOR
-                    )
-                    until = (anchor + timedelta(days=days)).isoformat()
-                    changes.update(ttl_expire=until, curve_ttl=until)
-                if changes:
-                    assignments = ", ".join(f"{column}=?" for column in changes)
-                    conn.execute(
-                        f"UPDATE events SET {assignments} WHERE id=?",
-                        (*changes.values(), event_id),
-                    )
+                    expired_quiet = True
+                else:
+                    changes: dict[str, Any] = {}
+                    if vector is not None:
+                        self._archive_events(
+                            conn,
+                            [current],
+                            include_occurrences=True,
+                            reason="gist_collapse",
+                        )
+                        conn.execute(
+                            "DELETE FROM event_occurrences WHERE event_id=?",
+                            (event_id,),
+                        )
+                        original = re.sub(r"^\[[^]]*\]\s*", "", row["raw"]).split(
+                            "\n[补充 ", 1
+                        )[0]
+                        changes.update(
+                            raw=f"[{row['ts']}] {gist}",
+                            summary=gist,
+                            summary_source=SUMMARY_SOURCE_GIST_FADED,
+                            keywords=event_keywords(gist),
+                            original_fingerprint=_fingerprint(original),
+                            source_snapshot="",
+                            source_snapshot_sha256="",
+                        )
+                        if vector:
+                            changes["vec"] = _pack_vector(vector)
+                    if dormant:
+                        changes.update(
+                            tier="dormant", ttl_expire=None, curve_ttl="", pending_to=""
+                        )
+                    elif row["ttl_expire"] and row["ttl_expire"] == row["curve_ttl"]:
+                        anchor = datetime.fromisoformat(
+                            row["last_active_at"]
+                            or row["updated_at"]
+                            or row["created_at"]
+                        )
+                        days = row["half_life_days"] * math.log2(
+                            row["importance"] / _CURVE_DORMANT_FLOOR
+                        )
+                        until = (anchor + timedelta(days=days)).isoformat()
+                        changes.update(ttl_expire=until, curve_ttl=until)
+                    if changes:
+                        assignments = ", ".join(f"{column}=?" for column in changes)
+                        conn.execute(
+                            f"UPDATE events SET {assignments} WHERE id=?",
+                            (*changes.values(), event_id),
+                        )
+            if expired_quiet:
+                continue
             if vector is not None:
-                self.upsert_vector(
-                    event_id, gist, row["topic"], row["importance"], row["ts"], vector
-                )
                 result["faded"] += 1
             result["dormant"] += int(dormant)
         return result
@@ -1123,7 +1196,7 @@ class EventStore:
         with self._sqlite.transaction() as conn:
             return conn.execute(
                 f"""UPDATE events
-                       SET summary=?, summary_source=?, keywords=?, vec=?,
+                       SET summary=?, summary_source=?, keywords=?, vec=COALESCE(?, vec),
                            distilled_at=COALESCE(?, distilled_at), updated_at=?,
                            source_context=CASE WHEN ? IS NOT NULL AND json_valid(source_context) THEN
                                CASE WHEN json_extract(source_context, '$.processing')='group_receipt_ingest'
@@ -1158,6 +1231,7 @@ class EventStore:
                           ({_HAS_GROUNDED_EVIDENCE}) AS grounded
                    FROM events
                    WHERE created_at>=? AND blacklist=0 AND expired_at IS NULL
+                     AND superseded_by IS NULL AND claim_kind=''
                      AND tier<>'dormant' AND COALESCE(summary_source,'')<>'gist_faded'
                      AND {visible} ORDER BY id""",
             (cutoff, *visible_params),
@@ -1194,7 +1268,7 @@ class EventStore:
             rows = conn.execute(
                 f"""SELECT id,raw,topic,ts,created_at,updated_at,source_snapshot,source_snapshot_sha256,
                            {_ARCHIVE_COLUMNS}
-                    FROM events WHERE id IN (?,{marks}) AND {visible} ORDER BY id""",
+                    FROM events WHERE id IN (?,{marks}) AND superseded_by IS NULL AND claim_kind='' AND {visible} ORDER BY id""",
                 (survivor_id, *candidates, *params),
             ).fetchall()
             return candidates, rows
@@ -1241,7 +1315,7 @@ class EventStore:
                 (survivor_id, *ids),
             )
             conn.execute(
-                "UPDATE events SET raw=?, summary=?, vec=?, importance=?, confidence=?, updated_at=? "
+                "UPDATE events SET raw=?, summary=?, vec=COALESCE(?, vec), importance=?, confidence=?, updated_at=? "
                 "WHERE id=?",
                 (
                     text,
@@ -1254,10 +1328,6 @@ class EventStore:
                 ),
             )
             conn.execute(f"DELETE FROM events WHERE id IN ({marks})", ids)
-        self.upsert_vector(
-            survivor_id, summary, keep["topic"], importance, keep["ts"], vector
-        )
-        self.delete_vectors(ids)
         return len(ids)
 
     def review_source(
@@ -1274,7 +1344,7 @@ class EventStore:
         )
         sql = f"""SELECT id,raw,updated_at,created_at,owner_key,source_context,
                         experience_subject,fact_subject,ts
-                    FROM events WHERE id=? AND blacklist=0 AND {exclude_group_rows()} AND {visible}"""
+                    FROM events WHERE id=? AND blacklist=0 AND superseded_by IS NULL AND {exclude_group_rows()} AND {visible}"""
         args = (event_id, *params)
         return (
             self._sqlite.fetchone(sql, args)
@@ -1368,12 +1438,32 @@ class EventStore:
         if event_id is not None:
             ids = [int(event_id)]
         elif query:
-            ids = [
-                item["id"]
-                for item in self.search({"query": query, "top_k": 10}, internal=True)
-                if isinstance(item.get("id"), int)
-                and not isinstance(item.get("id"), bool)
-            ]
+            baseline_q = set(_tokens(query) + event_keywords(query).split())
+            contig_q = set(_contiguous_tokens(query) + event_keywords(query).split())
+            ids = []
+            for item in self.search({"query": query, "top_k": 10}, internal=True):
+                item_id = item.get("id")
+                if (
+                    not isinstance(item_id, int)
+                    or isinstance(item_id, bool)
+                    or item.get("shared")
+                ):
+                    continue
+                raw_text = str(item.get("raw") or "")
+                sum_text = str(item.get("summary") or "")
+                baseline_row = set(_tokens(raw_text) + _tokens(sum_text))
+                contig_row = set(
+                    _contiguous_tokens(raw_text) + _contiguous_tokens(sum_text)
+                )
+                matched = bool(
+                    (baseline_q & baseline_row) & (contig_q & contig_row)
+                ) or (
+                    bool(item.get("embedding_real"))
+                    and float(item.get("semantic") or 0.0)
+                    >= _EXPLICIT_INJECT_MIN_SEMANTIC
+                )
+                if matched:
+                    ids.append(item_id)
         else:
             raise ValueError("id or query is required")
         db_ids = (
@@ -1391,33 +1481,10 @@ class EventStore:
             "deleted": deleted,
             "ids": db_ids,
             "db_ids": db_ids,
-            "chroma_ids": [f"evt-{event_id}" for event_id in db_ids],
+            "chroma_ids": [],
             "blacklisted": deleted,
             "target": target or None,
         }
-
-    def ensure_vectors(self) -> VectorCollection | None:
-        return self._vectors.ensure_vectors()
-
-    def current_collection(self) -> VectorCollection | None:
-        return self._vectors.current_collection()
-
-    def upsert_vector(
-        self,
-        event_id: int,
-        raw: str,
-        topic: str,
-        importance: float,
-        ts: str,
-        vector: list[float],
-    ) -> None:
-        self._vectors.upsert_vector(event_id, raw, topic, importance, ts, vector)
-
-    def delete_vectors(self, event_ids: Sequence[int]) -> None:
-        self._vectors.delete_vectors(event_ids)
-
-    def close(self) -> None:
-        self._vectors.close()
 
     def recall_rows(
         self,

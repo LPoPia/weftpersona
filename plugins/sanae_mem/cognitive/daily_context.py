@@ -4,9 +4,11 @@ import json
 import logging
 import sqlite3
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from math import isfinite
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..infra.chat_scope import current_chat_scope
@@ -14,6 +16,7 @@ from ..infra.clock import shanghai_datetime, sleep_day_iso
 from ..infra.event_fields import _split_known_meme_notes
 from ..infra.status_store import write_component_status
 from ..infra.turn_scope import TurnScope
+from ..storage.database import connect_readonly, table_exists
 from .daily_evidence import _DESIGN_INTENT_CLAUSE as _DESIGN_INTENT_CLAUSE
 from .daily_evidence import (
     KIND_PRIVATE_NOTE,
@@ -63,11 +66,13 @@ from .state.contracts import (
 
 if TYPE_CHECKING:
     from ..domains.commitments import Commitments
+    from ..governance.turn_authority import TurnAuthority
     from ..runtime.provider import Runtime
 
 logger = logging.getLogger(__name__)
 
 KIND_PRIVATE_SHARE = "PRIVATE_SHARE"
+KIND_SELF_ACTIVITY = "SELF_ACTIVITY"
 _INTERVENING_TURNS = 3
 
 
@@ -526,6 +531,69 @@ class DailyContext:
             )["entry_id"]
         )
 
+    def record_self_activity(
+        self,
+        *,
+        owner_key: str,
+        profile_key: str,
+        slot: str,
+        text: str,
+        day: str,
+        now: str,
+        source_turn: str = "",
+    ) -> int | None:
+        cleaned = text.strip()
+        if not (owner_key and profile_key and slot and cleaned and day):
+            return None
+        with self._sqlite.transaction() as conn:
+            seen = conn.execute(
+                "SELECT 1 FROM daily_context WHERE owner_key=? AND profile_key=? "
+                "AND kind=? AND slot=? LIMIT 1",
+                (owner_key, profile_key, KIND_SELF_ACTIVITY, slot),
+            ).fetchone()
+            if seen is not None:
+                return None
+            return int(
+                _insert_entry(
+                    conn,
+                    (owner_key, profile_key),
+                    _Decision(
+                        KIND_SELF_ACTIVITY,
+                        slot,
+                        "set",
+                        cleaned,
+                        "",
+                        day,
+                        SOURCE_STATEMENT,
+                        (),
+                    ),
+                    today=day,
+                    now=now,
+                    source_turn=source_turn,
+                    author="self",
+                )["entry_id"]
+            )
+
+    def recent_self_activities(
+        self,
+        owner_key: str,
+        profile_key: str,
+        today: str,
+        *,
+        limit: int = 4,
+    ) -> tuple[str, ...]:
+        if (
+            not (owner_key and profile_key and today)
+            or limit <= 0
+            or not self._sqlite.is_open
+        ):
+            return ()
+        return self._sqlite.read(
+            lambda conn: _fetch_recent_self_activities(
+                conn, owner_key, profile_key, today, limit=limit
+            )
+        )
+
     def curiosity_threads(
         self,
         scope: TurnScope,
@@ -614,6 +682,17 @@ class DailyContext:
                         source_ref=share.source_ref,
                     )
                     written = True
+                    if (
+                        share.experience_id is not None
+                        and 0 < len(share.impression) <= 300
+                        and not _looks_secret(share.impression)
+                        and not _is_system_injection(share.impression)
+                    ):
+                        conn.execute(
+                            """UPDATE source_experiences SET impression=?
+                               WHERE owner_key=? AND id=? AND impression=''""",
+                            (share.impression, scope[0], share.experience_id),
+                        )
             for entry_id, version in threads:
                 if not _close_entry(
                     conn, scope, entry_id, version, now, kind=KIND_THREAD
@@ -876,6 +955,37 @@ class DailyContext:
                 remaining -= size
         return "\n".join(visible)
 
+    def private_share_rows(self, access: TurnAuthority) -> list[sqlite3.Row]:
+        """Only confirmed, in-scope findings and thoughts compete with events."""
+        owner, profile = self._scope()
+        if (
+            not owner
+            or not profile
+            or access.scene != "private_maintainer"
+            or access.write_owner != owner
+            or owner not in access.read_owners
+            or access.scope.profile_key != profile
+        ):
+            return []
+        return self._sqlite.fetchall(
+            """SELECT entry_id AS id, version, text AS raw, created_at, updated_at,
+                      source_kind, source_ref, 0 AS shared, '' AS summary,
+                      '' AS keywords, '' AS last_active_at, 'short' AS tier,
+                      0.5 AS importance
+                 FROM daily_context
+                WHERE owner_key=? AND profile_key=? AND kind=? AND author_kind='self'
+                  AND status='active' AND expires_on>=? AND source_kind IN (?,?)
+                  AND text<>'' AND source_turn<>'' AND source_quote<>'' AND source_ref<>''""",
+            (
+                owner,
+                profile,
+                KIND_PRIVATE_SHARE,
+                sleep_day_iso(),
+                SOURCE_STATEMENT,
+                SOURCE_INFERENCE,
+            ),
+        )
+
     def recall_entries(
         self,
         *,
@@ -897,7 +1007,7 @@ class DailyContext:
         since_date = str(since)[:10]
         return self._sqlite.fetchall(
             "SELECT * FROM daily_context WHERE owner_key=? AND profile_key=? "
-            "AND status<>'superseded' AND kind NOT IN ('OPEN_THREAD','PRIVATE_NOTE','PRIVATE_SHARE') "
+            "AND status<>'superseded' AND kind IN ('DAILY_FACT','ACTIVE_CONSTRAINT') "
             "AND (created_at>=? OR opened_on>=?) "
             "ORDER BY COALESCE(updated_at, created_at, opened_on) DESC, entry_id DESC",
             (owner_key, profile_key, str(since), since_date),
@@ -911,6 +1021,8 @@ class PrivateShareSeed:
     source_ref: str
     topics: tuple[str, ...]
     material_kind: Literal["finding", "thought"]
+    experience_id: int | None = None
+    impression: str = ""
 
 
 class DailyWriteRejected(RuntimeError):
@@ -1027,3 +1139,40 @@ def _verified_scope(scope: TurnScope) -> bool:
 class PrivateCueOptions:
     literal: PrivateCue | None = None
     fallback: PrivateCue | None = None
+
+
+def _fetch_recent_self_activities(
+    conn: sqlite3.Connection,
+    owner_key: str,
+    profile_key: str,
+    today: str,
+    *,
+    limit: int = 4,
+) -> tuple[str, ...]:
+    rows = conn.execute(
+        "SELECT text FROM daily_context WHERE owner_key=? AND profile_key=? "
+        "AND status='active' AND opened_on=? AND kind=? "
+        "ORDER BY entry_id DESC LIMIT ?",
+        (owner_key, profile_key, today, KIND_SELF_ACTIVITY, limit),
+    ).fetchall()
+    return tuple(
+        text for row in reversed(rows) if (text := str(row["text"] or "").strip())
+    )
+
+
+def read_recent_self_activities(
+    db_path: Path,
+    owner_key: str,
+    profile_key: str,
+    today: str,
+    *,
+    limit: int = 4,
+) -> tuple[str, ...]:
+    if not (owner_key and profile_key and today) or limit <= 0 or not db_path.is_file():
+        return ()
+    with closing(connect_readonly(db_path)) as conn:
+        if not table_exists(conn, "daily_context"):
+            return ()
+        return _fetch_recent_self_activities(
+            conn, owner_key, profile_key, today, limit=limit
+        )

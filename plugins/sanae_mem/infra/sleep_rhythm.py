@@ -27,6 +27,7 @@ _AWAKE_DRAIN_PER_HOUR = 2.0
 _QUIET_IDLE_DRAIN_PER_HOUR = 1.0
 _QUIET_IDLE_THRESHOLD_SECONDS = 30 * 60
 _GOODNIGHT_QUIET_SECONDS = 15 * 60
+_GOODNIGHT_CANCEL_TURNS = 10
 _NIGHT_IDLE_QUIET_SECONDS = 60 * 60
 _NAP_INTENT_QUIET_SECONDS = 5 * 60
 _NAP_FATIGUED_QUIET_SECONDS = 60 * 60
@@ -103,6 +104,7 @@ class SleepRhythmState:
     disturbed_since: float | None = None
     wake_inertia_until: float | None = None
     goodnight_at: float | None = None
+    goodnight_chat_turns: int = 0
     load_today: float = 0.0
     sleep_kind: SleepKind = ""
     sleep_need_hours: float = 8.0
@@ -238,6 +240,7 @@ class DeliveredActivity:
     nap: bool = False
     event_kind: ActivityEventKind = "chat"
     focus_minutes: float = 0.0
+    interrupts_quiet: bool = True
 
     def __post_init__(self) -> None:
         if self.load not in _CHAT_COSTS:
@@ -318,6 +321,7 @@ class SleepRhythmStore:
             sleep_need_hours=max(
                 6.0, min(10.0, float(need) if need is not None else 8.0)
             ),
+            goodnight_chat_turns=max(0, int(values.get("goodnight_chat_turns") or 0)),
         )
         return SleepRhythmState(**values)
 
@@ -471,10 +475,21 @@ def _apply_delivery(
     # A receipt for yesterday can still incur a cost, but today's clock and cues win.
     if not current_day or (not live and timestamp < before.last_activity_at):
         return state
+    if not event.interrupts_quiet and not event.goodnight and not event.nap:
+        return state
     goodnight = state.goodnight_at
+    goodnight_turns = state.goodnight_chat_turns
     nap = state.nap_intent_at
-    if event.goodnight or live or (goodnight is not None and timestamp >= goodnight):
-        goodnight = timestamp if event.goodnight else None
+    if event.goodnight:
+        goodnight = timestamp
+        goodnight_turns = 0
+    elif event.interrupts_quiet and goodnight is not None and timestamp >= goodnight:
+        next_turns = goodnight_turns + 1
+        if next_turns >= _GOODNIGHT_CANCEL_TURNS:
+            goodnight = None
+            goodnight_turns = 0
+        else:
+            goodnight_turns = next_turns
     if event.nap or live or (nap is not None and timestamp >= nap):
         nap = _resolve_nap_anchor(timestamp) if event.nap else None
     return replace(
@@ -487,6 +502,7 @@ def _apply_delivery(
         if not live and state.stage == "disturbed"
         else state.disturbed_since,
         goodnight_at=goodnight,
+        goodnight_chat_turns=goodnight_turns,
         nap_intent_at=nap,
     )
 
@@ -830,11 +846,18 @@ def _advance_awake(
     nap_intent = state.nap_intent_at
     if nap_intent is not None and now - nap_intent >= 7200:
         nap_intent = None
+    goodnight_at = state.goodnight_at
+    goodnight_chat_turns = state.goodnight_chat_turns
+    if goodnight_at is not None and now - goodnight_at >= 7200:
+        goodnight_at = None
+        goodnight_chat_turns = 0
     return replace(
         advanced,
         wake_inertia_until=inertia,
         wake_fade_turn=state.wake_fade_turn if inertia is not None else 0,
         sleep_kind=state.sleep_kind if inertia is not None else "",
+        goodnight_at=goodnight_at,
+        goodnight_chat_turns=goodnight_chat_turns,
         nap_intent_at=nap_intent,
         load_today=state.load_today
         if state.nap_budget.day == sleep_day_iso(state.updated_at)
@@ -917,6 +940,7 @@ def _enter_sleep(
         wake_inertia_until=None,
         wake_fade_turn=0,
         goodnight_at=None,
+        goodnight_chat_turns=0,
         nap_intent_at=None,
         sleep_kind=kind,
         sleep_need_hours=compute_sleep_need(state.energy, state.sleep_debt_hours),
