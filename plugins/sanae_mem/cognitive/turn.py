@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import time
@@ -13,6 +14,7 @@ from sanae_mem.cognitive.state.activity import collect_activity
 from sanae_mem.cognitive.state.bridge_recall import BridgeRecall
 from sanae_mem.cognitive.state.contracts import (
     ChatDeliveryCompletion,
+    CronRunCompletion,
     TurnCompletion,
     TurnScope,
     TurnStateSnapshot,
@@ -226,37 +228,17 @@ def collect_free_think(
     scope = snapshot.scope
     db = scope.data_dir / "sanae.db"
     now = snapshot.captured_at or time.time()
-    quiet = replace(
-        snapshot, free_think_mode="quiet", recent_activities=(), curiosity_threads=()
-    )
-    stage = "axes"
     try:
-        stored = mood_store.read_free_think_axes(
-            db, scope.profile_key, scope.write_owner_key
-        )
-        live = mood_axes.live_axes(stored.head, stored.private, now)
-        if (
-            live.private
-            and live.private.defense >= 20
-            or live.head.mood <= -45
-            or live.head.tension not in {"play", "relaxed"}
-        ):
-            return quiet
-        if live.head.focus_out >= 35:
-            return replace(snapshot, free_think_mode="explore")
-        stage = "material"
         recent = familiar_material(db, scope, now)
-        return replace(snapshot, free_think_mode="wander", free_think_familiar=recent)
     except (OSError, sqlite3.Error) as exc:
         logger.warning(
-            "sanae_mem: free think %s read failed (%s)", stage, type(exc).__name__
+            "sanae_mem: free think material read failed (%s)", type(exc).__name__
         )
         runtime.status_store.write_maintenance(
-            "free_think", ok=False, stage=stage, error=type(exc).__name__
+            "free_think", ok=False, stage="material", error=type(exc).__name__
         )
-        if stage == "material":
-            return replace(snapshot, free_think_mode="explore")
-        return quiet
+        return snapshot
+    return replace(snapshot, free_think_familiar=recent)
 
 
 def group_impression_target(
@@ -446,13 +428,19 @@ def settle_turn(
         return {"commitments" if chat else "mood": "turn_scope_rejected"}
 
     now = chat.receipt.delivered_at if chat else snapshot.captured_at
-    user, image = user_input
+    user, image = ("", "") if (chat and chat.self_initiated) else user_input
     reply = chat.receipt.clean_text if chat else ""
-    if chat and getattr(chat.receipt, "user_message_authored", False) is True:
+    self_initiated = bool(chat and chat.self_initiated)
+    if (
+        chat
+        and not self_initiated
+        and getattr(chat.receipt, "user_message_authored", False) is True
+    ):
         user = chat.receipt.user_message
     failures: dict[str, str] = {}
     view = aftertaste = None
     handled = False
+    turn_completed = False
     mood_error = ""
 
     def side_failure(component: str, exc: Exception, *, stage: str = "settle") -> None:
@@ -470,29 +458,34 @@ def settle_turn(
         )
 
     if chat:
-        try:
-            runtime.daily_context.settle_private_cue(
-                runtime.commitments, snapshot, chat
-            )
-        except (sqlite3.Error, OSError) as exc:
-            side_failure("private_cue", exc)
-        if not _record_rementions(runtime, snapshot, chat, user_input[0]):
-            failures["delivered_rementions"] = "remention_failed"
-
-        shown = snapshot.public_aftertaste
-        if shown and not snapshot.snapshot_unavailable and snapshot.captured_at <= now:
+        if not self_initiated:
             try:
-                live = PublicAftertaste(runtime.sqlite).current(
-                    scope, now=now, config=runtime.live_group_config()
+                runtime.daily_context.settle_private_cue(
+                    runtime.commitments, snapshot, chat
                 )
             except (sqlite3.Error, OSError) as exc:
-                side_failure("public_aftertaste", exc, stage="read")
-            else:
-                if live and (shown.turn_id, shown.delivered_at) == (
-                    live.turn_id,
-                    live.delivered_at,
-                ):
-                    aftertaste = shown
+                side_failure("private_cue", exc)
+            if not _record_rementions(runtime, snapshot, chat, user_input[0]):
+                failures["delivered_rementions"] = "remention_failed"
+
+            shown = snapshot.public_aftertaste
+            if (
+                shown
+                and not snapshot.snapshot_unavailable
+                and snapshot.captured_at <= now
+            ):
+                try:
+                    live = PublicAftertaste(runtime.sqlite).current(
+                        scope, now=now, config=runtime.live_group_config()
+                    )
+                except (sqlite3.Error, OSError) as exc:
+                    side_failure("public_aftertaste", exc, stage="read")
+                else:
+                    if live and (shown.turn_id, shown.delivered_at) == (
+                        live.turn_id,
+                        live.delivered_at,
+                    ):
+                        aftertaste = shown
 
         try:
             view = turn_mood.read_head(scope)
@@ -500,11 +493,16 @@ def settle_turn(
             receipt_state = runtime.sqlite.fetchone(
                 """SELECT EXISTS(SELECT 1 FROM inner_state_revisions
                                   WHERE profile_key=? AND turn_id=? AND source <> 'manual') AS handled,
+                          EXISTS(SELECT 1 FROM session_reply_watermarks
+                                  WHERE owner_key=? AND session_id=? AND turn_id=?) AS completed,
                           NOT EXISTS(SELECT 1 FROM session_reply_watermarks
                                       WHERE owner_key=? AND session_id=?
                                         AND (delivered_at>? OR turn_id=?)) AS fresh_spark""",
                 (
                     scope.profile_key,
+                    turn_id,
+                    scope.write_owner_key,
+                    scope.session_id,
                     turn_id,
                     scope.write_owner_key,
                     scope.session_id,
@@ -514,6 +512,25 @@ def settle_turn(
             )
             assert receipt_state is not None
             handled = bool(receipt_state["handled"])
+            turn_completed = bool(receipt_state["completed"])
+            if self_initiated and turn_id.startswith("cron:"):
+                parts = turn_id.split(":", 2)
+                if (
+                    len(parts) == 3
+                    and parts[1]
+                    and parts[2]
+                    and runtime.sqlite.fetchone(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cron_state_settlements'"
+                    )
+                    is not None
+                ):
+                    cron_settled = runtime.sqlite.fetchone(
+                        """SELECT mood_settled FROM cron_state_settlements
+                           WHERE profile_key=? AND job_id=? AND execution_id=?""",
+                        (scope.profile_key, parts[1], parts[2]),
+                    )
+                    if cron_settled is not None and bool(cron_settled["mood_settled"]):
+                        handled = True
             if (
                 snapshot.spark
                 and not snapshot.snapshot_unavailable
@@ -561,41 +578,49 @@ def settle_turn(
                 )
                 mood_error = mood_error or "life_context_failed"
 
-        if not mood_error and not handled:
-            try:
-                runtime.sqlite.execute(
-                    "INSERT INTO session_reply_watermarks(owner_key, session_id, platform, delivered_at, turn_id) "
-                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner_key, session_id) DO UPDATE SET "
-                    "platform=excluded.platform, turn_id=excluded.turn_id, delivered_at=excluded.delivered_at "
-                    "WHERE excluded.delivered_at >= session_reply_watermarks.delivered_at "
-                    "AND excluded.turn_id <> session_reply_watermarks.turn_id",
-                    (
-                        scope.write_owner_key,
-                        scope.session_id,
-                        scope.chat.platform,
-                        now,
-                        turn_id,
-                    ),
-                )
-            except sqlite3.Error as exc:
-                logger.warning(
-                    "sanae_mem: reply watermark failed (%s)", type(exc).__name__
-                )
-                mood_error = "watermark_write_failed"
         if mood_error:
             turn_mood.record_failure(runtime, scope, now, mood_error)
+
+    delivery_evidence = ""
+    if self_initiated and not reply.strip():
+        summaries: list[str] = []
+        for row in tool_results:
+            raw_content = row.get("content")
+            if isinstance(raw_content, str):
+                try:
+                    parsed = json.loads(raw_content)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, Mapping) and parsed.get("summary"):
+                    summaries.append(str(parsed["summary"]).strip())
+        if summaries:
+            delivery_evidence = "\n".join(summaries)
+        elif chat is not None and chat.receipt.has_native_image is True:
+            delivery_evidence = "已随本条主动消息发出图片。"
 
     payload: dict[str, object] = {
         "user": user,
         "delivered_reply": reply,
         "lived_experiences": experiences,
     }
+    if delivery_evidence:
+        payload["delivery_evidence"] = delivery_evidence
     prompts: list[str] = []
     previous = mood_axes.MoodAxes()
     revision = 0
     assessment = None
+    sleep_assessment = None
+    already_mood_settled = False
+    skip_cron_mood = (
+        chat is None
+        and isinstance(completion, CronRunCompletion)
+        and not experiences.strip()
+        and not completion.confirmed_outbound.strip()
+        and not (completion.free_think and completion.free_think.findings)
+    )
     if (
         mood
+        and not skip_cron_mood
         and not handled
         and not mood_error
         and scope.write_owner_key
@@ -607,6 +632,13 @@ def settle_turn(
             try:
                 if chat is None:
                     view = turn_mood.read_head(scope)
+                already_mood_settled = (
+                    view is not None
+                    and view.private is not None
+                    and bool(turn_id)
+                    and view.private.turn_id == turn_id
+                    and view.private.source != "manual"
+                )
                 if not turn_mood.is_stale_mood(view, turn_id, now):
                     revision = view.revision if view else 0
                     previous = turn_mood.effective_axes(
@@ -614,10 +646,37 @@ def settle_turn(
                     )
                     mood_payload = dict(payload)
                     assessment, prompt = turn_mood.prepare_mood_prompt(
-                        runtime, snapshot, view, previous, now, mood_payload, image
+                        runtime,
+                        snapshot,
+                        view,
+                        previous,
+                        now,
+                        mood_payload,
+                        image,
+                        self_initiated=self_initiated,
                     )
+                    sleep_assessment = assessment
                     payload = mood_payload
                     prompts.append(prompt)
+                elif (
+                    not already_mood_settled
+                    and chat is not None
+                    and scope.is_maintainer
+                    and (self_initiated or not snapshot.snapshot_unavailable)
+                ):
+                    # A newer mood revision already landed, so skip mood commit
+                    # while still assessing sleep_plan / activity_load for this delivery.
+                    sleep_previous = turn_mood.effective_axes(view, now, internal=False)
+                    sleep_assessment, _ = turn_mood.prepare_mood_prompt(
+                        runtime,
+                        snapshot,
+                        view,
+                        sleep_previous,
+                        now,
+                        dict(payload),
+                        image,
+                        self_initiated=self_initiated,
+                    )
             except inner_state._InvalidFlashOutput as exc:
                 mood_error = turn_mood.record_failure(
                     runtime, scope, now, exc.reason
@@ -650,36 +709,20 @@ def settle_turn(
             "commitments": "turn_authority_changed",
         }
     axes = assessment.axes if assessment else None
-    if not handled and (chat is not None or mood):
-        sleep_plan = (
-            assessment.sleep_plan
-            if assessment and scope.scene == "private_maintainer"
-            else "no"
+    if axes is not None and (
+        sensation := turn_mood.physical_feeling(
+            turn_mood.physiology(runtime, scope, now),
+            playful=axes.head.tension == "play",
+            now=now,
         )
-        rhythm = turn_mood.physiology(
-            runtime,
-            scope,
-            now,
-            activity=DeliveredActivity(
-                now,
-                load=assessment.activity_load if assessment else "ordinary",
-                goodnight=sleep_plan == "confirmed",
-                nap=sleep_plan == "nap",
-                event_kind=turn_mood.confirmed_activity(completion),
-            ),
+    ):
+        payload["physical_feeling"] = sensation
+        prompts.append(
+            "有 physical_feeling 时，用自己的话把这一刻的体感顺着心绪写进去。"
         )
-        if axes and (
-            sensation := turn_mood.physical_feeling(
-                rhythm, playful=axes.head.tension == "play", now=now
-            )
-        ):
-            payload["physical_feeling"] = sensation
-            prompts.append(
-                "有 physical_feeling 时，用自己的话把这一刻的体感顺着心绪写进去。"
-            )
 
     impression_prep = None
-    if chat:
+    if chat and not self_initiated:
         impression_prep = impressions.prepare_impression(
             runtime.settings.persona,
             scope,
@@ -746,43 +789,137 @@ def settle_turn(
             )
         )
         mood_error, mood_written = mood_result.error_code, mood_result.written
-    if chat:
-        if mood_written and impression_prep and impression_prep.guarded:
-            impressions.record_guarded_exchange(
-                runtime.status_store,
-                scope,
-                impression_prep.guarded,
-                fields.get("guarded_exchange_quotes"),
+    # Charge physiology and record goodnight only after mood commits (or when a
+    # concurrent mood revision skipped commit while sleep_assessment ran, or mood
+    # is disabled on this turn). If mood Flash fails, nothing was charged yet.
+    if (
+        not handled
+        and not already_mood_settled
+        and not mood_error
+        and (chat is not None or mood)
+        and (
+            not mood
+            or mood_written
+            or sleep_assessment is not None
+            or (
+                chat is None
+                and isinstance(completion, CronRunCompletion)
+                and skip_cron_mood
             )
-        impression = impressions.settle_impression(
-            runtime.status_store,
-            runtime.runtime_llm(),
+        )
+    ):
+        sleep_plan = (
+            sleep_assessment.sleep_plan
+            if sleep_assessment and chat is not None and scope.is_maintainer
+            else "no"
+        )
+        turn_mood.physiology(
+            runtime,
             scope,
-            snapshot,
-            chat,
-            fields,
-            prep=impression_prep,
-            flash_error=flash_error,
+            now,
+            activity=DeliveredActivity(
+                now,
+                load=sleep_assessment.activity_load if sleep_assessment else "ordinary",
+                goodnight=sleep_plan == "confirmed",
+                nap=sleep_plan == "nap",
+                event_kind=turn_mood.confirmed_activity(completion),
+                interrupts_quiet=(
+                    not isinstance(completion, CronRunCompletion)
+                    or completion.interrupts_quiet
+                ),
+            ),
         )
-        if impression.status == "failed" or impression.error_code in {
-            "cas_conflict",
-            "impression_cas_conflict",
-        }:
-            failures["impression"] = impression.error_code
-        authored = chat.authored_user_message
-        commitment = runtime.commitments.settle_delivered_turn(
-            (user_input[0] if authored is None else authored).strip(),
-            reply,
-            owner_key=scope.write_owner_key,
-            turn_id=turn_id,
-            tool_results=tool_results,
-            delivered_at=now,
-            authored_user_message=authored,
-        )
-        if commitment.error or commitment.rejected:
-            failures["commitments"] = commitment.error or "turn_scope_rejected"
-        if error := runtime.daily_context.record_delivery(
-            snapshot, chat, user_input, authorized
+    if chat:
+        if not self_initiated:
+            if mood_written and impression_prep and impression_prep.guarded:
+                impressions.record_guarded_exchange(
+                    runtime.status_store,
+                    scope,
+                    impression_prep.guarded,
+                    fields.get("guarded_exchange_quotes"),
+                )
+            impression = impressions.settle_impression(
+                runtime.status_store,
+                runtime.runtime_llm(),
+                scope,
+                snapshot,
+                chat,
+                fields,
+                prep=impression_prep,
+                flash_error=flash_error,
+            )
+            if impression.status == "failed" or impression.error_code in {
+                "cas_conflict",
+                "impression_cas_conflict",
+            }:
+                failures["impression"] = impression.error_code
+        if not (self_initiated and turn_completed):
+            authored = chat.authored_user_message
+            commitment = runtime.commitments.settle_delivered_turn(
+                ""
+                if self_initiated
+                else (user_input[0] if authored is None else authored).strip(),
+                reply,
+                owner_key=scope.write_owner_key,
+                turn_id=turn_id,
+                tool_results=tool_results,
+                delivered_at=now,
+                authored_user_message=authored,
+                require_pending=self_initiated
+                and not reply.strip()
+                and bool(tool_results),
+            )
+            if commitment.error or commitment.rejected:
+                failures["commitments"] = commitment.error or "turn_scope_rejected"
+        if not mood_error and "commitments" not in failures and not turn_completed:
+            try:
+                runtime.sqlite.execute(
+                    "INSERT INTO session_reply_watermarks(owner_key, session_id, platform, delivered_at, turn_id) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner_key, session_id) DO UPDATE SET "
+                    "platform=excluded.platform, turn_id=excluded.turn_id, delivered_at=excluded.delivered_at "
+                    "WHERE excluded.delivered_at >= session_reply_watermarks.delivered_at "
+                    "AND excluded.turn_id <> session_reply_watermarks.turn_id",
+                    (
+                        scope.write_owner_key,
+                        scope.session_id,
+                        scope.chat.platform,
+                        now,
+                        turn_id,
+                    ),
+                )
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "sanae_mem: reply watermark failed (%s)", type(exc).__name__
+                )
+                mood_error = "watermark_write_failed"
+                turn_mood.record_failure(runtime, scope, now, mood_error)
+        if (
+            self_initiated
+            and not handled
+            and not mood_error
+            and "commitments" not in failures
+            and turn_id.startswith("cron:")
+        ):
+            parts = turn_id.split(":", 2)
+            if (
+                len(parts) == 3
+                and parts[1]
+                and parts[2]
+                and runtime.sqlite.fetchone(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cron_state_settlements'"
+                )
+                is not None
+            ):
+                runtime.sqlite.execute(
+                    """UPDATE cron_state_settlements
+                       SET mood_settled=1
+                       WHERE profile_key=? AND job_id=? AND execution_id=?""",
+                    (scope.profile_key, parts[1], parts[2]),
+                )
+        if not self_initiated and (
+            error := runtime.daily_context.record_delivery(
+                snapshot, chat, user_input, authorized
+            )
         ):
             failures["daily"] = error
     if curiosity_prep is not None:

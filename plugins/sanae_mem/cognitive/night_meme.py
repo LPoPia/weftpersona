@@ -139,7 +139,7 @@ def _read_candidates(
                        x.id, x.sleep_day, x.user_quote, x.assistant_quote, x.incoming_message_id
                 FROM due AS d JOIN events AS e ON e.id=d.event_id
                   JOIN exchanges AS x ON x.event_id=e.id
-                WHERE {event_scope} AND e.blacklist=0
+                WHERE {event_scope} AND e.blacklist=0 AND e.superseded_by IS NULL
                   AND (e.expired_at IS NULL OR e.expired_at='')
                   AND e.night_meme_reviewed_through>=0 AND d.latest_id>e.night_meme_reviewed_through
                 ORDER BY e.id, x.sleep_day, x.id""",
@@ -223,7 +223,7 @@ def _commit_review(
         claim = conn.execute(
             """UPDATE events SET night_meme_reviewed_through=?
                WHERE id=? AND owner_key=? AND night_meme_reviewed_through=?
-                 AND blacklist=0 AND (expired_at IS NULL OR expired_at='') AND source_context=?""",
+                 AND blacklist=0 AND superseded_by IS NULL AND (expired_at IS NULL OR expired_at='') AND source_context=?""",
             (
                 watermark,
                 event["event_id"],

@@ -9,7 +9,9 @@ from dataclasses import replace
 from datetime import timedelta
 
 from ...governance.turn_authority import live_cron_binding
+from ...infra.clock import sleep_day_iso
 from ...infra.host_bridge import host_background_images
+from ..daily_context import read_recent_self_activities
 from ..life_context import (
     SELF_UTTERANCE_HEADER,
     collect_life_experiences,
@@ -99,7 +101,32 @@ def collect_activity(
             "sanae_mem: activity slot collect failed (%s)", type(exc).__name__
         )
         facts = ""
-    recent_activities = (facts.strip(),) if facts and facts.strip() else ()
+    activities: list[str] = [facts.strip()] if facts and facts.strip() else []
+    if (
+        scope.scene == "private_maintainer"
+        and scope.is_maintainer
+        and scope.profile_key
+    ):
+        try:
+            self_items = read_recent_self_activities(
+                scope.data_dir / "sanae.db",
+                scope.write_owner_key,
+                scope.profile_key,
+                sleep_day_iso(time.time()),
+                limit=8,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning(
+                "sanae_mem: activity slot self-activity read failed (%s)",
+                type(exc).__name__,
+            )
+            self_items = ()
+        seen = set(activities)
+        for item in self_items:
+            if item not in seen and (not facts or item not in facts):
+                activities.append(item)
+                seen.add(item)
+    recent_activities = tuple(activities)
 
     raw_outbound = ""
     try:
@@ -113,6 +140,11 @@ def collect_activity(
                     since=since,
                     read_owners=scope.read_owner_keys,
                     exclude_execution_id=binding.execution_id,
+                    exclude_route=scope.chat
+                    if scope.chat.visibility == "private"
+                    and scope.chat.platform
+                    and scope.chat.chat_id
+                    else None,
                 )
         else:
             raw_outbound = recent_self_utterances(

@@ -240,7 +240,7 @@ class BridgeRecall:
                     SELECT 'event' AS source, id AS key, summary AS text, created_at AS stamp, '' AS title
                     FROM events
                     WHERE owner_key IN ({owner_slots}) AND ({owner_views})
-                      AND tier='short' AND blacklist=0 AND asked=0 AND COALESCE(a_conflict,0)<2
+                      AND tier='short' AND blacklist=0 AND superseded_by IS NULL AND asked=0 AND COALESCE(a_conflict,0)<2
                       AND expired_at IS NULL AND COALESCE(summary,'')<>''
                       AND (ttl_expire IS NULL OR julianday(?)<CASE WHEN ttl_expire=curve_ttl THEN
                         MAX(julianday(ttl_expire),julianday(COALESCE(NULLIF(last_active_at,''),
@@ -248,12 +248,22 @@ class BridgeRecall:
                         ELSE julianday(ttl_expire) END)
                     ORDER BY COALESCE(last_active_at,created_at) DESC, id DESC LIMIT 25
                 ),
-                recent_videos AS (
-                    SELECT 'video', COALESCE(platform,'') || ':' || COALESCE(NULLIF(source_object_id,''),bvid,''),
+                authorized_videos AS (
+                    SELECT source_plugin, COALESCE(platform,'') || ':' ||
+                           COALESCE(NULLIF(source_object_id,''),bvid,'') AS object_key,
                            summary, watched_at, title
                     FROM video_watches
                     WHERE owner_key IN ({owner_slots}) AND ({owner_views}) AND COALESCE(summary,'')<>''
                     ORDER BY COALESCE(julianday(watched_at),0) DESC, id DESC LIMIT 25
+                ),
+                recent_videos AS (
+                    -- Keep the original decision key unless two authorized sources share it.
+                    SELECT 'video', CASE WHEN v.source_plugin<>'' AND EXISTS (
+                               SELECT 1 FROM authorized_videos AS other
+                                WHERE other.object_key=v.object_key AND other.source_plugin<>v.source_plugin
+                           ) THEN v.source_plugin || ':' || v.object_key ELSE v.object_key END,
+                           v.summary, v.watched_at, v.title
+                      FROM authorized_videos AS v
                 ),
                 recent_findings AS (
                     SELECT 'daily', entry_id, text, created_at, ''

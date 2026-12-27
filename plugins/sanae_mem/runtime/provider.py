@@ -102,6 +102,7 @@ from ..infra.host_bridge import (
 from ..infra.status_store import StatusStore, defer_read_failures
 from ..infra.textutil import (
     _bool,
+    configure_embedding,
     hermes_home,
     record_home_resolution,
 )
@@ -148,9 +149,6 @@ class _ProviderSettings:
         )
         self.expiring_importance_floor = max(
             0.0, min(1.0, float(config.get("expiring_importance_floor", 0.4)))
-        )
-        self.chroma_enabled = (
-            str(config.get("semantic_backend", "chroma")).lower() != "sqlite"
         )
         self.chroma_site_packages = str(config.get("chroma_site_packages") or "")
         pronoun = str(config.get("partner_pronoun") or "").strip()
@@ -378,15 +376,9 @@ class Runtime:
     def is_active_session(self, session_id: str) -> bool:
         return self.sqlite.is_open and self.session_id == session_id
 
-    def close_profile(self) -> None:
-        try:
-            self.sqlite.close()
-        finally:
-            self.event_store.close()
-
     def shutdown(self) -> None:
         self.background_tasks.seal_and_wait()
-        self.close_profile()
+        self.sqlite.close()
 
     def bind_session(
         self,
@@ -397,6 +389,7 @@ class Runtime:
         read_only: bool,
         requested_home: str | None = None,
     ) -> bool:
+        configure_embedding(self.data_dir, self.settings.chroma_site_packages)
         self.__dict__.pop("decision_engine", None)
         self.session_id = str(session_id or "")
         self.agent_context = agent_context
@@ -867,7 +860,7 @@ class SanaeMemProvider(Runtime, MemoryProvider):
         with self._lifecycle_lock, self.background_tasks.pause(unseal_on_exit=True):
             self._unbind_active()
             if self.sqlite.is_open:
-                self.close_profile()
+                self.sqlite.close()
             requested_home = kwargs.get("hermes_home")
             home = Path(hermes_home(requested_home))
             home_changed = home.resolve() != self.home.resolve()
@@ -895,7 +888,6 @@ class SanaeMemProvider(Runtime, MemoryProvider):
                 requested_home=requested_home,
             )
             if not restricted_wake:
-                self.event_store.ensure_vectors()
                 turn_snapshots.begin_turn(
                     self.home, self.session_id, turn_id=_resolve_turn_id()
                 )

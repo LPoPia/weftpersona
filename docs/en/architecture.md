@@ -2,7 +2,7 @@
 
 > 🌐 **Language**: [**简体中文**](../architecture.md) | **English**
 
-This document details the component contracts, Schema `v12` data division, single-turn execution flow, and the three `v0.3` core subsystems of **WeftPersona (`sanae_mem`)**: the unified memory staging buffer, orthogonal circadian sleep clock, and unified-base detached wakes. For the underlying cognitive design principles, see [`how-to-simulate-a-living-person.md`](how-to-simulate-a-living-person.md).
+This document details the component contracts, Schema `v16` data division, single-turn execution flow, and the three `v0.3` core subsystems of **WeftPersona (`sanae_mem`)**: the unified memory staging buffer, orthogonal circadian sleep clock, and unified-base detached wakes. For the underlying cognitive design principles, see [`how-to-simulate-a-living-person.md`](how-to-simulate-a-living-person.md).
 
 ---
 
@@ -10,22 +10,22 @@ This document details the component contracts, Schema `v12` data division, singl
 
 | Component / Module | Entry Files | Exposed Tools | Responsibilities |
 |---|---|---|---|
-| **Main Entry & Policy Routing** | [`plugins/sanae_mem/__init__.py`](../../plugins/sanae_mem/__init__.py), [`runtime/provider.py`](../../plugins/sanae_mem/runtime/provider.py) | `sanae_mem_*`, `sanae_meme_*`, `sanae_video_detail`, `sanae_inner_state`, `sanae_impression` | Registers the provider and turn hooks, assembles the three-tier context, and settles from verified delivery receipts. Handles DM merging, controlled-file write gates, cross-platform identity and group isolation |
+| **Main Entry & Policy Routing** | [`plugins/sanae_mem/__init__.py`](../../plugins/sanae_mem/__init__.py), [`runtime/provider.py`](../../plugins/sanae_mem/runtime/provider.py) | `sanae_mem_*`, `sanae_meme_*`, `sanae_inner_state`, `sanae_impression` | Registers the provider and turn hooks, assembles the three-tier context, and settles from verified delivery receipts. Handles DM merging, controlled-file write gates, cross-platform identity and group isolation |
 | **Unified Staging Buffer** | [`runtime/staging_window.py`](../../plugins/sanae_mem/runtime/staging_window.py), [`governance/staging_review.py`](../../plugins/sanae_mem/governance/staging_review.py) | Softly wraps host `memory` tool | Routes foreground resident writes into `memory_staging` with a 30-min / 10-turn verified user utterance window (with cold-restart `state.db` recovery); background decision slot runs 5-way triage and `sanae_extract` verifies verbatim quotes before writing |
 | **Circadian Clock & Real Sleep** | [`infra/sleep_rhythm.py`](../../plugins/sanae_mem/infra/sleep_rhythm.py), [`runtime/sleep_policy.py`](../../plugins/sanae_mem/runtime/sleep_policy.py) | Internal clock & inbound gate | Independent physiological energy & sleep-debt ledger (`00:00–08:00 ± 45min` baseline), 3-tier daytime rest (1-message wake), overnight persistent unread hold + maintainer burst-wake, and personal cron sleep gate |
 | **Unified-Base Detached Wakes** | [`runtime/internal_wake.py`](../../plugins/sanae_mem/runtime/internal_wake.py), [`runtime/sleep_policy.py`](../../plugins/sanae_mem/runtime/sleep_policy.py) | Managed `private_wake` / `public_browse` | Shares `build_sanae_wake_base` across `private_owner`, `public_clean`, and `no_outbound`; supports 1-shot recheck on parent watermark advance, async background drawing, public isolation, and overnight reflection + next-day scheduling |
 | **6-Axis Mood & Impressions** | [`cognitive/turn.py`](../../plugins/sanae_mem/cognitive/turn.py), [`cognitive/inner_state.py`](../../plugins/sanae_mem/cognitive/inner_state.py), [`cognitive/impression.py`](../../plugins/sanae_mem/cognitive/impression.py) | `sanae_inner_state`, `sanae_impression` | Collects the current mood and impressions for each turn. Confirmed delivery triggers six-axis grading and the first-person inner voice. Includes four wake sensations and keeps recall available when energy is low |
 | **Forgetting Curve & Resident Demotion** | [`storage/event_store.py`](../../plugins/sanae_mem/storage/event_store.py), [`governance/resident.py`](../../plugins/sanae_mem/governance/resident.py) | Nightly maintenance & `sanae_mem_compact` | Cross-day (`≥ 12h`) spaced reactivation extends half-life via power law; ordinary episodes collapse `Vivid → gist_faded → dormant`; resident entries untouched for 45 days archive and demote to long-term episodic store |
-| **Commitments, Videos & Memes** | [`domains/commitments.py`](../../plugins/sanae_mem/domains/commitments.py), [`domains/video_memory.py`](../../plugins/sanae_mem/domains/video_memory.py), [`domains/memes.py`](../../plugins/sanae_mem/domains/memes.py) | `sanae_video_detail`, `sanae_meme_*` | Commitments archive before closing (stalled one-off tasks auto-archive after 20 days); videos & memes (incl. text-only private memes and SHA-256 instant sticker recognition) do not decay |
+| **Commitments, Videos & Memes** | [`domains/commitments.py`](../../plugins/sanae_mem/domains/commitments.py), [`domains/video_memory.py`](../../plugins/sanae_mem/domains/video_memory.py), [`domains/memes.py`](../../plugins/sanae_mem/domains/memes.py) | `sanae_meme_*`; video details use the source API on demand | Commitments archive before closing (stalled one-off tasks auto-archive after 20 days); videos & memes (incl. text-only private memes and SHA-256 instant sticker recognition) do not decay |
 
 ---
 
-## 2. Source-of-Truth Data Division (Schema `v12`, Relative to `$HERMES_HOME`)
+## 2. Source-of-Truth Data Division (Schema `v16`, Relative to `$HERMES_HOME`)
 
 | Data Layer | Default Path | Role & Lifecycle |
 |---|---|---|
-| **Primary Database** | `sanae-mem/sanae.db` | Single authoritative SQLite store (Schema `v12`): `events`, `inner_state_revisions`, `inner_state_shared`, `impression_revisions`, `daily_context`, `commitments`, `video_watches`, `meme_records`/`meme_assets`, `maintainer_account_bindings`, `memory_staging`, `sleep_rhythm_state` (`sleep_kind`, `sleep_need_hours`), `sleep_wake_claims` (`afterglow`), and FTS5 tables. New DBs initialize at `v12`; existing `v8–v11` DBs migrate idempotently on first writable open (including `open_sleep_rhythm()`). |
-| **Vector Index** | `sanae-mem/chroma/` | Derived retrieval index (`bge-small-zh-v1.5`), rebuildable from `sanae.db`; cross-person matching strictly uses `shared_view`. |
+| **Primary Database** | `sanae-mem/sanae.db` | Schema `v16` stores events and cognitive state. General source records live in `source_materials`; permanent video records live separately in `video_watches`. These stores never copy or reference each other's content. `source_experiences` points to exactly one owning record with `(store_kind, target_id)`. New databases initialize at `v16`; existing `v8–v15` databases migrate on first writable open. First read-only access to supported older layouts exposes compatibility views in that connection without changing the database file. |
+| **Embedding model** | `sanae-mem/models/bge-small-zh-v1.5/` | Retrieval scores authorized SQLite `events.vec` values in batches. For shared events from other users, only the authorized `shared_view` is encoded. |
 | **Resident Memory Files** | `memories/MEMORY.md`, `memories/USER.md` | Session-level snapshot injection; updated via offline `memory_staging` verification, with 45-day untouched entries archived and demoted to episodic storage. |
 | **Policy & Subjectivity** | `BEHAVIOR.md`, `SOUL.md` | [`BEHAVIOR.md`](../../prompts/BEHAVIOR.md) sits in the front stable prefix; [`SOUL.md`](../../prompts/SOUL.md) and persona anchor the recency tail. |
 | **Cold Archive** | `memory-archive/` | Append-only archive written before any event compression, resident demotion, or commitment closure (`commitments-archived.jsonl`); deletion aborts on archive failure. |
@@ -33,6 +33,12 @@ This document details the component contracts, Schema `v12` data division, singl
 Shared foundations: `infra/atomic_io.py` owns atomic writes and file locks; `infra/clock.py` defines the `04:00` sleep day; `infra/auxiliary.py` unifies the 3-slot routing (`sanae_extract` falls back to the main model by default; `sanae_daily_flash` locks `no_main_fallback: true`); `infra/status_store.py` tracks component health and recovery clearing.
 
 ---
+
+### Common source contract
+
+Any installed and bound source plugin uses the same operations: `ingest_source_material(payload, *, create_memory_event=False, importance=None)` submits a record; `record_source_read(payload, *, receipt, turn_id, channel, shared_object_id='', public_excerpt='', verification=None)` records an actual read with a trusted receipt; `lookup_source_material(platform, source_object_id, *, store_kind='material', segment_id=None)` finds a reusable record; and `get_source_detail(store_kind, target_id)` fetches details on demand. Archiving in the background does not count as reading. Plugin binding supplies trusted identity and authorization; the adapter supplies the public receipt and actual evidence, with no platform-specific core branch. Verification for public raw material must use the same `raw_locator` and an exact, continuous quote present in the submitted content; a processed summary is not verbatim evidence.
+
+General material remains in `source_materials`; permanent video records remain in the separate `video_watches` store. The stores do not copy or reference each other's content. `source_experiences` points to one record using `(store_kind, target_id)`; equal numeric IDs across stores are unrelated. Video content is never copied into the general store. See the [plugin API reference](../../plugins/sanae_mem/README.md#5-external-source-contract).
 
 ## 3. Single-Turn Flow & Three Core Subsystems
 

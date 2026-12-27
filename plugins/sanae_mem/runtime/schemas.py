@@ -100,22 +100,6 @@ COMPACT_SCHEMA = {
     },
 }
 
-VIDEO_DETAIL_SCHEMA = {
-    "name": "sanae_video_detail",
-    "description": (
-        "细聊到我看过的某个B站视频、需要完整分析或字幕原文时，按 BV 号调出那条独立视频记忆。"
-        "平时只要标题和一句大概；这里才给出完整画面分析、字幕与出处。"
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "bvid": {"type": "string", "description": "视频 BV 号，例如 BV1xx411c7mD"},
-        },
-        "required": ["bvid"],
-        "additionalProperties": False,
-    },
-}
-
 FALSE_TRIGGER_SCHEMA = {
     "name": "sanae_mem_report_false_trigger",
     "description": (

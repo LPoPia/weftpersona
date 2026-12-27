@@ -39,7 +39,20 @@ from .source_context import (
     current_chat_scope,
     resolve_chat_identity,
 )
-from .turn_authority import free_think_session
+from .turn_authority import (
+    current_personal_cron,
+    free_think_session,
+    verified_image_wake_owner,
+)
+
+
+def _is_private_self_wake(session_id: str) -> bool:
+    config = load_plugin_config()
+    return (
+        free_think_session(lambda: config, session_id)
+        or current_personal_cron(config, session_id) is not None
+        or bool(verified_image_wake_owner(get_hermes_home(), config, session_id))
+    )
 
 
 def _skill_mutation_verdict(text: str) -> dict | None:
@@ -632,7 +645,7 @@ def _builtin_memory_dir() -> Path:
 def guard_builtin_memory_prompt(**kwargs: Any) -> Optional[Dict[str, str]]:
     """Veto external turns that would receive enabled, non-empty built-in notes."""
     try:
-        if free_think_session(load_plugin_config, str(kwargs.get("session_id") or "")):
+        if _is_private_self_wake(str(kwargs.get("session_id") or "")):
             return None
         if has_effective_cognitive_prompt_policy():
             return None
@@ -656,7 +669,7 @@ def guard_public_memory_tool(
     if tool_name not in {"session_search", "memory", "read_file", "search_files"}:
         return None
     try:
-        if free_think_session(load_plugin_config, str(kwargs.get("session_id") or "")):
+        if _is_private_self_wake(str(kwargs.get("session_id") or "")):
             return None
         scope = current_chat_scope()
         if tool_name == "session_search":
@@ -779,7 +792,7 @@ def guard_memory_write(
         if is_test_isolated_turn(session_id):
             return {"action": "block", "message": "测试会话不写入生活记忆。"}
         if (
-            free_think_session(load_plugin_config, session_id)
+            _is_private_self_wake(session_id)
             and str(args.get("target") or "") != "memory"
         ):
             return {

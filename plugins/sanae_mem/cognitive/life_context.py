@@ -54,7 +54,6 @@ from ..infra.textutil import (
     _embed,
     _fingerprint,
     _pack_vector,
-    _unpack_vector,
     event_keywords,
 )
 from ..storage.database import connect_readonly, owner_predicate, table_exists
@@ -197,12 +196,15 @@ def _watch_text(
     *,
     actor: str,
     audio_verified: bool | None = None,
+    source_note: str = "",
 ) -> str:
     identity = " · ".join(
         dict.fromkeys(part for part in (origin.object_id, origin.ref) if part)
     )
     experience = video_playback_label(mode, audio_verified=audio_verified)
     lead = f"{actor}在{origin.label}{experience}：" if experience else ""
+    if source_note:
+        lead = f"〔{source_note}〕{lead}"
     text = f"{lead}《{title}》" + (f"（{identity}）" if identity else "")
     return f"{text}。{brief}" if brief else text
 
@@ -226,10 +228,11 @@ def _watch_rows(
             not watch.title
             or stamp is None
             or not since < stamp <= through
-            or watch.origin.key in seen
+            or (public_brief and watch.origin.key in seen)
         ):
             return
-        seen.add(watch.origin.key)
+        if public_brief:
+            seen.add(watch.origin.key)
         rows.append(
             (
                 stamp,
@@ -241,6 +244,7 @@ def _watch_rows(
                     _extract_brief_summary(brief),
                     actor=actor,
                     audio_verified=watch.audio_verified,
+                    source_note=watch.source_note,
                 ),
             )
         )
@@ -585,6 +589,7 @@ def _self_utterance_rows(
     route: ChatScope | None = None,
     strict: bool = False,
     exclude_execution_id: str = "",
+    exclude_route: ChatScope | None = None,
 ) -> list[tuple[float, str, str]]:
     if not owners:
         return []
@@ -604,6 +609,13 @@ def _self_utterance_rows(
                 records = exclude_failed_cron_sends(records)
             exclude = exclude_execution_id.strip()
             for record in records:
+                if (
+                    exclude_route is not None
+                    and record.platform == exclude_route.platform
+                    and record.chat_id == exclude_route.chat_id
+                    and (record.thread_id or "") == (exclude_route.thread_id or "")
+                ):
+                    continue
                 if (
                     record.delivered_at > 0
                     and since < record.delivered_at <= through
@@ -669,6 +681,7 @@ def _cron_self_utterance_lines(
     through: float,
     read_owners: Sequence[str],
     exclude_execution_id: str = "",
+    exclude_route: ChatScope | None = None,
 ) -> tuple[str, ...]:
     lower = (
         max(since, through - 12 * 60 * 60)
@@ -687,6 +700,7 @@ def _cron_self_utterance_lines(
         since=lower,
         through=through,
         exclude_execution_id=exclude_execution_id,
+        exclude_route=exclude_route,
     )
     return tuple(_format_experience_rows(rows, datetime.now().astimezone().tzinfo))
 
@@ -700,6 +714,7 @@ def render_cron_self_utterances(
     through: float | None = None,
     read_owners: Sequence[str] = (),
     exclude_execution_id: str = "",
+    exclude_route: ChatScope | None = None,
 ) -> str:
     """Render the ``[我刚才在别处说过]`` block for a verified personal cron turn."""
     resolved_home = Path(home or get_hermes_home()).expanduser().resolve()
@@ -711,6 +726,7 @@ def render_cron_self_utterances(
         through if through is not None else datetime.now().timestamp(),
         read_owners,
         exclude_execution_id,
+        exclude_route,
     )
     if not lines:
         return ""
@@ -884,20 +900,12 @@ def _sink_journal_entry(
     sqlite = runtime.sqlite
     fingerprint = _fingerprint(entry.body)
     existing = sqlite.fetchone(
-        """SELECT id, summary, topic, importance, ts, vec FROM events
+        """SELECT 1 FROM events
            WHERE owner_key=? AND promoted_reason='nightly_journal_sink'
              AND blacklist=0 AND original_fingerprint=? ORDER BY id DESC LIMIT 1""",
         (owner, fingerprint),
     )
     if existing is not None:
-        runtime.event_store.upsert_vector(
-            existing["id"],
-            existing["summary"],
-            existing["topic"],
-            existing["importance"],
-            existing["ts"],
-            _unpack_vector(existing["vec"]),
-        )
         return
     stamp = now.isoformat(timespec="seconds")
     ts = f"{entry.day} 23:00"
@@ -944,7 +952,4 @@ def _sink_journal_entry(
         "original_fingerprint": fingerprint,
         "candidate_reason": reason,
     }
-    event_id = sqlite.write(lambda conn: insert_event_columns(conn, values))
-    runtime.event_store.upsert_vector(
-        event_id, entry.body, "生活", importance, ts, vector
-    )
+    sqlite.write(lambda conn: insert_event_columns(conn, values))

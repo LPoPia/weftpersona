@@ -329,36 +329,6 @@ def owner_state(database: Path, profile_key: str, owner_key: str) -> InnerState 
         )
 
 
-def read_free_think_axes(database: Path, profile_key: str, owner_key: str) -> MoodAxes:
-    """Read only state metadata for the already-authorized free-think target."""
-    if not owner_key:
-        raise ValueError("free-think axes require the verified target owner")
-    if not database.is_file():
-        return MoodAxes()
-    with closing(connect_readonly(database)) as conn:
-        conn.execute("BEGIN")
-        head = _clock_state(conn, profile_key)
-        if head is None:
-            return MoodAxes()
-        row = conn.execute(
-            """SELECT json_extract(variables, '$.private.defense') AS defense,
-                      json_extract(variables, '$.private.at') AS at,
-                      json_extract(variables, '$.private.conflict') AS conflict
-                 FROM inner_state_revisions
-                 WHERE profile_key=? AND owner_key=? AND visibility='private'
-                 ORDER BY revision DESC LIMIT 1""",
-            (profile_key, owner_key),
-        ).fetchone()
-        relation = (
-            PrivateMood(
-                defense=row["defense"], at=row["at"], conflict=bool(row["conflict"])
-            )
-            if row is not None and row["defense"] is not None
-            else None
-        )
-        return MoodAxes(head.axes.head, relation)
-
-
 def read_state(
     database: Path,
     profile_key: str,

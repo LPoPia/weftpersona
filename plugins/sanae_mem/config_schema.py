@@ -123,8 +123,8 @@ PROVIDER_CONFIG_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "key": "semantic_backend",
-        "description": "Semantic index backend",
-        "default": "chroma",
+        "description": "SQLite semantic storage (legacy chroma selection accepted)",
+        "default": "sqlite",
         "choices": ["chroma", "sqlite"],
     },
     {
@@ -178,7 +178,7 @@ PROVIDER_CONFIG_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "key": "chroma_site_packages",
-        "description": "Operational override for the Chroma dependency search path",
+        "description": "Legacy setting for the local embedding dependency search path",
         "type": "string",
         "default": "",
     },

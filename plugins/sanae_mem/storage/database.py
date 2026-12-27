@@ -11,7 +11,7 @@ from datetime import date, datetime
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, TypeVar
+from typing import Any, TypeGuard, TypeVar
 
 from ..infra.atomic_io import atomic_write_text
 from ..infra.sleep_rhythm import SleepRhythmState, SleepRhythmStore
@@ -31,6 +31,16 @@ def _configure_connection(
     conn.execute("PRAGMA busy_timeout=10000")
     if readonly:
         conn.execute("PRAGMA foreign_keys=ON")
+        # A restricted reader can start before the first writable schema upgrade.
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if 8 <= version < 15:
+            conn.execute(
+                """CREATE TEMP VIEW events AS
+                   SELECT *, '' AS claim_kind, '' AS claim_subject, '' AS claim_certainty,
+                          NULL AS superseded_by, '' AS supersession_kind FROM main.events"""
+            )
+        if 8 <= version < 16:
+            _legacy_source_views(conn)
         conn.execute("PRAGMA query_only=ON")
         return conn
     if wal:
@@ -84,7 +94,10 @@ def connect_readwrite(
 def table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return (
         conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)
+            """SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1
+               UNION ALL SELECT 1 FROM sqlite_temp_schema
+               WHERE type IN ('table','view') AND name=?1""",
+            (name,),
         ).fetchone()
         is not None
     )
@@ -316,7 +329,7 @@ def supported_schema_version(conn: sqlite3.Connection) -> int:
         "SELECT user_version, EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%') "
         "FROM pragma_user_version"
     ).fetchone()
-    if version in (8, 9, 10, 11, CURRENT_SCHEMA_VERSION):
+    if 8 <= version <= CURRENT_SCHEMA_VERSION:
         return int(version)
     if version > CURRENT_SCHEMA_VERSION:
         raise RuntimeError(
@@ -397,7 +410,14 @@ def open_database(
 
 
 _ADDITIVE_COLUMNS = {
-    "events": ("night_meme_reviewed_through",),
+    "events": (
+        "night_meme_reviewed_through",
+        "claim_kind",
+        "claim_subject",
+        "claim_certainty",
+        "superseded_by",
+        "supersession_kind",
+    ),
     "meme_records": (
         "tier",
         "visibility_scope",
@@ -421,6 +441,7 @@ _ADDITIVE_COLUMNS = {
         "wake_buffer_minutes",
         "sleep_kind",
         "sleep_need_hours",
+        "goodnight_chat_turns",
     ),
     "sleep_wake_claims": ("afterglow",),
 }
@@ -503,21 +524,201 @@ def _install_schema(
     path: Path,
     archive_dir: Path | str | None,
 ) -> None:
-    if version == 8:
+    if version in (8, 9, 10, 11, 12, 13):
         _upgrade_daily_context(conn)
+    if version < 15:
+        conn.execute("DROP INDEX IF EXISTS idx_source_materials_dedup")
     for trigger in _RETIRED_VIDEO_TRIGGERS:
         conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+    old_references = version < 16 and _has_column(
+        conn, "source_experiences", "watch_id"
+    )
+    if old_references:
+        conn.execute("ALTER TABLE source_experiences RENAME TO source_experiences_v15")
+    if version < 16 and table_exists(conn, "video_watches"):
+        conn.execute("DROP INDEX IF EXISTS idx_video_watches_identity")
+        conn.execute("DROP INDEX IF EXISTS idx_video_watches_scope")
+        if not _has_column(conn, "video_watches", "source_plugin"):
+            conn.execute(
+                "ALTER TABLE video_watches ADD COLUMN source_plugin TEXT NOT NULL DEFAULT ''"
+            )
+        conn.execute(
+            f"UPDATE video_watches SET source_plugin={_LEGACY_VIDEO_PLUGIN} WHERE source_plugin=''"
+        )
     statements, _, additions = _schema()
     for statement in statements:
         conn.execute(statement)
     for (table, column), definition in _missing_columns(conn, additions).items():
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    if old_references:
+        conn.execute(
+            "INSERT INTO source_experiences "
+            + _legacy_contacts(conn, "source_experiences_v15")
+        )
+        conn.execute("DROP TABLE source_experiences_v15")
+    elif version < 15:
+        _backfill_video_watch_experiences(conn)
     if version in (8, 9):
         _rebuild_commitments_status_check(conn)
     _ensure_night_evidence_indexes(conn)
     _retire_free_think_reflections(conn, database_path=path, archive_dir=archive_dir)
     if version != CURRENT_SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version={CURRENT_SCHEMA_VERSION}")
+
+
+# Only the legacy built-in video integration had a known source identity.
+_LEGACY_VIDEO_PLUGIN = (
+    "CASE WHEN platform='bilibili' THEN 'bilibili_public' ELSE '' END"
+)
+
+
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM pragma_table_info(?) WHERE name=?", (table, column)
+        ).fetchone()
+        is not None
+    )
+
+
+def _legacy_contacts(conn: sqlite3.Connection, table: str) -> str:
+    conn.create_function("legacy_session", 4, _legacy_session)
+    # A v15 contact could point to both stores. Prefer an existing watch and
+    # never fill its fields from the archive, even if both numeric IDs match.
+    return f"""
+        SELECT e.id,
+               CASE WHEN w.id IS NOT NULL OR e.material_id IS NULL
+                    THEN 'video' ELSE 'material' END AS store_kind,
+               COALESCE(w.id, e.material_id, e.watch_id) AS target_id,
+               COALESCE(w.source_plugin, m.source_plugin, '') AS source_plugin,
+               e.platform, e.source_object_id, e.cid, e.owner_key, e.read_scope,
+               e.receipt, e.observed_at, e.channel, e.actor, e.recommended_by,
+               e.author, e.impression,
+               legacy_session(w.raw_observation, w.session_id, w.watched_at, e.receipt) AS session_id,
+               '' AS turn_id
+          FROM main.{table} e
+          LEFT JOIN video_watches w ON w.id=e.watch_id
+          LEFT JOIN source_materials m ON w.id IS NULL AND m.id=e.material_id
+    """
+
+
+def _legacy_source_views(conn: sqlite3.Connection) -> None:
+    has_watches = table_exists(conn, "video_watches")
+    if has_watches and not _has_column(conn, "video_watches", "source_plugin"):
+        conn.execute(
+            f"""CREATE TEMP VIEW video_watches AS
+                SELECT *, {_LEGACY_VIDEO_PLUGIN} AS source_plugin FROM main.video_watches"""
+        )
+    if _has_column(conn, "source_experiences", "watch_id"):
+        conn.execute(
+            "CREATE TEMP VIEW source_experiences AS "
+            + _legacy_contacts(conn, "source_experiences")
+        )
+    elif not table_exists(conn, "source_experiences"):
+        # The main file is mode=ro. Rebuild pre-v15 receipts in this connection only.
+        conn.execute(
+            _SOURCE_EXPERIENCES_SQL.replace("CREATE TABLE", "CREATE TEMP TABLE")
+        )
+        if has_watches:
+            with conn:
+                _backfill_video_watch_experiences(conn)
+
+
+def _legacy_deliveries(
+    raw: str, session: str, watched_at: str
+) -> Iterator[tuple[str, str, str, str]]:
+    try:
+        observation = json.loads(raw)
+    except (TypeError, ValueError):
+        return
+    if not isinstance(observation, dict):
+        return
+    author = str(observation.get("author_uid") or "")
+    deliveries = observation.get("_watch_deliveries")
+    found = False
+    if isinstance(deliveries, list):
+        for item in deliveries:
+            if not isinstance(item, dict):
+                continue
+            receipt = item.get("receipt_id")
+            session_id = item.get("session_id")
+            observed_at = item.get("watched_at")
+            if (
+                _valid_watch_receipt(receipt)
+                and isinstance(session_id, str)
+                and session_id.strip()
+                and _valid_watch_date(observed_at)
+            ):
+                found = True
+                yield receipt, session_id, observed_at, author
+    last = observation.get("_watch_receipt")
+    if (
+        not found
+        and _valid_watch_receipt(last)
+        and session.strip()
+        and _valid_watch_date(watched_at)
+    ):
+        yield last, session, watched_at, author
+
+
+def _legacy_session(raw: str, session: str, watched_at: str, receipt: str) -> str:
+    if raw:
+        for evidence, session_id, _, _ in _legacy_deliveries(raw, session, watched_at):
+            if receipt == evidence:
+                return session_id
+    return ""
+
+
+def _backfill_video_watch_experiences(conn: sqlite3.Connection) -> None:
+    """Restore legacy watch experiences backed by verifiable delivery evidence."""
+    watches = conn.execute(
+        """SELECT id, source_plugin, platform, source_object_id, cid, owner_key, read_scope,
+                  raw_observation, watched_at, session_id
+             FROM video_watches
+            WHERE raw_observation <> ''"""
+    )
+    for watch in watches:
+        for receipt, session_id, observed_at, author in _legacy_deliveries(
+            watch["raw_observation"], watch["session_id"], watch["watched_at"]
+        ):
+            conn.execute(
+                """INSERT INTO source_experiences(
+                       store_kind, target_id, source_plugin, platform, source_object_id, cid,
+                       owner_key, read_scope, receipt, observed_at, channel, actor, author, session_id)
+                   VALUES ('video', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'video', '', ?, ?)
+                   ON CONFLICT DO NOTHING""",
+                (
+                    watch["id"],
+                    watch["source_plugin"],
+                    watch["platform"],
+                    watch["source_object_id"],
+                    watch["cid"] or "",
+                    watch["owner_key"],
+                    watch["read_scope"],
+                    receipt,
+                    observed_at,
+                    author,
+                    session_id,
+                ),
+            )
+
+
+def _valid_watch_receipt(receipt: object) -> TypeGuard[str]:
+    return (
+        isinstance(receipt, str)
+        and len(receipt) == 32
+        and all(character in "0123456789abcdef" for character in receipt)
+    )
+
+
+def _valid_watch_date(value: object) -> TypeGuard[str]:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
 
 
 def _retire_free_think_reflections(
@@ -614,18 +815,40 @@ def _rebuild_legacy_table(
 
 
 def _upgrade_daily_context(conn: sqlite3.Connection) -> None:
-    if (
-        conn.execute("SELECT 1 FROM pragma_table_info('daily_context')").fetchone()
-        is not None
-    ):
-        _rebuild_legacy_table(
-            conn,
-            "daily_context",
-            _DAILY_CONTEXT_TABLE_SQL,
-            "entry_id, owner_key, profile_key, kind, slot, text, opened_on, expires_on, "
-            "source_quote, source_turn, source_kind, author_kind, status, version, created_at, updated_at",
-            autoincrement=True,
-        )
+    existing = {
+        row[1]
+        for row in conn.execute("SELECT * FROM pragma_table_info('daily_context')")
+    }
+    if not existing:
+        return
+    base_columns = (
+        "entry_id",
+        "owner_key",
+        "profile_key",
+        "kind",
+        "slot",
+        "text",
+        "opened_on",
+        "expires_on",
+        "source_quote",
+        "source_turn",
+        "source_kind",
+        "author_kind",
+        "topics",
+        "source_ref",
+        "status",
+        "version",
+        "created_at",
+        "updated_at",
+    )
+    columns = ", ".join(column for column in base_columns if column in existing)
+    _rebuild_legacy_table(
+        conn,
+        "daily_context",
+        _DAILY_CONTEXT_TABLE_SQL,
+        columns,
+        autoincrement=True,
+    )
 
 
 def _legacy_night_unique_key(conn: sqlite3.Connection) -> bool:
@@ -739,7 +962,7 @@ def open_readonly_database(path: Path | str) -> sqlite3.Connection:
     return conn
 
 
-CURRENT_SCHEMA_VERSION = 12
+CURRENT_SCHEMA_VERSION = 16
 
 
 def _rebuild_commitments_status_check(conn: sqlite3.Connection) -> None:
@@ -795,7 +1018,7 @@ _DAILY_CONTEXT_TABLE_SQL = """
                   entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
                   owner_key TEXT NOT NULL CHECK(owner_key <> ''),
                   profile_key TEXT NOT NULL CHECK(profile_key <> ''),
-                  kind TEXT NOT NULL CHECK(kind IN ('DAILY_FACT','ACTIVE_CONSTRAINT','OPEN_THREAD','PRIVATE_NOTE','PRIVATE_SHARE')),
+                  kind TEXT NOT NULL CHECK(kind IN ('DAILY_FACT','ACTIVE_CONSTRAINT','OPEN_THREAD','PRIVATE_NOTE','PRIVATE_SHARE','SELF_ACTIVITY')),
                   slot TEXT NOT NULL CHECK(slot <> ''),
                   text TEXT NOT NULL,
                   opened_on TEXT NOT NULL,
@@ -872,6 +1095,35 @@ CREATE INDEX IF NOT EXISTS idx_commitments_owner_status
   ON commitments(owner_key, status);
 CREATE INDEX IF NOT EXISTS idx_commitments_quote
   ON commitments(owner_key, source_quote);
+"""
+
+SOURCE_MATERIAL_CID_SQL = (
+    "COALESCE(CASE WHEN json_valid(extra_metadata) "
+    "THEN CAST(json_extract(extra_metadata, '$.cid') AS TEXT) END, '')"
+)
+
+_SOURCE_EXPERIENCES_SQL = """
+CREATE TABLE IF NOT EXISTS source_experiences (
+  id INTEGER PRIMARY KEY,
+  store_kind TEXT NOT NULL CHECK(store_kind IN ('material','video')),
+  target_id INTEGER NOT NULL,
+  source_plugin TEXT NOT NULL DEFAULT '',
+  platform TEXT NOT NULL,
+  source_object_id TEXT NOT NULL,
+  cid TEXT NOT NULL DEFAULT '',
+  owner_key TEXT NOT NULL,
+  read_scope TEXT NOT NULL,
+  receipt TEXT NOT NULL CHECK(receipt <> ''),
+  observed_at TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  recommended_by TEXT NOT NULL DEFAULT '',
+  author TEXT NOT NULL DEFAULT '',
+  impression TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  turn_id TEXT NOT NULL DEFAULT '',
+  UNIQUE(store_kind, source_plugin, platform, source_object_id, cid, owner_key, read_scope, receipt)
+);
 """
 
 CURRENT_SCHEMA_SQL = (
@@ -961,7 +1213,12 @@ CREATE TABLE IF NOT EXISTS events (
                   read_scope TEXT NOT NULL DEFAULT '',
                   -- Host-only neutral safe view for another user's shared
                   -- interaction; never derived from that user's raw/summary/vec.
-                  shared_view TEXT NOT NULL DEFAULT ''
+                  shared_view TEXT NOT NULL DEFAULT '',
+                  claim_kind TEXT NOT NULL DEFAULT '',
+                  claim_subject TEXT NOT NULL DEFAULT '',
+                  claim_certainty TEXT NOT NULL DEFAULT '',
+                  superseded_by INTEGER,
+                  supersession_kind TEXT NOT NULL DEFAULT ''
                 );
 CREATE INDEX IF NOT EXISTS idx_events_owner_key ON events(owner_key);
 CREATE INDEX IF NOT EXISTS idx_events_experience_subject ON events(experience_subject);
@@ -1180,6 +1437,7 @@ CREATE TABLE IF NOT EXISTS impression_revisions (
 CREATE TABLE IF NOT EXISTS video_watches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   bvid TEXT NOT NULL,
+  source_plugin TEXT NOT NULL DEFAULT '',
   platform TEXT NOT NULL DEFAULT 'bilibili',
   source_object_id TEXT NOT NULL DEFAULT '',
   title TEXT NOT NULL DEFAULT '',
@@ -1200,11 +1458,11 @@ CREATE TABLE IF NOT EXISTS video_watches (
 );
 CREATE INDEX IF NOT EXISTS idx_video_watches_bvid ON video_watches(bvid);
 CREATE INDEX IF NOT EXISTS idx_video_watches_identity
-    ON video_watches(platform, source_object_id, cid, owner_key);
+    ON video_watches(source_plugin, platform, source_object_id, cid, owner_key);
 CREATE INDEX IF NOT EXISTS idx_video_watches_watched ON video_watches(watched_at);
 CREATE INDEX IF NOT EXISTS idx_video_watches_owner ON video_watches(owner_key);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_video_watches_scope
-    ON video_watches(platform, source_object_id, cid, owner_key, read_scope)
+    ON video_watches(source_plugin, platform, source_object_id, cid, owner_key, read_scope)
     WHERE source_object_id <> '';
 
 CREATE TABLE IF NOT EXISTS memory_axis_mentions (
@@ -1303,6 +1561,8 @@ CREATE TABLE IF NOT EXISTS memory_axis_mentions (
                   linked_event_id INTEGER,
                   ingested_at TEXT NOT NULL
                 );
+"""
+    + f"""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_source_materials_dedup
                   ON source_materials(
                     owner_key,
@@ -1311,11 +1571,15 @@ CREATE TABLE IF NOT EXISTS memory_axis_mentions (
                     source_object_id,
                     material_kind,
                     COALESCE(processing_type, ''),
+                    privacy_scope,
+                    COALESCE(processing_version, ''),
+                    {SOURCE_MATERIAL_CID_SQL},
                     content_sha256
                   );
                 CREATE INDEX IF NOT EXISTS idx_source_materials_lookup
                   ON source_materials(owner_key, platform, source_object_id, material_kind);
 """
+    + _SOURCE_EXPERIENCES_SQL
 )
 
 RECEIPT_SCHEMA_SQL = """
@@ -1384,6 +1648,7 @@ CREATE TABLE IF NOT EXISTS sleep_rhythm_state (
     wake_inertia_until REAL,
     quiet_since REAL NOT NULL,
     goodnight_at REAL,
+    goodnight_chat_turns INTEGER NOT NULL DEFAULT 0,
     last_activity_at REAL NOT NULL,
     load_today REAL NOT NULL DEFAULT 0,
     rhythm_offset_minutes INTEGER NOT NULL DEFAULT 0,

@@ -26,7 +26,11 @@ from sanae_mem.cognitive.state.curiosity import (
     CuriosityThreadRef,
     restore_curiosity_threads,
 )
-from sanae_mem.cognitive.state.free_think_material import video_findings, web_findings
+from sanae_mem.cognitive.state.free_think_material import (
+    discard_passages,
+    source_findings,
+    web_findings,
+)
 from sanae_mem.cognitive.state.turn_snapshot import turn_snapshots
 from sanae_mem.governance.runtime_registry import resolve_active_provider
 
@@ -47,7 +51,7 @@ from ..governance.free_think_state import (
     _FREE_THINK_PROMPT,
     _FREE_THINK_SCHEDULE,
     _FREE_THINK_TOOLSETS,
-    _LEGACY_FREE_THINK_PROMPT,
+    _LEGACY_FREE_THINK_PROMPTS,
     _SHANGHAI,
     PRIVATE_EXECUTOR,
     PUBLIC_BROWSE_EXECUTOR,
@@ -64,6 +68,7 @@ from ..governance.turn_authority import (
     PRIVATE_MEME_TOOL,
     PRIVATE_MEME_TOOLSET,
     live_execution,
+    verified_image_wake_owner,
 )
 from ..infra import host_bridge
 from ..infra.atomic_io import atomic_json_write, atomic_write_text, file_lock
@@ -74,7 +79,7 @@ from ..infra.host_bridge import CronCompletion, PluginRegistration, get_hermes_h
 from ..infra.textutil import _bool
 from ..storage.background_tasks import submit_background_job
 from ..storage.database import connect_readonly, open_database
-from ..storage.inner_state_store import read_state
+from ..storage.inner_state_store import InnerStateView, read_state
 from .tool_router import dispatch
 
 if TYPE_CHECKING:
@@ -232,7 +237,7 @@ def sync_scheduled_jobs(config: dict) -> None:
                 match_fn=lambda job: _owned_free_think_job(dict(job), owner),
                 refresh=True,
                 prompt=_FREE_THINK_PROMPT,
-                migrate_prompts=(_LEGACY_FREE_THINK_PROMPT,),
+                migrate_prompts=_LEGACY_FREE_THINK_PROMPTS,
                 no_agent=False,
                 script=None,
                 deliver=target or "local",
@@ -325,7 +330,6 @@ def _maintain_nightly(
         journal = maintain_journal(worker, now=close)
 
     def compact() -> None:
-        worker.event_store.ensure_vectors()
         result = worker.lifecycle.run_compaction(close, promote_reviewed=True)
         errors = [
             (stage, error.split(":", 1)[0])
@@ -463,20 +467,35 @@ def register_free_think_hooks(
             )
             return {"context": block, "ephemeral": True} if block else None
 
+    def diary_identity(home: Path, session_id: str = "") -> tuple[str, str] | None:
+        if home != registered_home:
+            return None
+        if active := active_cron(home, session_id):
+            _, run = active
+            return run.owner_key, run.execution_id
+        active_session = session_id
+        if not active_session:
+            fields = host_bridge.current_chat_fields()
+            active_session = fields.session_id if fields is not None else ""
+        owner = verified_image_wake_owner(
+            home, prototype.runtime_config(registered_home), active_session
+        )
+        return (owner, active_session) if owner else None
+
     def append_diary(args, *, session_id="", **_):
         home = get_hermes_home().resolve()
         if home != registered_home:
             return json.dumps({"ok": False, "error": "Profile changed."})
-        active = active_cron(home, session_id, free_think=True)
+        identity = diary_identity(home, session_id)
         text = args.get("text") if isinstance(args, dict) else None
-        if active is None or not isinstance(text, str) or not text.strip():
+        if identity is None or not isinstance(text, str) or not text.strip():
             return json.dumps(
                 {
                     "ok": False,
-                    "error": "A verified free-think run and nonempty text are required.",
+                    "error": "A verified personal wake run and nonempty text are required.",
                 }
             )
-        _, run = active
+        owner_key, execution_id = identity
         diary = registered_home / "diary"
         if diary.resolve() != diary:
             return json.dumps(
@@ -485,7 +504,7 @@ def register_free_think_hooks(
         diary.mkdir(mode=0o700, exist_ok=True)
         text = text.strip()
         entry = hashlib.sha256(
-            f"{run.owner_key}:{run.execution_id}:{text}".encode()
+            f"{owner_key}:{execution_id}:{text}".encode()
         ).hexdigest()
         path = diary / f"free-think-{entry}.md"
         try:
@@ -582,10 +601,22 @@ def register_free_think_hooks(
     def free_think_tools_available() -> bool:
         return active_cron(get_hermes_home().resolve(), free_think=True) is not None
 
+    def personal_cron_diary_available() -> bool:
+        if diary_identity(get_hermes_home().resolve()) is not None:
+            return True
+        getter = host_bridge.host_function("current_restricted_turn_policy")
+        policy = getter() if getter is not None else None
+        return bool(
+            policy is not None
+            and policy.audience == "private_owner"
+            and _DIARY_TOOL in policy.allowed_tools
+        )
+
     register = getattr(ctx, "register_tool", None)
     if callable(register):
         if mark_uncached := host_bridge.host_function("mark_uncached_check_fn"):
             mark_uncached(free_think_tools_available)
+            mark_uncached(personal_cron_diary_available)
         register(
             name=PRIVATE_MEME_TOOL,
             toolset=PRIVATE_MEME_TOOLSET,
@@ -599,14 +630,14 @@ def register_free_think_hooks(
             handler=append_diary,
             schema={
                 "name": _DIARY_TOOL,
-                "description": "自由放空时留一段给自己的日记。",
+                "description": "自由放空或私下醒着时留一段给自己的日记。",
                 "parameters": {
                     "type": "object",
                     "properties": {"text": {"type": "string"}},
                     "required": ["text"],
                 },
             },
-            check_fn=free_think_tools_available,
+            check_fn=personal_cron_diary_available,
         )
     ctx.register_hook("pre_llm_call", append_context)
     ctx.register_hook("post_llm_call", observe_cron_response)
@@ -747,6 +778,40 @@ def confirmed_scheduled_sends(
     )
 
 
+def _cron_experience_watermark(
+    view: InnerStateView | None, stamp: float
+) -> float | None:
+    if view is None:
+        return None
+    candidates = [
+        ts
+        for ts in (
+            view.head.processed_at,
+            view.private.processed_at if view.private is not None else None,
+            view.private.updated_at if view.private is not None else None,
+        )
+        if ts is not None and ts <= stamp
+    ]
+    return max(candidates) if candidates else None
+
+
+def _turn_settled_by_delivery(
+    sqlite: Any, profile_key: str, owner: str, turn_id: str
+) -> bool:
+    if not turn_id:
+        return False
+    row = sqlite.fetchone(
+        """SELECT 1 FROM inner_state_revisions
+            WHERE profile_key=? AND turn_id=? AND source <> 'manual'
+           UNION ALL
+           SELECT 1 FROM session_reply_watermarks
+            WHERE owner_key=? AND turn_id=?
+           LIMIT 1""",
+        (profile_key, turn_id, owner, turn_id),
+    )
+    return row is not None
+
+
 def _apply_occurrence(
     prototype: SanaeMemProvider,
     key: CronOccurrence,
@@ -778,15 +843,17 @@ def _apply_occurrence(
             return True
         stamp = datetime.fromisoformat(finished).timestamp()
         confirmed, receipt_failed = "", False
+        confirmed_message_ids: frozenset[str] = frozenset()
         if not stored["outbound_settled"]:
             try:
+                confirmed_rows = confirmed_scheduled_sends(
+                    key.home, owner, since=stamp - 24 * 3600, occurrence=key
+                )
                 confirmed = "\n".join(
-                    dict.fromkeys(
-                        row.text.strip()
-                        for row in confirmed_scheduled_sends(
-                            key.home, owner, since=stamp - 24 * 3600, occurrence=key
-                        )
-                    )
+                    dict.fromkeys(row.text.strip() for row in confirmed_rows)
+                )
+                confirmed_message_ids = frozenset(
+                    row.message_id for row in confirmed_rows if row.message_id
                 )
             except _CRON_READ_ERRORS as exc:
                 _report_failure(
@@ -816,6 +883,26 @@ def _apply_occurrence(
             platform="cron",
             agent_context="cron",
         ) as worker:
+            from .internal_wake import (
+                is_delivery_owned_turn,
+                is_detached_delivery_turn,
+            )
+
+            delivery_persisted = bool(confirmed) and _turn_settled_by_delivery(
+                worker.sqlite, scope.profile_key, owner, key.turn_id
+            )
+            delivery_in_flight = (
+                bool(confirmed)
+                and not delivery_persisted
+                and (
+                    is_delivery_owned_turn(key.home, key.turn_id)
+                    or is_detached_delivery_turn(
+                        key.home, key.turn_id, message_ids=confirmed_message_ids
+                    )
+                )
+            )
+            delivery_owned = delivery_persisted or delivery_in_flight
+            mood_for_turn = mood and not delivery_owned
             persisted = (
                 stored["curiosity_snapshot"]
                 if "curiosity_snapshot" in stored.keys()
@@ -837,16 +924,20 @@ def _apply_occurrence(
                     )
                     curiosity = False
             experiences = ""
-            if mood or occurrence_threads:
+            if mood_for_turn or occurrence_threads:
                 try:
-                    view = read_state(key.db, scope.profile_key, internal=True)
-                    state = view.private if view is not None else None
+                    view = read_state(
+                        key.db,
+                        scope.profile_key,
+                        internal=True,
+                        include_head_only=True,
+                    )
                     experiences = collect_life_experiences(
                         home=key.home,
                         data_dir=key.data_dir,
                         owner_key=owner,
                         session_id=session,
-                        since=state.processed_at if state else None,
+                        since=_cron_experience_watermark(view, stamp),
                         through=stamp,
                         cron_scope=scope,
                     )
@@ -855,24 +946,38 @@ def _apply_occurrence(
                         prototype, key, f"cron_experiences_read_{type(exc).__name__}"
                     )
                     mood = False
+                    mood_for_turn = False
                     # A verified send can still close its displayed threads independently.
                     curiosity = curiosity and bool(confirmed)
-            if not (mood or curiosity):
+            if not (mood_for_turn or curiosity or delivery_owned):
                 return True
-            failures = settle_turn(
-                worker,
-                TurnStateSnapshot(
-                    scope=scope,
-                    captured_at=stamp,
-                    curiosity_threads=threads,
-                    snapshot_unavailable=persisted is None,
-                ),
-                CronRunCompletion(confirmed_outbound=confirmed, free_think=free_think),
-                experiences=experiences,
-                mood=mood,
-                settle_threads=curiosity,
+            interrupts_quiet = bool(
+                confirmed
+                or (free_think and (free_think.findings or free_think.familiar))
+            )
+            failures = (
+                settle_turn(
+                    worker,
+                    TurnStateSnapshot(
+                        scope=scope,
+                        captured_at=stamp,
+                        curiosity_threads=threads,
+                        snapshot_unavailable=persisted is None,
+                    ),
+                    CronRunCompletion(
+                        confirmed_outbound=confirmed,
+                        free_think=free_think,
+                        interrupts_quiet=interrupts_quiet,
+                    ),
+                    experiences=experiences,
+                    mood=mood_for_turn,
+                    settle_threads=curiosity,
+                )
+                if (mood_for_turn or curiosity)
+                else {}
             )
             curiosity_done = curiosity and "curiosity" not in failures
+            delivery_no_threads = delivery_persisted and not curiosity
             worker.sqlite.execute(
                 f"""UPDATE cron_state_settlements SET
                       mood_settled=MAX(mood_settled, ?),
@@ -880,9 +985,12 @@ def _apply_occurrence(
                       outbound_settled=MAX(outbound_settled, ?)
                     WHERE {_MATCH}""",
                 (
-                    int(mood and "mood" not in failures),
-                    int(curiosity_done and completion is not None),
-                    int(curiosity_done and bool(confirmed)),
+                    int(mood and not delivery_in_flight and "mood" not in failures),
+                    int(
+                        (curiosity_done or delivery_no_threads)
+                        and completion is not None
+                    ),
+                    int((curiosity_done or delivery_no_threads) and bool(confirmed)),
                     *key.params,
                 ),
             )
@@ -913,25 +1021,24 @@ def capture_cron_snapshot(
         or snapshot.scope.profile_key != key.profile_key
         or snapshot.scope.data_dir != key.data_dir
         or snapshot.scope.write_owner_key != identity.owner_key
+        or snapshot.scope.session_id != identity.session_id
+        or snapshot.scope.turn_id != key.turn_id
         or snapshot.snapshot_unavailable
     ):
         return
-    mode = snapshot.free_think_mode if identity.is_free_think else None
     silent = assistant_response.strip() == "[SILENT]"
     findings: tuple[FreeThinkMaterial, ...] = ()
     detached = observed_snapshot is not None
-    if (silent or detached) and mode in {"explore", "wander"}:
-        findings = web_findings(conversation_history, detached=detached)
+    if identity.is_free_think and (silent or detached):
         try:
-            video = video_findings(
-                key.db, snapshot.scope, conversation_history, detached=detached
-            )
-            findings = (*findings, *video)[:3]
+            findings = source_findings(snapshot.scope)
         except (OSError, sqlite3.Error) as exc:
             _report_failure(
-                prototype, key, f"cron_video_evidence_read_{type(exc).__name__}"
+                prototype, key, f"cron_source_evidence_read_{type(exc).__name__}"
             )
-    familiar = snapshot.free_think_familiar if silent and mode == "wander" else ()
+        if not findings:
+            findings = web_findings(conversation_history, detached=detached)
+    familiar = snapshot.free_think_familiar if identity.is_free_think and silent else ()
     try:
         path = key.snapshot_path
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -940,7 +1047,6 @@ def capture_cron_snapshot(
             {
                 "owner_key": identity.owner_key,
                 "session_id": identity.session_id,
-                "free_think_mode": mode,
                 "free_think_findings": [asdict(item) for item in findings],
                 "free_think_familiar": [asdict(item) for item in familiar],
                 "curiosity_threads": [
@@ -961,9 +1067,7 @@ def _completion_evidence(
     silent: bool,
 ) -> tuple[list[dict[str, object]] | None, FreeThinkSettlement | None]:
     threads = None
-    free_think = (
-        FreeThinkSettlement("quiet", silent, (), ()) if identity.is_free_think else None
-    )
+    free_think = FreeThinkSettlement(silent, (), ()) if identity.is_free_think else None
     try:
         payload = json.loads(key.snapshot_path.read_text(encoding="utf-8"))
         if (payload["owner_key"], payload["session_id"]) != (
@@ -976,11 +1080,7 @@ def _completion_evidence(
             asdict(CuriosityThreadRef(**item)) for item in payload["curiosity_threads"]
         ]
         if identity.is_free_think:
-            mode = payload.get("free_think_mode") or "quiet"
-            if mode not in {"quiet", "explore", "wander"}:
-                raise ValueError("Invalid free-think mode")
             free_think = FreeThinkSettlement(
-                mode,
                 silent,
                 tuple(
                     FreeThinkMaterial(**item)
@@ -1002,6 +1102,7 @@ def _completion_evidence(
 
 
 def discard_cron_snapshot(prototype: SanaeMemProvider, key: CronOccurrence) -> None:
+    discard_passages(key.data_dir, key.turn_id)
     try:
         key.snapshot_path.unlink(missing_ok=True)
     except OSError as exc:

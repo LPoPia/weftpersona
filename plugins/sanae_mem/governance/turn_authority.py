@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -48,7 +48,6 @@ if TYPE_CHECKING:
 
 PRIVATE_MEME_TOOL = "sanae_meme_search"
 PRIVATE_MEME_TOOLSET = "sanae_free_think_read"
-SOURCE_VIDEO_TOOLSET = "sanae_video"
 NOTEBOOK_TOOL = "sanae_notebook_read"
 SEARCH_TOOLS = frozenset({"sanae_mem_search", PRIVATE_MEME_TOOL})
 _ISOLATED_WRITES = frozenset(
@@ -83,7 +82,6 @@ _WAKE_TOOLSETS = (
     "bilibili_public",
     "sanae_free_think_diary",
     PRIVATE_MEME_TOOLSET,
-    SOURCE_VIDEO_TOOLSET,
 )
 _WAKE_TOOLS = SEARCH_TOOLS | {
     "web_search",
@@ -93,11 +91,14 @@ _WAKE_TOOLS = SEARCH_TOOLS | {
     "vision_analyze",
     "image_generate",
     "memory",
-    "sanae_video_detail",
     "bilibili_explore",
     "sanae_free_think_diary",
     NOTEBOOK_TOOL,
 }
+
+
+_IMAGE_WAKE_TOOLSETS = tuple(ts for ts in _WAKE_TOOLSETS if ts != "image_gen")
+_IMAGE_WAKE_TOOLS = _WAKE_TOOLS - {"image_generate"}
 
 
 _INDEPENDENT_WAKE_LIMITS = {
@@ -170,6 +171,10 @@ class TurnAuthority:
     def cron_turn_id(self) -> str:
         if self.scope.cron_job_id and self.scope.cron_execution_id:
             return f"cron:{self.scope.cron_job_id}:{self.scope.cron_execution_id}"
+        if self.wake_audience == "private_owner" and self.scope.session_id.startswith(
+            "image:"
+        ):
+            return self.scope.session_id
         return ""
 
     @property
@@ -302,6 +307,33 @@ def live_cron_binding(session_id: str | None = None) -> VerifiedCronEnvelope | N
 def verified_cron_session() -> str:
     env = live_cron_binding()
     return env.session_id if env else ""
+
+
+def verified_image_wake_owner(
+    home: Path,
+    config: Mapping[str, object],
+    session_id: str,
+    *,
+    fields: HostChatFields | None = None,
+) -> str:
+    """Return the maintainer owner for a host-detached background image callback."""
+    active = fields if fields is not None else current_chat_fields(None)
+    if (
+        active is None
+        or active.is_delegated_child
+        or _bool(config.get("shadow"), False)
+        or active.restricted_audience != "private_owner"
+        or not session_id.startswith("image:")
+        or not host_bridge.is_detached_turn()
+        or host_bridge.get_host_runtime_home().resolve() != home.resolve()
+    ):
+        return ""
+    lookup = host_bridge.host_function("get_background_image")
+    if lookup is None:
+        return ""
+    task = lookup(home.resolve(), session_id.removeprefix("image:"))
+    owner = maintainer_anchor(config)
+    return owner if task is not None and owner and task.owner == owner else ""
 
 
 def free_think_session(config: Callable[[], dict[str, Any]], session_id: str) -> bool:
@@ -458,15 +490,13 @@ def private_wake_authority(
         or scope.cron_execution_id != run.execution_id
     ):
         raise PermissionError("private wake scope does not match the verified run")
-    enable = run.is_free_think and not bedtime_goodnight
+    del bedtime_goodnight
     return TurnAuthority(
         scope,
-        _WAKE_TOOLS if enable else frozenset(),
-        toolsets=_WAKE_TOOLSETS if enable else (),
+        _WAKE_TOOLS,
+        toolsets=_WAKE_TOOLSETS,
         wake_audience="private_owner",
-        staging_refusal="authored_turn_unavailable"
-        if enable
-        else "verified_owner_required",
+        staging_refusal="authored_turn_unavailable",
     )
 
 
@@ -476,15 +506,26 @@ def restricted_wake_authority(
     scope: TurnScope,
 ) -> TurnAuthority:
     tools, toolsets = _INDEPENDENT_WAKE_LIMITS[audience]
+    if audience == "public_clean":
+        scope = replace(
+            scope,
+            scene="restricted_public",
+            read_owner_keys=(),
+            write_owner_key="",
+            commitment_owner_keys=(),
+            is_maintainer=False,
+        )
     return TurnAuthority(scope, tools, toolsets=toolsets, wake_audience=audience)
 
 
 def image_wake_authority(*, failed: bool, scope: TurnScope) -> TurnAuthority:
+    del failed
     return TurnAuthority(
         scope,
-        frozenset() if failed else frozenset({"vision_analyze"}),
-        toolsets=("vision",),
+        _IMAGE_WAKE_TOOLS,
+        toolsets=_IMAGE_WAKE_TOOLSETS,
         wake_audience="private_owner",
+        staging_refusal="authored_turn_unavailable",
     )
 
 
@@ -514,7 +555,7 @@ def _source_plugin_access(
     }
 
 
-def is_public_browse_cron(env: VerifiedCronEnvelope) -> bool:
+def _local_source_action(env: VerifiedCronEnvelope) -> bool:
     if (
         env.activity_class != "action"
         or env.bound_owner
@@ -530,16 +571,20 @@ def is_public_browse_cron(env: VerifiedCronEnvelope) -> bool:
         "local",
     }:
         return False
+    return True
+
+
+def is_public_browse_cron(env: VerifiedCronEnvelope) -> bool:
+    if not _local_source_action(env):
+        return False
+    job = env.job_spec or {}
     for metadata in (env.job_metadata, job.get("job_metadata")):
         if (
             isinstance(metadata, Mapping)
             and metadata.get("managed_executor") == "vivemind.public_browse"
         ):
             return True
-    tools = job.get("enabled_toolsets")
-    return isinstance(tools, (list, tuple, set, frozenset)) and bool(
-        {"bilibili_social", "bilibili_explore"}.intersection(tools)
-    )
+    return False
 
 
 def _adapter_fields(home: Path) -> HostChatFields | None:
@@ -575,13 +620,13 @@ def source_plugin_turn_authority(
     task_id: str = "",
     cron: CronExecutionIdentity | None = None,
     current_cron: CronExecutionIdentity | None = None,
-    watch_only: bool = False,
+    wake_only: bool = False,
 ) -> dict[str, Any] | None:
     fields = _adapter_fields(home)
     if fields is None:
         return _source_plugin_access()
     config = None
-    if provider is not None and not watch_only:
+    if provider is not None and not wake_only:
         config = _adapter_config(provider, home)
         if config is None or provider.name != "sanae_mem":
             return _source_plugin_access()
@@ -589,7 +634,7 @@ def source_plugin_turn_authority(
         fields.is_cron
         or cron
         or current_cron
-        or watch_only
+        or wake_only
         or task_id.startswith("cron:")
     ):
         env = live_execution(home)
@@ -609,7 +654,7 @@ def source_plugin_turn_authority(
                 else SOURCE_PLUGIN_PRIVATE_CRON_CAPABILITIES
             )
             return _source_plugin_access("personal_cron", caps)
-    if watch_only:
+    if wake_only:
         return _source_plugin_access()
     if provider is not None:
         access = provider.turn_authority(
@@ -645,7 +690,7 @@ def integration_owner(
     current_cron: CronExecutionIdentity | None,
     allow_cron: bool,
     write: bool,
-    video_watch: bool = False,
+    source_access: bool = False,
 ) -> str | None:
     fields = _adapter_fields(home)
     if runtime is None or not runtime.session_id or fields is None:
@@ -661,7 +706,12 @@ def integration_owner(
             expected = access.write_owner
             if not expected or (not write and expected not in access.read_owners):
                 return None
-        elif allow_cron and not write and access.scope.chat.visibility != "private":
+        elif (
+            allow_cron
+            and not source_access
+            and not write
+            and access.scope.chat.visibility != "private"
+        ):
             return access.search_owner or None
         else:
             return None
@@ -676,8 +726,13 @@ def integration_owner(
             or (fields.profile and fields.profile != env.profile)
         ):
             return None
-        # A public watch is addressed to the empty owner. It is never a private-search grant.
-        if video_watch:
+        if source_access:
+            if not env.bound_owner and not (
+                is_public_browse_cron(env)
+                if fields.restricted_audience
+                else _local_source_action(env)
+            ):
+                return None
             return env.bound_owner
         expected = env.bound_owner
     else:
@@ -808,6 +863,13 @@ def _resolve_access(
         else None
     )
     audience = restricted if restricted in _INDEPENDENT_WAKE_LIMITS else ""
+    image_wake_owner = (
+        verified_image_wake_owner(home, config, session_id, fields=fields)
+        if runtime is not None and same_home and session_id == runtime.session_id
+        else ""
+    )
+    if image_wake_owner:
+        audience = "private_owner"
     live_runtime_execution = (
         runtime is not None
         and not delegated
@@ -899,13 +961,24 @@ def _resolve_access(
         )
     ):
         wake_owner = runtime.daily_owner_key
-    audience = audience if wake_owner or discovering else ""
+    audience = audience if wake_owner or image_wake_owner or discovering else ""
     owner = identity.private_owner_key if bound else ""
     grant = group_access(runtime, chat, config).grant if bound else None
     read_owners: tuple[str, ...] = ()
     write_owner = ""
     tools = frozenset()
-    if anchor := wake_owner or (run.owner_key if run else ""):
+    toolsets: tuple[str, ...] = ()
+    if image_wake_owner:
+        scene = "personal_cron"
+        write_owner = image_wake_owner
+        read_owners = (image_wake_owner,) + tuple(
+            key
+            for key in runtime.read_owner_keys
+            if runtime.owner_key == image_wake_owner and key != image_wake_owner
+        )
+        tools = _IMAGE_WAKE_TOOLS
+        toolsets = _IMAGE_WAKE_TOOLSETS
+    elif anchor := wake_owner or (run.owner_key if run else ""):
         scene = "personal_cron"
         write_owner = run.owner_key if run else ""
         read_owners = (anchor,) + tuple(
@@ -971,13 +1044,14 @@ def _resolve_access(
     refusal = "verified_owner_required"
     if isolated or delegated:
         refusal = "isolated_turn"
-    elif run and not audience:
+    elif (run and audience != "public_clean") or image_wake_owner:
         refusal = "authored_turn_unavailable"
     elif scene == "private_maintainer" and write_owner:
         refusal = "" if interactive_write(fields) else "foreground_context_required"
     return TurnAuthority(
         turn,
         tools,
+        toolsets=toolsets,
         group=grant,
         wake_audience=audience,
         private_unbound=chat.visibility == "private" and not owner,
@@ -997,12 +1071,13 @@ def source_intake_owner(
     allow_unbound_session: bool,
     allow_private_wake_archive: bool = False,
     allow_public_browse_archive: bool = False,
-) -> str:
+    read_owner: str | None = None,
+) -> str | None:
     if allow_private_wake_archive and allow_public_browse_archive:
-        return ""
+        return None
     fields = _adapter_fields(runtime.home)
     if fields is None or fields.is_test_isolated:
-        return ""
+        return None
     if fields.restricted_audience and not (
         background_plugin is None
         and runtime.agent_context == "cron"
@@ -1017,10 +1092,10 @@ def source_intake_owner(
             )
         )
     ):
-        return ""
+        return None
     config = runtime.runtime_config()
     if not (anchor := maintainer_anchor(config)):
-        return ""
+        return None
     if background_plugin is not None:
         if (
             runtime.agent_context == "background"
@@ -1033,7 +1108,7 @@ def source_intake_owner(
             and fields.chat_type in {"", "dm", "direct", "private"}
         ):
             return anchor
-        return ""
+        return None
     if runtime.agent_context == "cron":
         run = live_execution(
             runtime.home,
@@ -1045,21 +1120,33 @@ def source_intake_owner(
             or run.profile != current_profile(runtime.home)
             or fields.session_id not in {"", runtime.session_id}
         ):
-            return ""
+            return None
         if allow_public_browse_archive:
-            return (
-                anchor
-                if fields.restricted_audience == "public_clean"
+            authorized = (
+                fields.restricted_audience == "public_clean"
                 and is_public_browse_cron(run)
-                else ""
             )
-        return anchor if run.bound_owner == anchor else ""
-    if runtime.agent_context != "primary" or runtime.owner_key != anchor:
-        return ""
+            return "" if authorized and read_owner in (None, "") else None
+        if (
+            read_owner == ""
+            and not fields.restricted_audience
+            and _local_source_action(run)
+        ):
+            return ""
+        expected = read_owner if read_owner is not None else anchor
+        return expected if expected and run.bound_owner == expected else None
+    if runtime.agent_context != "primary":
+        return None
     chat = chat_scope_for(fields)
     if chat.session_id != runtime.session_id and not (
         allow_unbound_session and not chat.session_id
     ):
-        return ""
+        return None
     identity = private_identity(runtime, chat, config=config, connection=connection)
-    return anchor if identity.maintainer else ""
+    if read_owner is not None:
+        return (
+            read_owner
+            if read_owner and identity.private_owner_key == read_owner
+            else None
+        )
+    return anchor if identity.maintainer and runtime.owner_key == anchor else None

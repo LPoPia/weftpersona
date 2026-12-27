@@ -19,6 +19,8 @@ from sanae_mem.governance.runtime_registry import (
     resolve_home_runtime_llm,
 )
 from sanae_mem.governance.staging_review import StagingWriteRefused
+from sanae_mem.source_reads import observe_source_request
+from sanae_mem.web_source import register_web_reads
 
 from ..governance.cognitive_context import (
     ViveMindCognitivePromptPolicy,
@@ -237,6 +239,8 @@ def register_runtime_hooks(
             ctx, provider, home=home, discovery=discovery, releases=releases
         )
         if not fallback_under_discovered:
+            ctx.register_hook("pre_api_request", partial(observe_source_request, home))
+            releases.append(register_web_reads(ctx, home))
             if discovery:
                 releases.append(register_discovered_plugin_home(home, provider))
             releases.append(

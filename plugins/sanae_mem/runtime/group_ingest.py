@@ -480,7 +480,6 @@ def write_group_delivery_event(
     data_dir: Path,
     write_quote: _WriteGroupQuote,
     promote_summary: Callable[[int, str, str, bytes | None, str], sqlite3.Row | None],
-    upsert_vector: Callable[[int, str, str, float, str, list[float]], None],
 ) -> int | None:
     event_id = write_quote(
         quote,
@@ -510,15 +509,6 @@ def write_group_delivery_event(
         logger.warning(
             "sanae_mem: group event %s kept its raw text (summary not distilled)",
             event_id,
-        )
-    else:
-        upsert_vector(
-            int(event_id),
-            summary,
-            str(row["topic"] or ""),
-            float(row["importance"] or 0.0),
-            str(row["ts"] or ""),
-            summary_vector,
         )
     return int(event_id)
 
@@ -799,7 +789,6 @@ def apply_group_delivery(
                     record_distilled_at=False,
                 )
             ),
-            upsert_vector=worker.event_store.upsert_vector,
         )
         if event_id is not None:
             events.append(event_id)

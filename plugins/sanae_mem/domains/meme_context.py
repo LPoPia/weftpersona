@@ -635,7 +635,7 @@ def rank_records(
             if query_tokens
             else 0.0
         )
-        semantic = _cosine(query_vector, _unpack_vector(row["vec"]))
+        semantic = _cosine(query_vector, _unpack_vector(row["vec"], len(query_vector)))
         alias_hit = any(
             alias_norm
             and (

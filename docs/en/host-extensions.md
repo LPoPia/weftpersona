@@ -16,7 +16,7 @@ All host capability checks are centralized in [`plugins/sanae_mem/infra/host_bri
 
 | Mechanism | Behavior on Stock Hermes | Reason |
 |---|---|---|
-| **SQLite / Chroma episodic store, forgetting curve, memes, basic recall** | Works normally | Relies only on standard `MemoryProvider` hooks and local storage. |
+| **SQLite episodic store, forgetting curve, memes, basic recall** | Works normally | Relies only on standard `MemoryProvider` hooks and local storage. |
 | **Post-delivery settlement (preventing pre-send writes)** | **Inactive** (logs `delivery receipt hook skipped`) | Stock Hermes has no `register_delivery_receipt_handler` to emit transport-confirmed `DeliveryReceipt` events or defer `sync_turn` until after delivery. |
 | **4-layer prompt ordering & ephemeral wire isolation** | **Unavailable** | Stock Hermes has no `CognitivePromptPolicy` hook and does not isolate `pre_llm_call` `ephemeral: True` blocks onto the outbound wire copy without persisting them into conversation history. |
 | **Hard pre-write gate on resident memory & skills** | **Not enforced by host** | Stock `memory_tool` and `skill_manager_tool` do not consult `MemoryMutationGate` before mutating `MEMORY.md`, `USER.md`, or skills. |

@@ -21,7 +21,8 @@
 > **名字由来**：`Weft` 是织布时的「纬线」。静态设定只是底层的经线，活生生的人物是在长期相处里，由一件件经历、一点点余温和真实作息一梭梭织出来的。代码里保留 `sanae_mem` / `sanae_*` 前缀是为了纪念首个长期运行实例并兼容旧接口；角色名、称呼、关系和代词都可以直接改配置换成你自己的角色。
 
 > [!WARNING]
-> **长期运行提醒**：这套遗忘、审核和夜间整理能省掉绝大部分维护精力，但还做不到完全无人值守。建议偶尔备份并抽看一次 `MEMORY.md`、`USER.md` 和待办清单。
+> - **长期运行提醒**：这套遗忘、审核和夜间整理能省掉绝大部分维护精力，但还做不到完全无人值守。建议偶尔备份并抽看一次 `MEMORY.md`、`USER.md` 和待办清单。
+> - **已知局限（商用模型与提示词边界）**：本框架工作在推理期上下文与外部记忆层，不修改模型权重。商用闭源模型自带的顺从/解释反射与自回归复读惯性，无法单靠提示词彻底根除；同时，人格、主体性、行为层、常驻记忆与动态状态会拼入同一上下文共同生效，存在多层提示词耦合与注意力稀释的固有代价——继续堆叠规则往往边际收益递减，甚至把表达拉向审慎与复盘腔。
 
 ---
 
@@ -53,6 +54,8 @@ flowchart LR
 <a name="design"></a>
 
 ## 二、为什么要这样设计
+
+自动摄入由后台模型结合语境判断信息性质和长期价值，不再用 Python 语义词表决定入库。事件保留主体、陈述性质、确定程度和原话依据；事实后来发生变化与旧认知被纠正分别记录，当前事实可指向后继版本。外部材料按权限范围和真实阅读/观看回执记录各次经历，正文材料可复用，私人关系与感受仍按原权限隔离。
 
 - **性格放最后，近况用完即撤**：大模型对最后看到的话印象最深。我们把工具、长期档案和行为原则放在前面，把她的性格和灵魂压在最后；至于「眼下的近况」和「此刻的心里话」，只在开口前悄悄贴在当前消息后面，说完就撤，既省缓存又不污染历史。
 - **缓冲筐核真，记忆会淡忘但不乱删**：前台想记事实不硬拦，先放进缓冲筐并带上最近半小时你的原话，等后台核对过再正式落档。所有记忆按自然规律代谢，压缩或退场前都会先留归档，绝不静默丢数据：
@@ -87,8 +90,10 @@ flowchart LR
 | **深审慢槽** | `auxiliary.sanae_extract` | 可选 | 缓冲筐核真、夜间蒸馏、冷退场 | **默认自动回退主脑兜底**（想省主脑额度可显式关掉） |
 | **轻量决策槽** | `plugins.sanae_mem.decision` | 可选增强 | 开口前跨界联想、心境判档、暂存分流 | 自动回退 Flash 判档 ＋ 灵光一闪 |
 
+外部来源使用与平台无关的绑定接口：通用材料进入 `source_materials`，视频永久保存在独立的 `video_watches`；两库不复制或互相引用，经历按 `(store_kind, target_id)` 关联所属记录。后台归档不等于实际阅读；只有可信回执确认后才记录阅读经历。第三方来源插件可沿相同契约提交、确认阅读、查询记录并按需取详情。见[插件接口](plugins/sanae_mem/README.md)。
+
 ### 3. 安装与最小配置
-1. 把 [`plugins/sanae_mem`](plugins/sanae_mem) 放到 `$HERMES_HOME/plugins/sanae_mem`（新库会自动建好 Schema `v12`）；
+1. 把 [`plugins/sanae_mem`](plugins/sanae_mem) 放到 `$HERMES_HOME/plugins/sanae_mem`（新库会自动建好 Schema `v16`；已有 `v8–v15` 库在首次可写打开时迁移）；
 2. 把 [`prompts/SOUL.md`](prompts/SOUL.md) 和 [`prompts/BEHAVIOR.md`](prompts/BEHAVIOR.md) 放到 `$HERMES_HOME/`；
 3. 在 `$HERMES_HOME/config.yaml` 写入最小配置（完整参数与群聊配置见 [插件手册](plugins/sanae_mem/README.md)）：
 
@@ -103,7 +108,7 @@ plugins:
   sanae_mem:
     shadow: false
     read_gate: explicit
-    semantic_backend: chroma
+    semantic_backend: sqlite
     persona_name: "早苗"        # 改成你的角色名
     partner_name: ""            # 可选：后台提示里对你的称呼
     partner_role: "对话伙伴"
@@ -122,6 +127,8 @@ auxiliary:
     reasoning_effort: none
   # sanae_extract 和 decision 都可不配；省略时 sanae_extract 会自动用主脑兜底
 ```
+
+旧配置 `semantic_backend: chroma` 仍可用，检索统一走 SQLite。原有 `chroma_site_packages` 路径继续用于加载本地编码依赖。模型和依赖的安装位置见[插件手册](plugins/sanae_mem/README.md)。
 
 ---
 

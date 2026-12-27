@@ -28,7 +28,7 @@ from ..storage.previous_session import (
 from .account_binding import maintainer_anchor
 from .free_think_state import (
     _FREE_THINK_PROMPT,
-    _LEGACY_FREE_THINK_PROMPT,
+    _LEGACY_FREE_THINK_PROMPTS,
     _owned_free_think_job,
     free_think_can_deliver,
 )
@@ -374,10 +374,6 @@ class ViveMindCognitivePromptPolicy(_PromptBase):
                     else "core_memory_parts"
                 )
             )
-        if scene in _PRIVATE_DM_SURFACES or scene in {
-            "local_operator",
-            "personal_cron",
-        }:
             context.extend(parts("user_profile_parts"))
         if scene != "restricted_public":
             context.extend(parts("plugin_sections_after_memory"))
@@ -782,7 +778,7 @@ def prepare_proactive_cron_prompt(
         return None
     if _owned_free_think_job(job):
         if (
-            prompt == _LEGACY_FREE_THINK_PROMPT
+            prompt in _LEGACY_FREE_THINK_PROMPTS
             and envelope
             and envelope.verified
             and not envelope.cancelled

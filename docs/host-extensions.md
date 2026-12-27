@@ -16,7 +16,7 @@ WeftPersona（`sanae_mem`）在设计上把**记忆代谢、心境动力学与�
 
 | 机制 | 上游原版 Hermes 上的实际行为 | 原因 |
 |---|---|---|
-| **SQLite / Chroma 事件记忆、遗忘曲线、梗图库、基础检索** | 正常运行 | 仅依赖标准 `MemoryProvider` 接口与本地存储。 |
+| **SQLite 事件记忆、遗忘曲线、梗图库、基础检索** | 正常运行 | 仅依赖标准 `MemoryProvider` 接口与本地存储。 |
 | **送达后才结算（防「未发先记」）** | **不会触发**（日志打印 `delivery receipt hook skipped`） | 上游宿主没有 `register_delivery_receipt_handler`，无法向插件回传平台确认送达的 `DeliveryReceipt`，也不能跳过发送前 `sync_turn`。 |
 | **四层提示词排布与当轮瞬态块隔离** | **无法生效** | 上游宿主没有 `CognitivePromptPolicy` 排布接口，也不识别 `pre_llm_call` 返回的 `ephemeral: True`（当轮 `[我眼中的世界]` / `[我此刻心里]` 无法做到只进当轮请求报文而不落进历史记录）。 |
 | **常驻记忆与技能的写前拦截分流** | **无法由宿主硬拦** | 上游 `memory_tool` / `skill_manager_tool` 写前不会查询 `MemoryMutationGate`，模型直接写 `MEMORY.md` / `USER.md` 或改技能时无法统一交给插件审核分流。 |

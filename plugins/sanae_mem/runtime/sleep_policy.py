@@ -485,7 +485,7 @@ def _today_evidence(
     _, start, stop = sleep_day_window(start)
     stop = min(stop, shanghai_datetime(work.now))
     since, through = start.timestamp(), stop.timestamp()
-    items: dict[str, SleepEvidence] = {}
+    items: dict[tuple[str, str], SleepEvidence] = {}
 
     def add(
         text: str,
@@ -494,11 +494,13 @@ def _today_evidence(
         platform: str,
         occurred_at: str,
         visibility: str = "private",
+        viewing: bool = False,
         **provenance: str,
     ) -> None:
         text, ref = text.strip(), ref.strip()
-        if text and ref and ref not in items:
-            items[ref] = SleepEvidence(
+        key = ref, occurred_at if viewing else ""
+        if text and ref and key not in items:
+            items[key] = SleepEvidence(
                 text,
                 work.owner,
                 {
@@ -571,11 +573,7 @@ def _today_evidence(
             )
     for watch in watches:
         when = shanghai_datetime(datetime.fromisoformat(watch.watched_at))
-        if (
-            not start <= when < stop
-            or not watch.title.strip()
-            or watch.origin.ref in items
-        ):
+        if not start <= when < stop or not watch.title.strip():
             continue
         mode = {part.strip() for part in watch.mode.split("+") if part.strip()}
         if "mixed" in mode or {"video_analysis", "captions_only"} <= mode:
@@ -584,6 +582,8 @@ def _today_evidence(
             text = f"阅读了《{watch.title}》的视频字幕"
         else:
             text = f"观看了《{watch.title}》"
+        if watch.source_note:
+            text = f"〔{watch.source_note}〕{text}"
         if excerpt := watch.public_excerpt.strip():
             text += f"：{excerpt[:500]}"
         add(
@@ -592,6 +592,7 @@ def _today_evidence(
             platform=watch.origin.platform,
             occurred_at=when.isoformat(),
             visibility=watch.visibility,
+            viewing=True,
         )
 
     for record in confirmed_scheduled_sends(
@@ -875,12 +876,11 @@ def register_night_wake(
                 or profile_hold_until(data_dir, daily_profile_key(home)) is not None
             ):
                 return ManagedCronResult("deferred", "public_browse_sleeping")
-            owner = maintainer_anchor(config)
             turn_id = f"cron:{env.job_id}:{env.execution_id}"
             scope = wake_base_scope(
                 home,
                 data_dir,
-                owner=owner,
+                owner="",
                 session_id=env.session_id,
                 profile=env.profile or current_profile(home),
                 turn_id=turn_id,

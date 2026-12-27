@@ -75,20 +75,17 @@ class PublicAftertasteView:
     faded: bool
 
 
-FreeThinkMode = Literal["quiet", "explore", "wander"]
-
-
 @dataclass(frozen=True)
 class FreeThinkMaterial:
     ref: str
     excerpt: str
     kind: Literal["finding", "media", "daily", "personal"] = "finding"
     label: str = ""
+    experience_id: int | None = None
 
 
 @dataclass(frozen=True)
 class FreeThinkSettlement:
-    mode: FreeThinkMode
     silent: bool
     findings: tuple[FreeThinkMaterial, ...]
     familiar: tuple[FreeThinkMaterial, ...]
@@ -126,7 +123,6 @@ class TurnStateSnapshot:
     spark: SparkCandidate | None = None
     captured_at: float = 0.0
     snapshot_unavailable: bool = False
-    free_think_mode: FreeThinkMode | None = None
     free_think_familiar: tuple[FreeThinkMaterial, ...] = ()
     public_aftertaste: PublicAftertasteView | None = None
     private_cue: PrivateCue | None = None
@@ -140,9 +136,12 @@ class ChatDeliveryCompletion:
     profile_home: Path
     receipt: DeliveryReceipt
     plugin_user_context: str = ""
+    self_initiated: bool = False
 
     @property
     def authored_user_message(self) -> str | None:
+        if self.self_initiated:
+            return None
         text = getattr(self.receipt, "authored_user_message", None)
         return text if isinstance(text, str) else None
 
@@ -153,6 +152,7 @@ class CronRunCompletion:
 
     confirmed_outbound: str
     free_think: FreeThinkSettlement | None
+    interrupts_quiet: bool = True
 
 
 @dataclass(frozen=True)
