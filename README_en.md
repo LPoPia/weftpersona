@@ -73,7 +73,7 @@ flowchart TB
 | **Commitments / Videos / Memes** | Completed/canceled archived on close; stalled one-off tasks archive after 20 days; videos & memes (incl. text-only private memes) do not decay | No (archived before removal) |
 
 3. **Orthogonal Circadian Clock & Real Sleep**: Energy and sleep run independently of psychological mood on a `00:00–08:00 ± 45min` baseline, persisting dynamic target sleep need at bedtime and settling energy once on overnight wake. Daytime low energy never locks an 8-hour overnight gate—instead it separates into **quiet rest**, **30–60 min short naps**, and a **3-hour deep catch-up nap**, with both naps waking on a single message and never triggering overnight reflection. Overnight sleep persists unread messages on disk with a maintainer burst-wake threshold, renders four objective wake phrasings without scripting grumpiness, and never cuts off associative recall when tired.
-4. **Unified Persona Base Across Detached Wakes & Async Drawing**: Private free-think (`private_owner`), public browsing (`public_clean`), and overnight reflection (`no_outbound`) all share the full persona base (`build_sanae_wake_base`: active persona, `SOUL.md`, `BEHAVIOR.md`, resident files, and read-only own memory). Public browsing isolates only private chat transcripts and outsiders' memories; drawing runs asynchronously in the background with a single-line transient progress indicator; overnight reflection is physically zero-outbound with bounded read-only memory search, separating objective `journal` entries from an optional subjective `afterglow` carried gently into next morning's wake.
+4. **Unified Persona Base Across Detached Wakes & Async Drawing**: Private free-think (`private_owner`), public browsing (`public_clean`), and overnight reflection (`no_outbound`) all share `build_sanae_wake_base`. `private_owner` and `no_outbound` keep resident files (`MEMORY.md` / `USER.md`) and live mood/context views, whereas `public_clean` keeps the active persona, `SOUL.md`, `BEHAVIOR.md`, and read-only public memory search without loading `USER.md`, `MEMORY.md`, or private mood/daily context views. Drawing runs asynchronously in the background with a single-line transient progress indicator; overnight reflection is physically zero-outbound with bounded read-only memory search, separating objective `journal` entries from an optional subjective `afterglow` carried gently into next morning's wake.
 
 ---
 
@@ -83,7 +83,7 @@ flowchart TB
 
 ### 1. Host Runtime Boundary
 Built on the `MemoryProvider` interface of [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent):
-- **Stock Upstream Hermes**: SQLite storage, forgetting curves, search, meme, and video tools run out of the box.
+- **Stock Upstream Hermes**: SQLite storage, forgetting curves, search, meme tools, and the unified external-source contract run out of the box (video detail tools are provided by external source plugins through the contract).
 - **Extended Host Contracts (`hermes_host_contracts.py`)**: Post-delivery settlement, 3-tier `ephemeral` wire isolation, persistent inbound sleep hold & mechanical wake, detached background turns, async image generation, pre-write mutation gating, and group reply controls require host-side contracts and degrade gracefully when absent (see [Host Extensions Guide](docs/en/host-extensions.md)).
 
 ### 2. Model Slots & Automatic Fallbacks (Minimum 2 Models)
@@ -155,7 +155,7 @@ Across six-stage prompt ablations and controlled stress tests on DeepSeek V4 Pro
 
 ## 4. Documentation & Source Navigation
 
-- **[Live Benchmark Samples](docs/en/benchmark-samples.md)** — 4-model side-by-side transcripts, CoT excerpts, `v5 → v10` ablation metrics, and known limitations
+- **[Live Benchmark Samples](docs/en/benchmark-samples.md)** — 2026-12 live-run conversation excerpts, six-axis write-side logs, and four-model known limitations
 - **[How to Simulate a Living Person with LLMs](docs/en/how-to-simulate-a-living-person.md)** — Memory layering, affective dynamics, context gating, and anti-customer-service design
 - **[Research Directions & Five Empirical Laws](docs/en/research-directions-and-laws.md)** — Theoretical grounding and cross-model engineering laws
 - **[System Architecture](docs/en/architecture.md)** · **[Host Extensions Guide](docs/en/host-extensions.md)** · **[Plugin Reference](plugins/sanae_mem/README.md)**

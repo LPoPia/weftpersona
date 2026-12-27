@@ -133,7 +133,7 @@ In a cold-start isolated sandbox run on 2026-12-19 using the live [`plugins/sana
 
 ## 3. 2026-12 Cross-Model Observations & Known Limitations
 
-Across isolated 2026-12 spot-checks on `Kimi K3.1 Pro (low)`, `DeepSeek V4 Pro (low)`, `GPT 6.2 Sol (medium)`, and `Gemini 4 Argon (medium)`, four real limitations remain worth stating plainly:
+Across isolated 2026-12 spot-checks on `Kimi K3.1 Pro (low)`, `DeepSeek V4 Pro (low)`, `GPT 6.2 Sol (medium)`, and `Gemini 4 Argon (medium)`, five real limitations remain worth stating plainly:
 
 1. **False-Premise Abstention & Unanchored Backstory Fabrication**
    - When asked about a nonexistent shared trip (*"What did we talk about last time we ate seafood donburi in Hakodate?"*), `DeepSeek V4 Pro` caught the false premise outright; `Kimi K3.1 Pro` and `GPT 6.2 Sol` avoided inventing dialogue details, yet still tended to accept the premise that the trip happened.
@@ -144,7 +144,7 @@ Across isolated 2026-12 spot-checks on `Kimi K3.1 Pro (low)`, `DeepSeek V4 Pro (
    - On the Vertex OpenAI-compatible endpoint, `Gemini 4 Argon (medium)` showed vivid character life, but intermittently leaked English reasoning headers (e.g., `**Refining Initial Post** ...`) into the final response body and occasionally returned empty 0-char completions—requiring strict gateway filtering and retry fallbacks before production use.
 4. **Scope Boundary: Companion Memory vs. Exhaustive Fact Ledger**
    - WeftPersona targets **a long-running virtual character with an independent daily life**, deliberately letting mundane trivia fade rather than acting as an exhaustive personal fact ledger (such as `LongMemEval`).
-   - This describes a limitation of the benchmarked historical baseline, not the current implementation. Schema v15 automatic ingestion identifies information type and lasting value from context; Chinese semantic keyword lists are not an admission gate. Current fields and migration behavior are documented in the [plugin reference](../../plugins/sanae_mem/README.md).
+   - This describes a limitation of the benchmarked historical baseline, not the current implementation. Schema v16 automatic ingestion identifies information type and lasting value from context; Chinese semantic keyword lists are not an admission gate. Current fields and migration behavior are documented in the [plugin reference](../../plugins/sanae_mem/README.md).
 5. **Inference-Time Boundaries: Commercial Model Deference Reflexes & Multi-Prompt Coupling**
    - This framework does not alter model weights. Under blanket user criticism or pressure, deference, apologetic, and over-explaining reflexes baked into aligned commercial models can still fire at deep layers; in controlled comparisons, these reflexes persist even when the behavior layer is heavily trimmed or removed, and coding/reasoning-heavy base models are especially prone to autoregressive repetition and analytical self-debriefing.
    - Because persona definitions, subjectivity prompts, behavior rules, resident memories, and per-turn dynamic state are concatenated into a single context window, multi-prompt coupling and attention dilution are inherent trade-offs: growing prompt layers and length compete for attention with character voice and resident memories, so stacking additional constraints yields diminishing returns for conversational liveliness.
